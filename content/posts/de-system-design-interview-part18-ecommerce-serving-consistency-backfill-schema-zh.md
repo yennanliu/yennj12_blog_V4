@@ -164,7 +164,7 @@ series: ["de-system-design-interview"]
 
 這裡有一個常被忽略的細節：**S3 上的物件存在，不代表批次已經完整發布**。Spark 寫到一半 crash，S3 上會留下部分檔案。所以「已提交」必須有一個明確的訊號：
 
-- 用 Iceberg 或 Delta 時，**表格式的提交本身**就是訊號，`batch_id` 可以直接對應 snapshot ID 或表版本，同步 pipeline 以 snapshot 之間的增量讀取新資料。
+- 用 Iceberg 或 Delta 時，**表格式的提交本身**就是訊號，`batch_id` 可以直接對應 snapshot ID 或表版本。注意 Gold 以分區覆寫提交，屬於 overwrite snapshot，而 Iceberg 的增量讀取只支援 append snapshot；所以同步 pipeline 應依新 snapshot 的 summary（或帳本）找出受影響的分區，再整個分區讀出、`REPLACE PARTITION`。
 - 用純 Parquet 時，在資料檔全部寫完之後**最後**寫一個 manifest（`{"batch_id": "B002", "status": "COMMITTED", "record_count": 10000, ...}`），同步 pipeline 只認 manifest。
 
 ### 4.3 Q2：逾時但其實寫成功了，重試怎麼不重複
@@ -217,7 +217,7 @@ ALTER TABLE gold_gmv_daily
     REPLACE PARTITION 202612 FROM gold_gmv_daily_staging;
 ```
 
-重試十次，結果都是「這個月的資料等於 S3 Gold 的這個月」，天生冪等。分區用月而不是日：兩年只有 24 個分區，而一個月的 Gold 聚合只有幾萬列，整月重寫只要幾秒；若用日分區，兩年會有 730 個分區，ClickHouse 的分區過多會拖慢合併與查詢。
+重試十次，結果都是「這個月的資料等於 S3 Gold 的這個月」，天生冪等。分區用月而不是日：一個月的 Gold 聚合只有幾萬列，整月重寫只要幾秒。日分區兩年約 730 個，仍可運作，但 ClickHouse 官方建議多數情況用月分區；分區越細，part 數越多、合併越碎。月分區讓 Gold 只有 24 個分區。
 
 ### 5.2 明細事件表：insert 去重加上 ReplacingMergeTree
 
@@ -238,9 +238,9 @@ ORDER BY (event_date, event_type, event_id)
 TTL event_date + INTERVAL 90 DAY;
 ```
 
-> **候選人**：「即時路徑的每個微批次寫入時帶 `insert_deduplication_token = '<query_id>-<batchId>'`，Spark 重試同一個 batch 時 token 相同，ClickHouse 直接略過。漏網的重複，例如 producer 重送、跨 batch 的重複，再由 ReplacingMergeTree 在合併時收斂。」
+> **候選人**：「即時路徑的每個微批次由多個 Spark task 平行寫入，每個 INSERT 帶 `insert_deduplication_token = '<query_id>-<batchId>-<partitionId>'`——token 必須包含 partition，否則同一批的第二個 INSERT 會被當成重複而丟掉。寫入前以確定性的方式 repartition，讓 Spark 重試同一個 batch 時每個 partition 的內容與 token 都相同，ClickHouse 直接略過。漏網的重複，例如 producer 重送、跨 batch 的重複，再由 ReplacingMergeTree 在合併時收斂。」
 
-排序鍵的設計有一個陷阱：ReplacingMergeTree 以**整個排序鍵**判斷重複。只用 `ORDER BY (event_id)` 去重最直接，但看板最常用的 `event_date`、`event_type` 篩選就無法利用排序；把它們放在前面可以加速查詢，代價是兩筆重複必須在這些欄位上也完全相同——同一個 `event_id` 被 producer 送出兩個不同的 `event_time`，就會變成兩列。所以 `event_date` 要從 producer 的事件時間取，而不是從到達時間。
+排序鍵的設計有一個陷阱：ReplacingMergeTree 以**整個排序鍵**判斷重複。只用 `ORDER BY (event_id)` 去重最直接，但看板最常用的 `event_date`、`event_type` 篩選就無法利用排序；把它們放在前面可以加速查詢，代價是兩筆重複必須在這些欄位上也完全相同——同一個 `event_id` 被 producer 送出時，`event_time` 落在不同日期（或 `event_type` 不同），就會變成兩列。所以 `event_date` 要從 producer 的事件時間取，而不是從到達時間。
 
 看板讀明細時，若需要精確數字，用 `FINAL` 或以 `argMax` 聚合；只看趨勢的 preview 圖塊可以接受合併前的短暫重複。這正好對應 Part 16 的正確性分級：**營收的 finalized 數字讀 `gold_*`，不讀 `events_rt`**。
 
@@ -328,7 +328,7 @@ DLQ 的價值在於**可以重放**：保留原始位元組與 Kafka 位置，�
 
 | 防線 | 在哪裡 | 擋住什麼 |
 |---|---|---|
-| Registry 相容規則 | 寫入時 | 刪欄位、改型別、新增無預設值的必填欄位 |
+| Registry 相容規則 | 寫入時 | 改型別；BACKWARD 擋住新增無預設值的欄位，FULL 再擋住刪除無預設值的欄位（BACKWARD 允許刪欄位，舊 consumer 可能因此壞掉） |
 | Producer CI 的契約測試 | 合併前 | 程式改了事件格式卻沒更新 schema |
 | 明確的 schema 版本 | 每筆訊息 | 不知道這筆資料是哪一版產生的 |
 | 不相容變更走新 topic | 變更流程 | `events.v1` 與 `events.v2` 並行一段時間，消費者逐一遷移 |
@@ -347,7 +347,7 @@ DLQ 的價值在於**可以重放**：保留原始位元組與 Kafka 位置，�
                      ┌─────────────────────────────────┐
                      │ Kafka (MSK) RF=3, 7 days        │
                      └───────┬─────────────────┬───────┘
-              group: realtime│                 │group: lake
+              query: realtime│                 │query: lake
                              ▼                 ▼
                ┌──────────────────┐  ┌──────────────────────┐
                │ Spark A          │  │ Spark B: append raw  │
@@ -419,7 +419,7 @@ DLQ 的價值在於**可以重放**：保留原始位元組與 Kafka 位置，�
 | 先提交 Gold 再同步 vs Spark 雙寫 | 同步的輸入不可變，ClickHouse 故障不影響 source of truth | 雙寫沒有共同交易邊界 | ClickHouse 是唯一的 sink 時，直接寫入即可 |
 | 批次帳本 vs 只靠 checkpoint | 知道每個批次在每個系統的狀態 | Checkpoint 只記錄讀到哪裡 | 只有一個 sink 且它本身支援交易 |
 | `REPLACE PARTITION` vs 增量 insert（Gold） | 天生冪等，回補與日常同步同一套機制 | 增量 insert 重試會重複，修正要算差額 | 單一分區大到整個重寫要數十分鐘 |
-| 月分區 vs 日分區（ClickHouse Gold） | 24 個分區，整月重寫只需數秒 | 730 個分區拖慢合併與查詢 | 單月資料量大到重寫成本過高 |
+| 月分區 vs 日分區（ClickHouse Gold） | 24 個分區，整月重寫只需數秒，符合官方建議 | 分區越細，part 越多、合併越碎 | 單月資料量大到重寫成本過高 |
 | DLQ vs 轉成 0 / 停止管線 | 營收不被污染、管線不停、可重放 | 轉 0 靜默算錯；停止則所有資料延遲 | 契約明確要求「遇到無效資料就停」的金流對帳管線 |
 
 ---

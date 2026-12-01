@@ -274,7 +274,7 @@ Producers → Kafka → Spark Streaming → S3 raw
 
 ### 5.2 更好的回答：兩條路徑，各自只有一個 sink
 
-> **候選人**：「我會把一分鐘的 SLA 和完整的分層拆開。即時路徑只有一跳：從 Kafka 讀、解析、驗證、在一個有界的時間範圍內去重，直接寫進 ClickHouse 的事件表，看板查它。湖倉路徑另一個 consumer group 把原始事件追加進 Bronze，Silver 與 Gold 用每小時或每天的批次產生，因為它們的消費者是分析師與財務報表，要的是完整與正確，而不是秒級。」
+> **候選人**：「我會把一分鐘的 SLA 和完整的分層拆開。即時路徑只有一跳：從 Kafka 讀、解析、驗證、在一個有界的時間範圍內去重，直接寫進 ClickHouse 的事件表，看板查它。湖倉路徑由另一個獨立的 Spark query（各自的 checkpoint 記錄 offset）把原始事件追加進 Bronze，Silver 與 Gold 用每小時或每天的批次產生，因為它們的消費者是分析師與財務報表，要的是完整與正確，而不是秒級。」
 
 ```
                     ┌─────────────────────────────┐
@@ -287,7 +287,7 @@ Producers → Kafka → Spark Streaming → S3 raw
                     │ Kafka (MSK), RF=3, 7 days   │
                     │ key = user_id / session_id  │
                     └──────┬───────────────┬──────┘
-           group: realtime │               │ group: lake
+           query: realtime │               │ query: lake
                            ▼               ▼
             ┌───────────────────┐  ┌───────────────────┐
             │ Spark job A       │  │ Spark job B       │
@@ -367,13 +367,13 @@ Producers → Kafka → Spark Streaming → S3 raw
 
 **哪裡不夠**：列出了功能，但沒有連回需求；而且沒有區分 Kinesis 的兩個服務，這是很常見的混淆：
 
-| 服務 | 本質 | 能否多個 consumer 各自重放 | 適合 |
+| 服務 | 本質 | 能否多個下游各自重放 | 適合 |
 |---|---|---|---|
-| Kafka（MSK） | 分散式 log | 能，每個 consumer group 自己的 offset | 多個下游、需要重放、團隊熟 Kafka 生態 |
-| Kinesis Data Streams | 受管的串流（shard） | 能，保留期內依序號重讀 | 全在 AWS、想把維運降到最低 |
-| Kinesis Data Firehose | 受管的**傳遞**服務 | 否，它把資料送到目的地就結束 | 只需要把事件落到 S3 / Redshift |
+| Kafka（MSK） | 分散式 log | 能，每個 consumer 記錄自己的 offset | 多個下游、需要重放、團隊熟 Kafka 生態 |
+| Kinesis Data Streams | 受管的串流（shard） | 能，保留期內依序號重讀；enhanced fan-out 讓多個 consumer 各有獨立頻寬 | 全在 AWS、想把維運降到最低 |
+| Kinesis Data Firehose（現名 Amazon Data Firehose） | 受管的**傳遞**服務 | 否，它把資料送到目的地就結束 | 只需要把事件落到 S3 / Redshift |
 
-> **更好的回答**：「我選 Kafka，具體是 MSK。原因有三個，都來自需求：一，這個設計有兩個 consumer group 各自以自己的速度消費、各自重放，這正是 log 的模型；二，處理層用 Spark，開源 Spark 內建 Kafka source，而 Kinesis 要靠 Databricks、EMR 或 AWS 開源的 connector；三，『偏好受管服務』用 MSK 滿足。翻轉條件：如果團隊沒有人維運過 Kafka、處理層改用 Flink 或 Lambda，而且下游只有 AWS 服務，我會改選 Kinesis Data Streams；以尖峰 50 MB/s 估計約需 50 個 shard（每個 shard 寫入上限 1 MB/s 或 1,000 筆/s），或直接用 on-demand 模式。Firehose 我只會用在 Phase 1，它不是 Kafka 的替代品。」
+> **更好的回答**：「我選 Kafka，具體是 MSK。原因有三個，都來自需求：一，處理層用 Spark，Spark 官方維護 Kafka source（`spark-sql-kafka-0-10`），而 Kinesis 要靠 Databricks、EMR 或 AWS 開源的 connector；二，兩個 Spark query 各自以自己的速度消費、各自在 checkpoint 記錄 offset、各自重放，Kafka 的保留期與分區模型正好支援——這點 Kinesis 其實也做得到，所以真正的決勝點是第一點；三，『偏好受管服務』用 MSK 滿足。翻轉條件：如果團隊沒有人維運過 Kafka、處理層改用 Flink 或 Lambda，而且下游只有 AWS 服務，我會改選 Kinesis Data Streams；以尖峰 50 MB/s 估計約需 50 個 shard（每個 shard 寫入上限 1 MB/s 或 1,000 筆/s），或直接用 on-demand 模式。Firehose 我只會用在 Phase 1，它不是 Kafka 的替代品。」
 
 Kafka 的大小：7 天保留，平均 11.6 MB/s × 86,400 × 7 ≈ 7 TB，三副本約 21 TB 原始磁碟需求；生產端開啟 ZSTD 壓縮後實際會小很多。分區數由消費端平行度決定：兩個 Spark job 各希望有 48–64 個 task，取 64 個分區，尖峰時每個分區不到 1 MB/s，遠低於單分區的上限。
 
@@ -458,7 +458,7 @@ ClickHouse 的熱資料保留多久也要說：事件明細保留 30–90 天（
 | Parquet + ZSTD vs JSON.gz | 欄位裁剪、統計下推、可切分，約 8 倍壓縮 | gzip 串流不可切分、每次讀全部欄位 | Bronze 若必須保留原始位元組做稽核，可另存一份壓縮 JSON |
 | `event_date` + `event_type` vs `hash(user_id)` | 符合 95% 查詢的篩選條件，可剪枝 | hash 無法剪枝，分區數乘上 bucket 數 | 若主要查詢是單一使用者的歷程，改用排序或服務層索引 |
 | 兩條單一 sink 路徑 vs 三跳串流 | p95 約 30 秒，兩邊獨立失敗、獨立重放 | 每多一跳加一次 trigger 與提交延遲，約 170 秒 | 新鮮度放寬到 15 分鐘以上時，可改成單一路徑的增量批次 |
-| MSK vs Kinesis Data Streams | 多 consumer group、Spark 原生 Kafka source | Kinesis 在開源 Spark 需額外 connector | 團隊無 Kafka 經驗、處理層不是 Spark、只有 AWS 下游 |
+| MSK vs Kinesis Data Streams | Spark 官方維護的 Kafka source | Kinesis 在開源 Spark 需額外 connector | 團隊無 Kafka 經驗、處理層不是 Spark、只有 AWS 下游 |
 | Spark vs Flink | 一分鐘 SLA 下微批次足夠，批次與串流共用程式碼 | Flink 的毫秒延遲用不到，多一套技術棧 | 出現秒級以下需求或大量 timer 型狀態 |
 | ClickHouse vs Athena（看板） | 百毫秒級、固定成本、高並發 | 依掃描量計價，每分鐘刷新的看板成本與延遲不可控 | 看板很少人看、刷新間隔一小時以上 |
 

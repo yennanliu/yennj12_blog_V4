@@ -125,7 +125,7 @@ sequenceDiagram
 
 | 寫法 | 重跑 batch 42 時 | 保證 |
 |---|---|---|
-| Spark 內建 file sink（`format("parquet")`） | 寫出新檔案；`_spark_metadata` log 只記錄一次 batch 42 的檔案 | 對**讀 `_spark_metadata` 的 Spark** 是 exactly-once；直接列目錄的 Athena 會看到兩份 |
+| Spark 內建 file sink（獨立的 streaming query 以 `format("parquet")` 寫出） | 寫出新檔案；`_spark_metadata` log 只記錄一次 batch 42 的檔案 | 對**讀 `_spark_metadata` 的 Spark** 是 exactly-once；直接列目錄的 Athena 會看到兩份。在 `foreachBatch` 裡寫 Parquet 不會產生 `_spark_metadata`，沒有這個保證 |
 | `foreachBatch` 自己寫 S3 | 再寫一次，除非你用 `batchId` 判斷 | at-least-once |
 | `foreachBatch` 寫 Delta，帶 `txnAppId` + `txnVersion=batchId` | Delta 發現此版本已提交，略過 | 冪等，等同 exactly-once 效果 |
 | `foreachBatch` 寫 Iceberg，把 `batchId` 寫進 snapshot 屬性並先檢查 | 已存在就略過 | 冪等（需自行實作檢查） |
@@ -148,7 +148,7 @@ query = (events.writeStream
            .start())
 ```
 
-`txnAppId` 必須跨重啟保持不變，且**不能**和 checkpoint 一起被刪掉重建——否則新 query 的 `batchId` 從 0 重新開始，會被誤判為已經寫過而被略過。
+`txnAppId` 在同一個 checkpoint 的生命週期內必須保持不變；一旦刪除並重建 checkpoint，就**必須換一個新的** `txnAppId`——否則新 query 的 `batchId` 從 0 重新開始，會被 Delta 誤判為已經寫過而略過。
 
 ### 3.2 兩個 sink 之間的一致性
 
@@ -161,7 +161,7 @@ query = (events.writeStream
 | ✓ | ✓ | 一致 | 兩邊都可能重複（若非冪等） |
 | ✓ | ✗ | 不一致 | 第一個 sink 重複 |
 | ✗ | — | 都沒寫 | 正常重寫 |
-| ✓ | crash 前 ✓，但 client 逾時 | 不知道 | 第二個 sink 重複 |
+| ✓ | crash 前 ✓，但 client 逾時 | 不知道 | 兩個 sink 都可能重複（若非冪等） |
 
 核心事實是：**S3 和 Kafka 之間沒有共同的交易邊界**，沒有任何寫入順序能讓它們「一起成功或一起失敗」。
 
@@ -187,7 +187,7 @@ query = (events.writeStream
 | 冪等寫入 | 同一個鍵寫兩次結果相同 | upsert / MERGE by `event_id`；Delta `txnVersion` |
 | 交易式 sink | source offset 與輸出在同一個交易提交 | Kafka transactions（read-process-write 都在 Kafka 內） |
 | 交易式表格式 | 原子的 snapshot 提交 | Iceberg、Delta 的 commit |
-| 兩階段提交 | coordinator 協調多方 pre-commit 與 commit | Flink 的 `TwoPhaseCommitSinkFunction` 寫 Kafka |
+| 兩階段提交 | coordinator 協調多方 pre-commit 與 commit | Flink `KafkaSink`（`DeliveryGuarantee.EXACTLY_ONCE`，基於 checkpoint 的兩階段提交） |
 
 > **更好的回答**：「我會說得更精確：**at-least-once 交付，加上冪等的 sink，達成 exactly-once 的效果**。上游保證不漏——Kafka producer 用 `acks=all`、`enable.idempotence=true`、replication factor 3、`min.insync.replicas=2`；Spark 用 checkpoint 保證失敗後重讀。下游保證不重——每個 sink 用它最便宜的冪等方式。這比在 Spark 和多個外部系統之間做分散式交易簡單得多，也是業界最常見的做法。」
 
@@ -208,7 +208,7 @@ query = (events.writeStream
         ┌─────────┐                             ┌─────────┐
         │ Kafka A │                             │ Kafka A │
         └──┬───┬──┘                             └────┬────┘
-   group1  │   │ group2                              ▼
+   query1  │   │ query2                              ▼
            ▼   ▼                             ┌───────────────┐
    ┌───────┐   ┌───────┐                     │ Spark: clean, │
    │Spark 1│   │Spark 2│                     │ enrich        │
@@ -225,7 +225,7 @@ query = (events.writeStream
  - clean logic runs twice                - one more hop (~15-30 s)
 ```
 
-> **候選人**：「如果 Kafka B 只是為了餵 S3，我選 A：兩個 consumer group 從 A 各讀各的，沒有額外的一跳，也是 Part 16 架構圖的形狀。如果清洗與擴充的邏輯昂貴、而且有三個以上的團隊要消費清洗後的資料，我選 B，讓 B 成為一個有 schema 契約的 processed topic。不論哪一種，原則相同：**一個 job 只寫一個 sink，source of truth 可以重放，每個 sink 冪等**。」
+> **候選人**：「如果 Kafka B 只是為了餵 S3，我選 A：兩個獨立的 Spark query 從 A 各讀各的（各自的 checkpoint 記錄 offset），沒有額外的一跳，也是 Part 16 架構圖的形狀。如果清洗與擴充的邏輯昂貴、而且有三個以上的團隊要消費清洗後的資料，我選 B，讓 B 成為一個有 schema 契約的 processed topic。不論哪一種，原則相同：**一個 job 只寫一個 sink，source of truth 可以重放，每個 sink 冪等**。」
 
 ---
 
@@ -277,7 +277,7 @@ df.dropDuplicates(["event_id"])
    .dropDuplicatesWithinWatermark(["event_id"]))
 ```
 
-> **候選人**：「三個限制。第一，沒有 watermark 時，Spark 必須永遠記住每一個看過的 `event_id`，state 無限成長。第二，加了 watermark 之後，傳統的 `dropDuplicates` 必須把事件時間欄位放進鍵，state 才能過期；這代表重送時 `event_time` 必須完全相同。Spark 3.5 的 `dropDuplicatesWithinWatermark` 解決了這個問題，只用 `event_id` 當鍵。第三，watermark 之外的重複會穿過去：state 已經清掉，Spark 不記得見過它。所以串流去重只能是第一道防線。」
+> **候選人**：「三個限制。第一，沒有 watermark 時，Spark 必須永遠記住每一個看過的 `event_id`，state 無限成長。第二，加了 watermark 之後，傳統的 `dropDuplicates` 必須把事件時間欄位放進鍵，state 才能過期；這代表重送時 `event_time` 必須完全相同。Spark 3.5 的 `dropDuplicatesWithinWatermark` 解決了這個問題，只用 `event_id` 當鍵。第三，比 watermark 還舊的事件會被去重運算子**直接丟棄**（計入 `numRowsDroppedByWatermark`），不論它是重複還是第一次出現的晚到事件。所以串流去重只能是第一道防線，晚到事件要靠 Bronze 補回來。」
 
 State 的大小也要估一下：
 
@@ -289,7 +289,7 @@ bytes per key (assumed)   ≈ 100 B (key + timestamp + RocksDB overhead)
 state size (peak)         ≈ 180 M × 100 B      ≈ 18 GB  → RocksDB state store
 ```
 
-18 GB 放在 executor 記憶體裡會很吃緊，所以要用 RocksDB state store。若把 watermark 拉到 24 小時，state 會變成約 430 GB，這時應該承認串流去重不划算，把長尾交給 Silver 的批次去重。
+18 GB 放在 executor 記憶體裡會很吃緊，所以要用 RocksDB state store。若把 watermark 拉到 24 小時，state 會變成約 100 GB（一天 10 億個鍵 × 100 B），這時應該承認串流去重不划算，把長尾交給 Silver 的批次去重。
 
 ---
 
@@ -307,7 +307,7 @@ state size (peak)         ≈ 180 M × 100 B      ≈ 18 GB  → RocksDB state s
 |---|---|
 | 無狀態的 select / filter / 寫檔 | **不會被丟**，照常寫出 |
 | 視窗聚合（append 模式） | 對已關閉的視窗會被丟；Spark 只保證不丟「延遲在門檻內」的資料 |
-| `dropDuplicates` 加 watermark | 去重 state 可能已過期，重複會穿過 |
+| `dropDuplicates` 加 watermark | 比 watermark 舊的列會被丟棄（包括非重複的晚到事件） |
 | stream-stream join | 超過 watermark 的列可能找不到對象 |
 
 所以「watermark 會丟掉晚到資料」不是普遍成立的，必須說出是哪一個運算子。可觀測的訊號是 streaming progress 中各 state 運算子的 `numRowsDroppedByWatermark`。
@@ -331,7 +331,7 @@ state size (peak)         ≈ 180 M × 100 B      ≈ 18 GB  → RocksDB state s
                          (partition overwrite, idempotent)
 ```
 
-> **候選人**：「每天的批次先查出『今天到達、但事件日期是過去』的日期集合，只重建那幾天的 Silver 與 Gold，用分區覆寫所以重跑是冪等的。即時路徑則照常把晚到事件寫進 ClickHouse 事件表，preview 的數字會自己慢慢收斂。若要更即時，可以在即時 job 裡加一個分支：`kafka_timestamp - event_time` 超過 2 小時的事件另外寫一份到 late 表，觸發小時級的重算。」
+> **候選人**：「每天的批次先查出『今天到達、但事件日期是過去』的日期集合，只重建那幾天的 Silver 與 Gold，用分區覆寫所以重跑是冪等的。即時路徑的去重運算子會丟掉超過 1 小時 watermark 的事件，所以 preview 只涵蓋 watermark 內的資料，超過的部分由 Bronze 經每日重建反映到 finalized。若要更即時，可以在即時 job 的去重**之前**加一個分支：`kafka_timestamp - event_time` 超過門檻的事件另外寫一份到 late 表，觸發小時級的重算。」
 
 決定「多晚算晚」要看分佈，而不是拍腦袋。先量測 `ingest_time - event_time`：
 
