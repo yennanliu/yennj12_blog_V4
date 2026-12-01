@@ -16,7 +16,7 @@ series: ["de-system-design-interview"]
 > DE 系統設計考的不是你認得幾個方框，而是你能不能**從查詢模式與資料量倒推出每個方框為什麼在那裡**。  
 > 先問、再算、後畫——順序對了，後面四十分鐘才有東西可以深挖。
 
-這個系列共十五篇，寫給準備 Data Engineer（DE）系統設計面試的人，由淺入深分成四段：Part 1 到 Part 4 是基本功，Part 5 到 Part 9 把五個最常被追問的主題展開成策略選單，Part 10 是一場完整的模擬面試，Part 11 到 Part 15 是五個產業案例。Part 1 給你兩樣東西：一套每題都能套用的**六步答題框架**，以及後面各篇會反覆用到的**資料系統基本功**。讀完你應該能在面試前十分鐘把題目收斂成「幾個數字加一組取捨」，而不是一張工具清單。
+這個系列共十八篇，寫給準備 Data Engineer（DE）系統設計面試的人，由淺入深分成五段：Part 1 到 Part 4 是基本功，Part 5 到 Part 9 把五個最常被追問的主題展開成策略選單，Part 10 是一場完整的模擬面試，Part 11 到 Part 15 是五個產業案例，Part 16 到 Part 18 把一場追問式面試逐題拆解，對照第一反應與更好的回答。Part 1 給你兩樣東西：一套每題都能套用的**六步答題框架**，以及後面各篇會反覆用到的**資料系統基本功**。讀完你應該能在面試前十分鐘把題目收斂成「幾個數字加一組取捨」，而不是一張工具清單。
 
 ---
 
@@ -362,6 +362,9 @@ exactly-once    each record's effect is applied once
 - [Part 13：叫車業案例——即時位置、供需與行程資料](/posts/de-system-design-interview-part13-ride-hailing-geo-realtime-zh/)
 - [Part 14：影音串流案例——觀看事件、特徵平台與實驗指標](/posts/de-system-design-interview-part14-streaming-media-feature-platform-zh/)
 - [Part 15：資安 SaaS 案例——多租戶威脅偵測儀表板](/posts/de-system-design-interview-part15-cybersecurity-saas-dashboard-zh/)
+- [Part 16：電商即時分析追問演練（一）——需求、估算與架構選型](/posts/de-system-design-interview-part16-ecommerce-realtime-requirements-architecture-zh/)
+- [Part 17：電商即時分析追問演練（二）——Checkpoint、雙寫與事件正確性](/posts/de-system-design-interview-part17-ecommerce-checkpoint-dual-write-correctness-zh/)
+- [Part 18：電商即時分析追問演練（三）——服務層一致性、回補與 Schema 演進](/posts/de-system-design-interview-part18-ecommerce-serving-consistency-backfill-schema-zh/)
 
 **延伸閱讀**
 
