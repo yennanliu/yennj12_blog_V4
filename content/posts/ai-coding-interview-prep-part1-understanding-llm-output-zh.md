@@ -18,13 +18,15 @@ series: ["ai-coding-interview-prep"]
 
 有些 coding 面試允許你使用 AI 助手，有些請你 review 一段 AI 寫的程式碼，也有些會問你怎麼在團隊裡運用 coding Agent。這些形式考的都是同一件事：**你是否理解 LLM 的輸出到底是什麼，以及在相信它之前該看哪裡？**
 
-這個系列分五篇談這項能力：
+這個系列的前五篇談這項能力：
 
 1. **理解 LLM 的輸出**：輸出怎麼產生、為什麼會以特定方式出錯（本篇）
 2. **檢查輸出品質**：依風險大小決定要走多遠的驗證階梯
 3. **與 LLM 協作**：工作循環、上下文與任務切分
 4. **改善輸出結果**：先找出是哪個輸入出問題，再去改寫 prompt
 5. **為 Agent 撰寫規格**：把任務變成 Agent 能自我檢查的合約
+
+後五篇（Part 6–10）是**模擬面試實錄**：經典題、自然語言 BI 工具的新增與修改圖表、審查 AI 寫的 PR，以及帶著 Agent 在陌生 codebase 除錯，把前五篇的觀念放進真實的面試情境。
 
 本篇的論點：**LLM 產生的是對輸入「最合理的接續」，而不是經過驗證的答案。因此流暢不等於正確，你的工作是知道兩者在哪裡分開。**
 
@@ -242,5 +244,10 @@ def recent_orders(db, user_id):
 - [Part 3：與 LLM 協作](/posts/ai-coding-interview-prep-part3-working-with-llms-zh/)
 - [Part 4：改善輸出結果](/posts/ai-coding-interview-prep-part4-improving-results-zh/)
 - [Part 5：為 Agent 撰寫規格](/posts/ai-coding-interview-prep-part5-specs-for-agents-zh/)
+- [Part 6：模擬面試實錄：經典題](/posts/ai-coding-interview-prep-part6-mock-classic-problems-zh/)
+- [Part 7：模擬面試實錄：自然語言 BI 工具（上）新增圖表](/posts/ai-coding-interview-prep-part7-mock-nl-bi-new-charts-zh/)
+- [Part 8：模擬面試實錄：自然語言 BI 工具（下）修改圖表與報表](/posts/ai-coding-interview-prep-part8-mock-nl-bi-editing-reports-zh/)
+- [Part 9：模擬面試實錄：審查 AI 寫的 PR](/posts/ai-coding-interview-prep-part9-mock-reviewing-ai-pr-zh/)
+- [Part 10：模擬面試實錄：帶著 Agent 在陌生 codebase 除錯](/posts/ai-coding-interview-prep-part10-mock-agent-unfamiliar-codebase-zh/)
 
-相關文章：[Claude Code 上下文視窗深入解析](/posts/claude-code-上下文-window-deep-dive-zh/) · [Claude Code 最佳實踐](/posts/claude-code-best-practices-zh/)
+相關文章：[Claude Code 上下文視窗深入解析](/posts/claude-code-context-window-deep-dive-zh/) · [Claude Code 最佳實踐](/posts/claude-code-best-practices-zh/)

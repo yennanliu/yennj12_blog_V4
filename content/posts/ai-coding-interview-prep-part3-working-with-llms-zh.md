@@ -105,7 +105,7 @@ flowchart LR
 - **用摘要重置。** 當 session 開始原地打轉，請模型簡短摘要學到了什麼、決定了什麼，然後開一個新 session，把摘要貼進去。
 - **把長期規則放進專案指示檔。** 多數 coding Agent 每次 session 都會讀 repo 根目錄的某個檔案（依工具而定，例如 `CLAUDE.md` 或 `AGENTS.md`）。把建置指令、測試指令和慣例寫在那裡一次，不用每個 prompt 重複。保持簡短且最新：又長又過時的指示檔，每次請求都會吃掉上下文。
 
-實際上一個 Agent 如何管理這件事，可參考 [上下文視窗深入解析](/posts/claude-code-上下文-window-deep-dive-zh/)。
+實際上一個 Agent 如何管理這件事，可參考 [上下文視窗深入解析](/posts/claude-code-context-window-deep-dive-zh/)。
 
 ---
 
@@ -241,5 +241,10 @@ Part 4 會談輸出仍然不夠好時該怎麼辦：如何找出是哪個輸入�
 - **Part 3：與 LLM 協作**（本篇）
 - [Part 4：改善輸出結果](/posts/ai-coding-interview-prep-part4-improving-results-zh/)
 - [Part 5：為 Agent 撰寫規格](/posts/ai-coding-interview-prep-part5-specs-for-agents-zh/)
+- [Part 6：模擬面試實錄：經典題](/posts/ai-coding-interview-prep-part6-mock-classic-problems-zh/)
+- [Part 7：模擬面試實錄：自然語言 BI 工具（上）新增圖表](/posts/ai-coding-interview-prep-part7-mock-nl-bi-new-charts-zh/)
+- [Part 8：模擬面試實錄：自然語言 BI 工具（下）修改圖表與報表](/posts/ai-coding-interview-prep-part8-mock-nl-bi-editing-reports-zh/)
+- [Part 9：模擬面試實錄：審查 AI 寫的 PR](/posts/ai-coding-interview-prep-part9-mock-reviewing-ai-pr-zh/)
+- [Part 10：模擬面試實錄：帶著 Agent 在陌生 codebase 除錯](/posts/ai-coding-interview-prep-part10-mock-agent-unfamiliar-codebase-zh/)
 
 相關文章：[Claude Code 開發工作流程](/posts/claude-code-development-workflow-zh/)
