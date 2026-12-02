@@ -145,6 +145,7 @@ C0 是整個專案的地基。#36 的內容：
             v
  +----------------------+   read-only DB, EXPLAIN first, timeout, row cap
  | executor + checks    |   reconcile(): grouped totals == ungrouped total
+ |                      |   (additive metrics, grouped, no limit, not truncated)
  +----------------------+
 ```
 
@@ -153,11 +154,11 @@ C0 是整個專案的地基。#36 的內容：
 | 層 | 防的是什麼 | 怎麼證明它有效 |
 |---|---|---|
 | 輸出 schema 列舉名稱 | 模型發明不存在的指標 | `test_prompt.py` 檢查 schema 是 strict 且列舉的 |
-| 不送資料列 | 資料外洩到 prompt | 測試直接檢查實際送出的 prompt 內容 |
+| 不送查詢結果的資料列 | 查詢結果流進 prompt | 測試檢查實際送出的 prompt 裡沒有 fixture 的資料列。注意範圍：prompt 仍會帶語意層目錄、**抽樣的維度值**、目前的報表與圖表 spec，以及最近 8 輪對話；這個測試只證明「查詢結果不會被送出」，不證明「敏感資料不可能進 prompt」 |
 | 驗證器 + 一次修復 | 結構錯誤的 spec | orchestrator 測試涵蓋修復迴圈與「第二次仍錯就停」 |
 | 編譯器 | 指標過濾條件把分組整個吃掉 | `SUM(CASE WHEN … THEN … END)`，過濾放在聚合內 |
 | 兩層 guard | 寫入、跨表、危險函式 | 14 種被禁止的語句，**每一層單獨都能擋下全部**；在可寫的 DB 副本上測，檔案 bytes 不變 |
-| `reconcile()` | 錯的 join 造成重複計算 | 故意寫一個錯的多對一 join，確認它被抓到 |
+| `reconcile()` | 錯的 join 造成重複計算 | 故意寫一個錯的多對一 join，確認它被抓到。只在「加總型指標、有分組、沒有明確 limit、沒被截斷」時執行，所以 top-N 查詢不受這層保護 |
 
 **為什麼這在面試裡值錢**：「你怎麼讓 AI 系統的數字可信？」是 AI 產品面試最常見的追問之一。這張表就是答案：模型只做它擅長的（理解意圖、選擇），所有「數字必須正確」的部分交給確定性、可測試的程式碼。
 
@@ -174,7 +175,7 @@ C0 是整個專案的地基。#36 的內容：
    <sha 1>  test(b3): failing compiler tests  <- collection failed: llm_bi.sql missing
 ```
 
-每個 stage 都是 `test:` commit 在 `feat:` 之前，PR 描述寫明「先失敗幾個、後來通過幾個」：
+每個 stage 都是 `test:` commit 在 `feat:` 之前，PR 描述寫明「先失敗幾個、後來通過幾個」。要分清楚兩種紅燈：「斷言失敗」證明測試真的在檢查行為；「collection 失敗」（模組還不存在）只證明順序是測試先行，還沒證明任何斷言抓得到錯：
 
 | PR | 失敗測試先行 | 完成後 |
 |---|---|---|
@@ -185,7 +186,7 @@ C0 是整個專案的地基。#36 的內容：
 
 TDD 在這裡還抓到一個非 AI 的 bug：#46 在手算期望數字時發現，`price_band` 的 `CASE … ELSE 'large'` 會把金額為 NULL 的訂單歸到 `large`。如果是先寫實作再補測試，測試的期望值很可能就是照著錯的實作抄的。
 
-**為什麼這在面試裡值錢**：面試官會看你的 git 歷史。紅燈 commit 在綠燈 commit 之前，是「這個測試真的測到東西」最便宜的證明，也是 [Part 10](/posts/ai-coding-interview-prep-part10-mock-agent-unfamiliar-codebase-zh/) 說的「這個測試現在必須是紅的」。
+**為什麼這在面試裡值錢**：面試官會看你的 git 歷史。紅燈 commit 在綠燈 commit 之前，是「測試先於實作」最便宜的證明；如果紅燈是斷言失敗而不只是 import 失敗，它同時證明了「這個測試真的測到東西」，也是 [Part 10](/posts/ai-coding-interview-prep-part10-mock-agent-unfamiliar-codebase-zh/) 說的「這個測試現在必須是紅的」。
 
 ---
 
@@ -275,7 +276,7 @@ demo script 第一次跑時，有一題是「依產品類別看前 5 名營收�
 好的回答不迴避「程式碼是 Agent 寫的」，而是指出判斷在哪裡：規格和驗收條件、contract 的設計、「LLM 不寫 SQL」這個架構決定、eval 失敗的分類，以及發現 tech design 的 API 假設錯誤。每一項都附 PR 編號。
 
 **Q2.「為什麼不讓 LLM 直接產生 SQL？它明明會寫。」**\
-因為錯的 SQL 不會報錯，只會給出看似合理的錯誤數字（例如 fan-out 重複計算）。讓 LLM 只產生受 schema 約束的 query spec，SQL 由編譯器產生、由兩層 guard 檢查、由 `reconcile()` 對帳，每一層都可以被測試。代價是表達能力受限於語意層，所以需要「不支援」和「追問」兩種回應。
+因為錯的 SQL 不會報錯，只會給出看似合理的錯誤數字（例如 fan-out 重複計算）。讓 LLM 只產生受 schema 約束的 query spec，SQL 由編譯器產生、由兩層 guard 檢查、由 `reconcile()` 對帳（只涵蓋加總型、有分組、沒有 limit 也沒被截斷的查詢），每一層都可以被測試。代價是表達能力受限於語意層，所以需要「不支援」和「追問」兩種回應。
 
 **Q3.「contract 為什麼要附 51 個範例，schema 不夠嗎？」**\
 schema 只說明形狀，範例說明行為：空結果長什麼樣、版本衝突回什麼、部分失敗怎麼表示。前端的 mock server 直接播放這些範例，後端的測試驗證同一份 schema，兩邊才能在不溝通的情況下並行。
@@ -297,7 +298,7 @@ schema 只說明形狀，範例說明行為：空結果長什麼樣、版本衝�
 - **eval 先分類再修**：71% → 100% 的 12 個失敗修在四個不同的地方，其中一類是真的程式 bug。
 - 能講出**抓到 AI 錯誤假設**（#54）和**系統拒絕錯的問題**（#60），比講產量更有說服力。
 
-下一篇 Part 12 是同一個專案的另一面：939 個測試全過，第一次接上真的模型時，每一個請求都失敗了。
+下一篇 Part 12 是同一個專案的另一面：930 多個測試全過，第一次接上真的模型時，每一個請求都失敗了。
 
 ---
 
@@ -314,6 +315,6 @@ schema 只說明形狀，範例說明行為：空結果長什麼樣、版本衝�
 - [Part 9：模擬面試實錄：審查 AI 寫的 PR](/posts/ai-coding-interview-prep-part9-mock-reviewing-ai-pr-zh/)
 - [Part 10：模擬面試實錄：帶著 Agent 在陌生 codebase 除錯](/posts/ai-coding-interview-prep-part10-mock-agent-unfamiliar-codebase-zh/)
 - **Part 11：專案覆盤（上）：2 小時 20 分、25 個 PR 做對了什麼**（本篇）
-- [Part 12：專案覆盤（下）：939 個測試全過，真實呼叫卻全部失敗](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)
+- [Part 12：專案覆盤（下）：930 多個測試全過，真實呼叫卻全部失敗](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)
 - [Part 13：60 分鐘操作流程：SCOPE → SLICE → GROW → PROVE](/posts/ai-coding-interview-prep-part13-60-minute-workflow-zh/)
 - [Part 14：把專案變成面試素材：STAR 故事、自我解釋檢查與出題](/posts/ai-coding-interview-prep-part14-turning-projects-into-interview-stories-zh/)

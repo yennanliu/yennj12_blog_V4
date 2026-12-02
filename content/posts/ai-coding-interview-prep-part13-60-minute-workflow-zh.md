@@ -28,7 +28,7 @@ series: ["ai-coding-interview-prep"]
 
 | 保留（專案做對的） | 修正（專案踩過的坑） |
 |---|---|
-| 先定義什麼叫「對」：規格和測試 | 真實整合要**提前**，不要留到最後（#58：939 個測試全過，真實呼叫全失敗） |
+| 先定義什麼叫「對」：規格和測試 | 真實整合要**提前**，不要留到最後（#58：930 多個測試全過，真實呼叫全失敗） |
 | 確定性的程式碼包住 AI：AI 只產生結構，邏輯由程式碼負責 | 每個 diff 都要看過、講出來，不要整包合併（千行 PR 六分鐘合併） |
 | 用數字證明改進：eval 71% → 100%（#59） | 只用一個 Agent、一條主線，不要讓兩個 Agent 做重複的工作（#36 和 #37） |
 
@@ -36,9 +36,9 @@ series: ["ai-coding-interview-prep"]
 
 ```
  the project (140 min)
- |<-- spec 31 -->|<--------- build offline 73 --------->|<- real 19 ->|demo|
-                                                         ^
-                                                         first real call
+ |<-- spec 31 -->|<--------- build offline 73 --------->|gap 8|<- real 19 ->|demo|
+                                                               ^
+                                                               first real call (min 112)
 
  the interview (60 min)
  |SCOPE|READ |<---- SLICE ---->|<------ GROW ------>|PROVE|EXPLAIN|
@@ -208,11 +208,21 @@ def run_eval(ask):
     failures = []
     for question, expected in CASES:
         got = ask(question)
-        if not matches(got, expected):
+        if not matches(got, expected):   # you write this; see below
             failures.append((question, expected, got))
     print(f"{len(CASES) - len(failures)}/{len(CASES)}")
     return failures   # classify these by root cause before touching the prompt
+
+
+def matches(got, expected):
+    if expected == "REFUSE":
+        return got.get("intent") == "unsupported"
+    spec = got.get("spec") or {}
+    # compare only the fields the case pins down; extra fields are allowed
+    return all(sorted(spec.get(k) or []) == sorted(v) for k, v in expected.items())
 ```
+
+`matches` 故意只比對案例有寫的欄位：「營收依地區」不在乎模型有沒有多加排序。如果你的系統拒絕時用的意圖名稱不是 `unsupported`，改成你自己的。
 
 **說出來**：「這 8 題全過，但我就是用這 8 題調 prompt 的，所以可能過擬合。上線前要另外準備一份沒用來調整的保留集。」這句話直接回應了 [Part 12](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/) 的問題 4。
 
@@ -238,9 +248,12 @@ def run_eval(ask):
 | 8 分 | 迷你規格和驗收條件寫好 | 直接縮小範圍，砍到能寫完為止 |
 | 30 分 | 真實的端到端路徑跑通，並 commit | 放棄次要功能，專心打通 |
 | 48 分 | 主要功能完成 | 停止加功能，改成補測試 |
-| 55 分 | 全部測試通過 | 用 revert 回到上一個綠燈的 commit |
+| 55 分 | 全部測試通過 | 失敗的是新功能：revert 那個功能的 commit；失敗的是新加的邊界測試：保留紅燈，說明它抓到什麼 |
 
-最後一列是很多人做不到的：第 55 分鐘測試還是紅的，正確的做法是 revert，而不是在最後 5 分鐘賭一把。**一個能跑、範圍較小的版本，永遠比一個做比較多但跑不起來的版本好。** GROW 階段每一步都 commit，就是為了讓這個 revert 有地方可以回去。
+最後一列是很多人做不到的：第 55 分鐘測試還是紅的，正確的做法不是在最後 5 分鐘賭一把。先看紅的是什麼：
+
+- **新功能把東西改壞了**：revert 那個功能的 commit，回到上一個綠燈。**一個能跑、範圍較小的版本，永遠比一個做比較多但跑不起來的版本好。** GROW 階段每一步都 commit，就是為了讓這個 revert 有地方可以回去。
+- **新加的邊界測試抓到一個早就存在的 bug**：不要 revert。回到上一個 commit 只會把測試刪掉、把 bug 留下，看起來是綠的，其實沒有更正確。保留那個紅燈（或標成 `xfail` 並寫明原因），在收尾時說「這個測試抓到一個我還沒修的 bug，影響是…，修法是…」。
 
 ---
 
@@ -339,6 +352,6 @@ revert 到上一個綠燈的 commit，然後用剩下的時間說明：做到哪
 - [Part 9：模擬面試實錄：審查 AI 寫的 PR](/posts/ai-coding-interview-prep-part9-mock-reviewing-ai-pr-zh/)
 - [Part 10：模擬面試實錄：帶著 Agent 在陌生 codebase 除錯](/posts/ai-coding-interview-prep-part10-mock-agent-unfamiliar-codebase-zh/)
 - [Part 11：專案覆盤（上）：2 小時 20 分、25 個 PR 做對了什麼](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/)
-- [Part 12：專案覆盤（下）：939 個測試全過，真實呼叫卻全部失敗](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)
+- [Part 12：專案覆盤（下）：930 多個測試全過，真實呼叫卻全部失敗](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)
 - **Part 13：60 分鐘操作流程：SCOPE → SLICE → GROW → PROVE**（本篇）
 - [Part 14：把專案變成面試素材：STAR 故事、自我解釋檢查與出題](/posts/ai-coding-interview-prep-part14-turning-projects-into-interview-stories-zh/)

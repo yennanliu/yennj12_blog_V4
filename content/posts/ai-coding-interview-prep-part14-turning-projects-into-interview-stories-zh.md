@@ -64,13 +64,13 @@ STAR 是 Situation（情境）、Task（任務）、Action（行動）、Result�
 
 | | 內容 |
 |---|---|
-| **S** | 939 個離線測試全過，覆蓋率 97%。第一次接上真的 API key。 |
+| **S** | 930 多個離線測試全過，覆蓋率 97%。第一次接上真的 API key。 |
 | **T** | 讓 `POST /api/chat` 在真實模型上跑起來。 |
 | **A** | 每一個請求都回 `llm_unavailable`。log 裡看不到原因，因為 400 被包成 503 之後原因就被吃掉了。我先讓 log 保留真正的錯誤，看到 API 說 schema 有 19 個 union，上限是 16。修正是讓可選欄位用 `""` 和 `[]` 表示未設定，降到 9 個。然後加了 `test_schema_stays_under_the_union_limit`，用 API 的方式計算 union 數量。 |
 | **R** | 修正後用真實 API 驗證，「revenue by region last 3 months」回傳有效的 `create_chart`。這條外部限制現在由離線測試守住。 |
 | **學到的** | mock 讓我看不到一整類錯誤：外部 API 對請求本身的限制。如果重來，我會在第一個 NL stage 就用真的 key 打通一個請求。 |
 
-這個故事最容易講成防守。關鍵是**主動說出**「939 個測試沒有一個抓到」，然後馬上接「所以我把那條限制搬進了離線測試」。弱點和修正放在同一句話裡，就從扣分變成加分。
+這個故事最容易講成防守。關鍵是**主動說出**「930 多個測試沒有一個抓到」，然後馬上接「所以我把那條限制搬進了離線測試」。弱點和修正放在同一句話裡，就從扣分變成加分。
 
 ### 故事 3：用 eval 系統性改善 prompt（#59）
 
@@ -98,7 +98,11 @@ STAR 是 Situation（情境）、Task（任務）、Action（行動）、Result�
 ```
 
 ```bash
+# GNU coreutils (Linux); on macOS use gshuf from `brew install coreutils`
 git ls-files 'src/**/*.py' | shuf -n 5
+
+# works anywhere Python 3 is installed
+git ls-files 'src/**/*.py' | python3 -c 'import sys, random; print("".join(random.sample(sys.stdin.readlines(), 5)), end="")'
 ```
 
 以這個專案為例，下面是三個核心檔案裡最可能被追問的點，以及「說得出來」和「說不出來」的差別：
@@ -107,7 +111,7 @@ git ls-files 'src/**/*.py' | shuf -n 5
 |---|---|---|
 | 「`guard.py` 為什麼兩層？」 | 「比較安全」 | 「sqlglot 檢查的是解析出來的 SQL，authorizer 檢查的是 SQLite 實際要執行的操作。parser 可能跟 SQLite 的解析有落差，兩層各自都能擋下全部 14 種禁止語句，任一層有漏洞，另一層還在。」 |
 | 「`compiler.py` 的 filter 為什麼放在 `SUM` 裡面？」 | 「AI 這樣寫的」 | 「放在 `WHERE` 會讓沒有符合條件的分組整列消失。例如『各區的已付款營收』，某區沒有已付款訂單，`WHERE` 會讓那一區不見，放在聚合裡則是那一格為空。」 |
-| 「`orchestrator.py` 為什麼只修復一次？」 | 「避免無限迴圈」 | 「第一次失敗通常是格式問題，帶著 validator 的錯誤修一次就夠了。第二次還錯，代表模型理解錯了問題，再呼叫只會增加延遲和成本，不如回 400 讓使用者換個說法。」 |
+| 「`orchestrator.py` 為什麼只修復一次？」 | 「避免無限迴圈」 | 「第一次失敗通常是格式問題，帶著 validator 的錯誤修一次就夠了。第二次還錯，代表模型理解錯了問題，再呼叫只會增加延遲和成本。spec 驗證失敗回 400，讓使用者換個說法；如果是模型的輸出根本解析不成 Action，則回 502 `llm_invalid_output`，因為那是模型端的問題，不是使用者的。」 |
 | 「`reconcile()` 在什麼情況下不跑？」 | 「不知道」 | 「有 limit 或被截斷時不跑，因為分組加總本來就不等於全體；非加總型指標（比率、平均）也不跑。」 |
 
 最後一列值得多看一眼：「什麼時候**不**做」通常比「做什麼」更難回答，也更能看出你是不是真的讀過。
@@ -269,6 +273,6 @@ git ls-files 'src/**/*.py' | shuf -n 5
 - [Part 9：模擬面試實錄：審查 AI 寫的 PR](/posts/ai-coding-interview-prep-part9-mock-reviewing-ai-pr-zh/)
 - [Part 10：模擬面試實錄：帶著 Agent 在陌生 codebase 除錯](/posts/ai-coding-interview-prep-part10-mock-agent-unfamiliar-codebase-zh/)
 - [Part 11：專案覆盤（上）：2 小時 20 分、25 個 PR 做對了什麼](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/)
-- [Part 12：專案覆盤（下）：939 個測試全過，真實呼叫卻全部失敗](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)
+- [Part 12：專案覆盤（下）：930 多個測試全過，真實呼叫卻全部失敗](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)
 - [Part 13：60 分鐘操作流程：SCOPE → SLICE → GROW → PROVE](/posts/ai-coding-interview-prep-part13-60-minute-workflow-zh/)
 - **Part 14：把專案變成面試素材：STAR 故事、自我解釋檢查與出題**（本篇）

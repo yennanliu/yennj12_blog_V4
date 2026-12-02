@@ -1,5 +1,5 @@
 ---
-title: "AI Coding 面試準備 - Part 12 - 專案覆盤（下）：939 個測試全過，真實呼叫卻全部失敗"
+title: "AI Coding 面試準備 - Part 12 - 專案覆盤（下）：930 多個測試全過，真實呼叫卻全部失敗"
 date: 2026-12-03T11:00:00+08:00
 draft: false
 description: "同一個自然語言 BI 專案的另一面：mock 遮住的 schema 限制、兩個 Agent 重複做 contract、幾分鐘就合併的千行 PR、可能過擬合的 100% eval、過大的範圍與偏離的計畫。每一項都附上面試官會怎麼追問，以及怎麼把弱點講成加分。"
@@ -24,7 +24,7 @@ series: ["ai-coding-interview-prep"]
 
 ---
 
-## 一、問題 1：939 個測試全過，真實呼叫卻全部失敗（#58）
+## 一、問題 1：930 多個測試全過，真實呼叫卻全部失敗（#58）
 
 這是整個專案最大的教訓。時間線是這樣的：
 
@@ -42,7 +42,7 @@ Schemas contains too many parameters with union types
 (19 parameters with type arrays or anyOf) ... (limit: 16 parameters with unions).
 ```
 
-為什麼 939 個測試沒有一個抓到？因為所有測試用的都是 `FakeClient`，**從來沒有把 schema 送到 API**：
+為什麼 930 多個測試沒有一個抓到？（#58 修正後報告 938 個，其中包含它新加的兩個測試；#59 再加一個 validator 測試，才變成最後的 939 個。）因為所有測試用的都是 `FakeClient`，**從來沒有把 schema 送到 API**：
 
 ```
  what the tests exercised                 what production does
@@ -64,7 +64,7 @@ Schemas contains too many parameters with union types
 - `test_schema_stays_under_the_union_limit`：**用 API 的方式**計算 union 數量。這個測試把一條「只有真實 API 知道的規則」搬進了離線測試。
 - `llm_client.py` 在 server log 裡記下 `llm_unavailable` 背後的真正原因。修正前，400 被包成 503，原因被吃掉了。
 
-**面試官會怎麼追問**：「你有 939 個測試，為什麼沒抓到？」
+**面試官會怎麼追問**：「你有 930 多個測試，為什麼沒抓到？」
 
 **怎麼講成加分**：「mock 讓我看不到一整類錯誤：外部 API 對請求本身的限制。我後來做了兩件事：把那條限制寫成離線測試，讓 log 保留真正的錯誤原因。如果重來，我會在第一個 NL stage 就用真的 key 打通一個請求，而不是等到最後 20 分鐘。」
 
@@ -127,7 +127,7 @@ Schemas contains too many parameters with union types
 |---|---|---|
 | `sql/guard.py` | 「為什麼要兩層？一層 sqlglot 不夠嗎？」 | parser 檢查的是你以為的 SQL，authorizer 檢查的是 SQLite 真正要做的事；兩層各自都能擋下全部 14 種禁止語句 |
 | `sql/compiler.py` | 「指標的過濾條件為什麼放在 `SUM` 裡面？」 | 放在 `WHERE` 會讓沒有符合條件的分組整列消失，放在聚合內只會讓那一格變 NULL |
-| `nl/orchestrator.py` | 「為什麼只修復一次，不修到對為止？」 | 第二次仍錯代表問題不在格式，再呼叫只是燒錢和延遲；回 400 讓使用者改說法 |
+| `nl/orchestrator.py` | 「為什麼只修復一次，不修到對為止？」 | 第二次仍錯代表問題不在格式，再呼叫只是燒錢和延遲。要分兩種：spec 驗證第二次仍失敗回 400（使用者換個說法）；模型輸出本身第二次仍無法解析成 Action 則是 `llm_invalid_output`（502）。回 400 讓使用者改說法 |
 
 面試官很可能挑一段，要你現場修改。說不出來的地方，就是會被打穿的地方。
 
@@ -203,7 +203,7 @@ Schemas contains too many parameters with union types
 
 | 問題 | 產出了什麼 | 缺了哪一種驗證 | 如果提早做，成本是多少 |
 |---|---|---|---|
-| mock 遮住 schema 限制 | 939 個離線測試 | 一次真實 API 呼叫 | 一個 API key、一個請求，幾秒鐘 |
+| mock 遮住 schema 限制 | 930 多個離線測試 | 一次真實 API 呼叫 | 一個 API key、一個請求，幾秒鐘 |
 | 重複的 contract | 7,085 行 | 開工前確認負責人 | `plan.md` 裡的一個欄位 |
 | 空的 review | 約 20 個千行級 PR | 人讀過、能解釋 | 每個 PR 15–30 分鐘 |
 | eval 過擬合 | 100% | 一份沒看過的保留集 | 多寫 20 題 |
@@ -236,7 +236,7 @@ Schemas contains too many parameters with union types
 面試官問到這些問題時，防守是最差的回答。可以用這個四段結構：
 
 ```text
-發生了什麼：939 個離線測試全過，第一次接真的 API 時每個請求都 400。
+發生了什麼：930 多個離線測試全過，第一次接真的 API 時每個請求都 400。
 為什麼沒發現：測試用 FakeClient，從來沒把 schema 送到 API；
               e2e 的後端是真的，但 LLM 仍然是 fake。
 我做了什麼：把 API 的 union 限制寫成離線測試；
@@ -271,7 +271,7 @@ contract 讓並行成為可能（#36），唯一負責人讓並行不會變成�
 ## 九、練習題
 
 **Q1.「你的測試覆蓋率 97%，為什麼還會有整合 bug？」**\
-覆蓋率衡量的是「哪些程式碼被執行過」，不是「哪些假設被驗證過」。FakeClient 讓 `llm_client.py` 的每一行都被執行，但沒有一行測到「API 接不接受這個 schema」。這類外部限制只能靠真實呼叫，或把已知的限制寫成測試。
+覆蓋率衡量的是「哪些程式碼被執行過」，不是「哪些假設被驗證過」。FakeClient 取代的正是真實的 client：呼叫它的 orchestrator 被完整執行，但真正送出請求的 `AnthropicClient` 一次都沒跑過，所以「API 接不接受這個 schema」這條邊界完全沒被測到。這類外部限制只能靠真實呼叫，或把已知的限制寫成測試。
 
 **Q2.「兩個 Agent 做了同一件事，是 Agent 的問題還是你的問題？」**\
 是計畫的問題，也就是我的問題。計畫把 C0 寫成共同負責，兩個 Agent 都合理地認為自己該做。修正方式是每一項工作只有一個負責人，另一方的工作是「簽收」（#52 那 1 行的 PR 就是前端簽收 contract）。
@@ -289,7 +289,7 @@ contract 讓並行成為可能（#36），唯一負責人讓並行不會變成�
 
 ## 重點整理
 
-- **939 個測試全過，真實呼叫全失敗**：mock 遮住了外部 API 對請求本身的限制。修正之外，要把那條限制寫成離線測試，並讓 log 保留真正的錯誤原因。
+- **930 多個測試全過，真實呼叫全失敗**：mock 遮住了外部 API 對請求本身的限制。修正之外，要把那條限制寫成離線測試，並讓 log 保留真正的錯誤原因。
 - **「共同負責」在 Agent 之間會變成兩個都做**：#37 的 7,085 行整個丟掉，前端還要 rebase。
 - **千行 PR 六分鐘合併**：測試只證明測試寫到的事。作品集要準備好現場解說核心檔案。
 - **100% eval 要附上它的分母**：用來調 prompt 的題目不能用來報分數；`also_ok` 要逐題說理由。
@@ -313,6 +313,6 @@ contract 讓並行成為可能（#36），唯一負責人讓並行不會變成�
 - [Part 9：模擬面試實錄：審查 AI 寫的 PR](/posts/ai-coding-interview-prep-part9-mock-reviewing-ai-pr-zh/)
 - [Part 10：模擬面試實錄：帶著 Agent 在陌生 codebase 除錯](/posts/ai-coding-interview-prep-part10-mock-agent-unfamiliar-codebase-zh/)
 - [Part 11：專案覆盤（上）：2 小時 20 分、25 個 PR 做對了什麼](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/)
-- **Part 12：專案覆盤（下）：939 個測試全過，真實呼叫卻全部失敗**（本篇）
+- **Part 12：專案覆盤（下）：930 多個測試全過，真實呼叫卻全部失敗**（本篇）
 - [Part 13：60 分鐘操作流程：SCOPE → SLICE → GROW → PROVE](/posts/ai-coding-interview-prep-part13-60-minute-workflow-zh/)
 - [Part 14：把專案變成面試素材：STAR 故事、自我解釋檢查與出題](/posts/ai-coding-interview-prep-part14-turning-projects-into-interview-stories-zh/)
