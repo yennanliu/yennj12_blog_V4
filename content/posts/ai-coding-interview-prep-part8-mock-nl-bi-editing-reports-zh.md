@@ -20,7 +20,7 @@ series: ["ai-coding-interview-prep"]
 
 第二輪的題目是「修改」。這一輪考的正是前面幾篇的能力：[Part 2](/posts/ai-coding-interview-prep-part2-checking-output-quality-zh/) 的驗證階梯、[Part 4](/posts/ai-coding-interview-prep-part4-improving-results-zh/) 的「先診斷再改 prompt」，以及 [Part 5](/posts/ai-coding-interview-prep-part5-specs-for-agents-zh/) 把模糊變成停止條件的做法。
 
-本篇的論點：**修改功能的正確性有兩半：改到該改的，以及沒動到不該動的。讓 LLM 輸出小的 patch，由程式碼套用、驗證並顯示 diff，第二半才有保證。**
+本篇的論點：**修改功能的正確性有兩半：改到該改的，以及沒動到不該動的。讓 LLM 輸出小的 patch，由程式碼套用、驗證並顯示 diff：patch 沒提到的欄位由程式碼保證不變，多提到的由範圍檢查與預覽攔下。**
 
 ---
 
@@ -37,16 +37,22 @@ series: ["ai-coding-interview-prep"]
 
 這三個問題各自對應到後面的一個設計：預覽、版本衝突、版本歷史。先問清楚，後面 30 分鐘就不會寫錯方向。
 
-候選人沿用第一輪的 spec 格式。一張圖大約長這樣：
+候選人沿用第一輪的 `ChartSpec`，但為了這一輪的需求擴充了三處，並先跟面試官說明：
+
+- `metric` 變成 `metrics` 陣列，因為「加一條去年同期的線」需要同一張圖畫兩個序列。每個指標仍然只寫名字，聚合方式由語意層決定。
+- 時間軸從 `dimensions` 裡的 `month` 拉出來，變成 `x.grain`（`week` 或 `month`），因為「改成按月」是最常見的修改，獨立成一個欄位比較好改、也比較好驗證。
+- 篩選條件沿用第一輪的 `{dimension, values}`；另外加上 `id`、`version`、`title`、`sort`、`style` 這些報表層級的欄位。
+
+一張圖大約長這樣（時間範圍等欄位省略）：
 
 ```json
 {
   "id": "c_102", "version": 7, "title": "各區營收",
   "type": "line",
-  "metrics": [{"name": "revenue", "agg": "sum"}],
-  "x": {"field": "order_date", "grain": "week"},
-  "filters": [{"field": "region", "op": "=", "value": "北區"}],
-  "sort": {"by": "order_date", "dir": "asc"},
+  "metrics": [{"name": "revenue"}],
+  "x": {"grain": "week"},
+  "filters": [{"dimension": "region", "values": ["north"]}],
+  "sort": {"by": "x", "dir": "asc"},
   "style": {"color": "#0B6BFF"}
 }
 ```
@@ -71,8 +77,8 @@ AI 很快寫好了，結構乾淨，prompt 也寫得很有條理：「以下是�
 {
   "id": "c_102", "version": 7, "title": "各區營收",
   "type": "line",
-  "metrics": [{"name": "revenue", "agg": "sum"}],
-  "x": {"field": "order_date", "grain": "month"},
+  "metrics": [{"name": "revenue"}],
+  "x": {"grain": "month"},
   "filters": [],
   "sort": {"by": "order_date", "dir": "asc"},
   "style": {"color": "#0B6BFF"}
@@ -104,7 +110,9 @@ AI 很快寫好了，結構乾淨，prompt 也寫得很有條理：「以下是�
 *注意：每一道檢查都通過了，因為每一道檢查都只問「這份 spec 合不合法」，沒有人問「這份 spec 有沒有多改」。*
 
 > 面試官：「為什麼模型會丟掉篩選條件？」\
-> 候選人：「重新生成時，模型要把 400 個 token 全部『重新預測』一次，每一個欄位都有機會被改掉。它沒有被要求保留，只是通常會保留。10 次錯 1 次，在 12 張圖的報表上就幾乎一定會出事。」
+> 候選人：「重新生成時，模型要把 400 個 token 全部『重新預測』一次，每一個欄位都有機會被改掉。它沒有被要求保留，只是通常會保留。」
+
+候選人接著補了一個估算：10 次裡錯 1 次，不足以斷定錯誤率就是 10%，但足以證明它不是零。如果假設每張圖獨立、各有 10% 的機率出錯，一次改完 12 張圖的週報，至少一張出錯的機率是 1 − 0.9¹² ≈ 72%。
 
 這正是 [Part 1](/posts/ai-coding-interview-prep-part1-understanding-llm-output-zh/) 的特性 1 與特性 5：看似合理不等於正確，而且每次的結果都不同。修 prompt（「請務必保留所有其他欄位」）能降低機率，但不能讓機率變成零。
 
@@ -124,7 +132,7 @@ AI 很快寫好了，結構乾淨，prompt 也寫得很有條理：「以下是�
 |---|---|---|
 | 輸出 token（單張圖） | 約 400 | 約 20–60 |
 | 生成延遲（以每秒約 60 個輸出 token 估算） | 約 6–7 秒 | 約 1 秒 |
-| 沒提到的欄位 | 「通常」會保留 | 保證保留 |
+| 沒提到的欄位 | 「通常」會保留 | patch 沒提到的保證保留；多提到的靠預覽與範圍檢查攔下 |
 | 能不能顯示「改了什麼」 | 要另外做 diff | patch 本身就是 diff |
 | undo | 存整份舊 spec | 存整份舊 spec（同樣） |
 
@@ -173,6 +181,8 @@ def apply_patch(spec, ops):
 
 `set` 不存在的 key 要報錯，是為了抓模型拼錯欄位名稱：`/x/granularity` 如果被默默新增成一個新欄位，編譯器會忽略它，使用者的圖表就「沒有變，也沒有錯誤」。
 
+不過 patch 只保證「沒提到的欄位不變」，不保證模型只提到該提的欄位：它仍然可能在 `set /x/grain` 旁邊多送一個 `remove /filters/0`，而 `apply_patch()` 和 `validate()` 都會照單全收。所以候選人再加了兩道防線。一是範圍檢查：用 `changed_paths()` 算出這次改動的路徑，如果動到篩選條件，但使用者的指令完全沒提到篩選，就不直接套用，而是在預覽中標紅、要求使用者另外確認。二是預覽本身：每一個 op 都會被翻成人話，多出來的「移除篩選：北區」會直接出現在使用者眼前。後面 eval 的第二個指標，量的就是這兩道防線之前模型多改的比例。
+
 套用完的 spec 仍然要跑第一輪的 `validate()`，因為 patch 也可能把指標改成語意層裡不存在的名字。整條流程變成：
 
 ```
@@ -196,7 +206,7 @@ def apply_patch(spec, ops):
 預覽畫面直接把 patch 翻成人話：「X 軸粒度：週 → 月」。使用者確認的是「改了什麼」，而不是要他自己比對兩張圖。
 
 > 面試官：「使用者說『加一條去年同期的線』，patch 長什麼樣？」\
-> 候選人：「`{"op": "add", "path": "/metrics/-", "value": {"name": "revenue", "agg": "sum", "offset": "-1y"}}`。`offset` 要在語意層裡有定義，編譯器才知道怎麼產生同期比較的 SQL；模型不能自己發明時間位移的寫法。」
+> 候選人：「`{"op": "add", "path": "/metrics/-", "value": {"name": "revenue", "offset": "-1y"}}`。`offset` 要在語意層裡有定義，編譯器才知道怎麼產生同期比較的 SQL；模型不能自己發明時間位移的寫法。」
 
 ---
 
@@ -206,12 +216,12 @@ def apply_patch(spec, ops):
 
 - **使用者目前選取的圖表 id**（前端知道，不用模型猜）。
 - **報表中所有圖表的精簡清單**：每張只有 id、標題、類型、指標，一張約 15 個 token。
-- **只有被選中的那張圖的完整 spec**。
+- **目標那一張圖的完整 spec**，在解析出目標之後才取。如果使用者選取的是 c_102，嘴上說的卻是「營收那張」c_105，就分兩步：先用精簡清單解析出 c_105，再把 c_105 的完整 spec 交給模型產生 patch。只拿到摘要的模型，不知道那張圖有哪些篩選與設定要保留，也寫不出正確的路徑。
 
 | 傳給模型的內容 | 12 張圖的報表大約多少 token | 問題 |
 |---|---|---|
 | 整份報表的完整 spec | 約 5,000 | 慢、貴，模型可能改到別張圖 |
-| 精簡清單 + 選取的那張完整 spec | 約 180 + 400 | 足夠解析「上面那張」「營收那張」 |
+| 精簡清單 + 目標那張的完整 spec | 約 180 + 400 | 足夠解析「上面那張」「營收那張」 |
 
 > 面試官：「如果使用者沒有選取任何圖表，只說『把營收那張改成按月』，可是有三張圖都有營收？」\
 > 候選人：「那就不要猜。模型的輸出格式除了 patch，還允許另一種：`{"clarify": "你指的是哪一張？", "options": ["c_102", "c_105", "c_110"]}`。前端把它顯示成三個按鈕。」
@@ -279,9 +289,13 @@ def commit_edit(store, chart_id, base_version, ops):
     if errors:
         raise ValueError(errors)
     new["version"] = base_version + 1
-    store.append(chart_id, new)   # 歷史只增不改；undo = 指回舊版本
-    return new
+    # The check above is only a fast path; this append is the real guard.
+    if not store.append_if_latest(chart_id, base_version, new):
+        raise Conflict(f"{chart_id}: lost the race at v{base_version}")
+    return new                    # 歷史只增不改；undo = 指回舊版本
 ```
+
+開頭那次版本比對只是快速失敗。A 和 B 可能同時讀到 v7、同時通過檢查，所以真正的保護在 `append_if_latest()`：它必須是一個原子的「比對並附加」。放在資料庫裡，就是 `(chart_id, version)` 的 unique constraint：兩個人同時寫入 v8，只有一個 INSERT 成功，另一個拿到 `Conflict`。
 
 > 面試官：「衝突時，為什麼不直接把 A 的 patch 套用到最新版本上？patch 不是只改一個欄位嗎？」\
 > 候選人：「有時候可以，但 patch 的*意義*可能依賴舊狀態。A 說『只看北區』時看到的是沒有篩選的圖；B 已經加了『南區』，A 的 `set /filters/0` 就會蓋掉 B 的修改。安全的做法是拒絕，然後用最新版本重新產生預覽讓 A 確認。重新生成只要 1 秒，成本很低。」
@@ -320,7 +334,7 @@ def commit_edit(store, chart_id, base_version, ops):
 
 | 面向 | 弱 | 中 | 強 |
 |---|---|---|---|
-| 輸出設計 | 整份重新生成，手動試一次就過 | 重新生成，但 prompt 寫「請保留其他欄位」 | 改成輸出 patch，讓「不多改」變成結構上的保證 |
+| 輸出設計 | 整份重新生成，手動試一次就過 | 重新生成，但 prompt 寫「請保留其他欄位」 | 改成輸出 patch，讓「沒提到的不會變」成為結構上的保證，再用範圍檢查攔下多餘的操作 |
 | 驗證 | 看圖表畫出來就算數 | 有測試，但只測修改正確 | 寫出 `changed_paths()`，測「沒動到不該動的」 |
 | 審查 AI 的程式碼 | 照單全收 `apply_patch()` | 讀過，沒有補測試 | 事先指出不可修改輸入、拼錯 key、索引越界三個陷阱並測試 |
 | 模糊處理 | 讓模型猜「這張」是哪張 | 傳整份報表讓模型自己找 | 傳選取 id + 精簡清單，模糊時輸出 clarify |
@@ -334,7 +348,7 @@ def commit_edit(store, chart_id, base_version, ops):
 ## 九、練習題
 
 **Q1.「為什麼不在 prompt 裡寫『請保留所有其他欄位』就好？」**\
-好的回答：那只會降低機率，不會讓機率變成零。模型每次重新生成都要重新預測所有 token，任何一個欄位都可能被改到，而且改錯的結果往往仍然合法、能通過驗證。用 patch 讓保留由程式碼保證，才能用測試證明。
+好的回答：那只會降低機率，不會讓機率變成零。模型每次重新生成都要重新預測所有 token，任何一個欄位都可能被改到，而且改錯的結果往往仍然合法、能通過驗證。用 patch 讓「沒提到的欄位不變」由程式碼保證，多出來的操作再由範圍檢查與預覽攔下，兩者都能用測試證明。
 
 **Q2.「模型輸出的 patch 改到了使用者沒提到的欄位，怎麼辦？」**\
 在預覽畫面顯示所有被改到的欄位，讓使用者看得到；在 eval 中把它算進「無關欄位保留率」的失敗。也可以加一層檢查：如果 patch 改到指令沒有提到的區塊（例如指令只講時間，patch 卻改了 `style`），就要求重新生成或改成 clarify。

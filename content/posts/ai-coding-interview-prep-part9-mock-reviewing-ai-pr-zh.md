@@ -223,12 +223,12 @@ AI 也列了第三條：「`json.loads` 失敗會回傳 500」。候選人看了
 
 **🔴 Blocking 4：簽章比對不是常數時間，也沒有防重放**
 
-> 改用 `hmac.compare_digest`。並依服務商文件驗證簽章中的時間戳，超過 5 分鐘拒絕。\
-> 測試：錯誤簽章、缺少簽章、過期時間戳都回傳 401。
+> 改用 `hmac.compare_digest`。時間戳的容許範圍要配合服務商的重試策略：如果每次重送都用新的時間戳重新簽章，就可以拒絕超過 5 分鐘的事件；如果重送沿用原本的時間戳，5 分鐘的窗口會把三天內的重試全部擋掉，故障恢復後錢永遠進不來。這時防重放改靠 `event_id` 去重，時間戳只用來拒絕超過重試期限（3 天）的事件。請先查服務商文件確認是哪一種。\
+> 測試：錯誤簽章、缺少簽章、超過容許範圍的時間戳都回傳 401。
 
 **🟡 Non-blocking 5：分頁改用 keyset**
 
-> `ORDER BY created_at` 不唯一，加上翻頁時有新訂單，會重複或漏掉資料。建議改成 `ORDER BY created_at DESC, id DESC`，用 `(created_at, id)` 當 cursor。如果這個 API 已經有外部使用者，可以先只加 `id` 當排序的第二個鍵，止住重複問題，cursor 另開一個 PR。
+> `ORDER BY created_at` 不唯一，加上翻頁時有新訂單，會重複或漏掉資料。建議改成 `ORDER BY created_at DESC, id DESC`，用 `(created_at, id)` 當 cursor。如果這個 API 已經有外部使用者，可以先加 `id` 當排序的第二個鍵，讓同一時間戳的順序固定下來；但這只解決排序不確定，翻頁期間有新訂單時 OFFSET 仍然會位移、照樣重複。真正的修正是 cursor，可以另開一個 PR。
 
 **🟡 Non-blocking 6：`SELECT *` 與入帳金額的來源**
 
@@ -254,9 +254,11 @@ def handle_payment_event(conn, body: bytes, signature: str) -> int:
         if kind != "payment.succeeded":
             return 200                      # not ours: ack so it stops retrying
         d = event["data"]
-        order_id, user_id, amount = d["order_id"], d["user_id"], int(d["amount_cents"])
+        order_id, user_id, amount = d["order_id"], d["user_id"], d["amount_cents"]
     except (ValueError, KeyError, TypeError):
         return 400                          # malformed: say so, do not swallow
+    if type(amount) is not int or not 0 < amount <= MAX_PAYMENT_CENTS:
+        return 400                          # no negatives, no 12.9 silently -> 12
     with conn:                              # one transaction: both writes or neither
         cur = conn.execute(
             "INSERT INTO payments (event_id, order_id, amount_cents) VALUES (?, ?, ?) "
@@ -264,9 +266,11 @@ def handle_payment_event(conn, body: bytes, signature: str) -> int:
             (event_id, order_id, amount))
         if cur.rowcount == 0:
             return 200                      # duplicate delivery: already applied
-        conn.execute(
+        cur = conn.execute(
             "UPDATE wallets SET balance_cents = balance_cents + ? WHERE user_id = ?",
             (amount, user_id))
+        if cur.rowcount != 1:               # no wallet: roll back, let it retry
+            raise LookupError(f"no wallet for user {user_id}")
     return 200                              # DB errors propagate -> 5xx -> provider retries
 ```
 
@@ -291,15 +295,16 @@ def list_orders(conn, user_id, cursor=None, limit=20):
     return rows, next_cursor
 ```
 
-驗證結果，每一項都是先在原本的程式碼上失敗，再在修正版上通過：
+驗證結果。前幾列是先在原本的程式碼上重現 bug，再在修正版上通過；簽章那一列原本就回傳 401，是防止之後退化的回歸測試：
 
 | 測試 | 原本的程式碼 | 修正版 |
 |---|---|---|
-| 同一事件並行送 2 次（SELECT 後同步） | 餘額 10,000（重複入帳） | — |
-| 同一事件並行送 10 次 | — | 10 個 200，餘額 5,000 |
+| 同一事件並行送達（原本：2 次，在 SELECT 後同步；修正版：10 次） | 餘額 10,000（重複入帳） | 全部回傳 200，餘額 5,000 |
 | UPDATE 失敗 | 回傳 200，`payments` 多 1 筆，重送後餘額仍是 0 | 拋出例外（→ 5xx），`payments` 0 筆 |
 | 錯誤簽章 / 非 ASCII 簽章 | 401 / 401 | 401 / 401 |
 | 格式錯誤的事件 | 例外被吞掉，回傳 200 | 400 |
+| 金額為 -500 或 12.9 | 錢包被扣 500／入帳 12.9 分 | 400，`payments` 0 筆 |
+| 使用者沒有錢包 | 回傳 200，事件被記錄，錢消失 | 拋出例外（→ 5xx），`payments` 0 筆 |
 | 讀完第 1 頁後插入新訂單 | 第 2 頁重複出現第 1 頁的訂單 | 6 筆全部出現一次，無重複 |
 
 兩點補充：

@@ -144,7 +144,7 @@ METRICS = {
 DIMENSIONS = {
     "region": "o.region",
     "product_category": "o.product_category",
-    "month": "DATE_TRUNC('month', o.created_at)",
+    "month": "DATE_TRUNC('month', o.created_at AT TIME ZONE 'UTC')",
 }
 ```
 
@@ -162,16 +162,20 @@ class Filter:
 class ChartSpec:
     metric: str
     dimensions: list
-    chart_type: str       # bar | line | pie | table
+    chart_type: str       # bar | line (only what the frontend can render)
     start: date           # inclusive
     end: date             # exclusive
     filters: list = field(default_factory=list)
-    assumptions: list = field(default_factory=list)
+    assumptions: list = field(default_factory=list)  # filled by code, not the model
 ```
 
-時間用 `[start, end)` 的半開區間表示，`BETWEEN` 少算一天的問題從表示法上就消失了。`assumptions` 欄位讓模型把它做過的假設寫出來，例如「上季 = 2026 Q3（日曆季）」，之後會顯示在圖上。
+時間用 `[start, end)` 的半開區間表示，`BETWEEN` 少算一天的問題從表示法上就消失了。
 
-如果團隊用 pydantic v2，同一份規格可以寫成 `Literal["bar", "line", "pie", "table"]` 搭配 `model_config = ConfigDict(extra="forbid")`，並把 `model_json_schema()` 交給 LLM API 的 structured output 功能。重點不在用哪個函式庫，而在**未知欄位要被拒絕，不是被忽略**。
+`assumptions` 由程式碼填寫，不讓模型寫。如果讓模型自己寫「上季 = 2026 Q3（日曆季）」，它可能同時給出 8/1–11/1 的日期，驗證器照樣放行，圖上就會出現和實際查詢不一致的說明。所以模型遇到相對時間時，只輸出白名單裡的時間詞（例如 `last_quarter`）；程式依組織的會計年度設定換算成 `start`／`end`，再用**換算後的日期**和語意層的 `label` 產生圖表副標題。顯示的假設和實際查詢的範圍，來源是同一份資料。
+
+`chart_type` 也只開放前端真的畫得出來的 `bar` 和 `line`。等圓餅圖或表格元件做好，再把它們加進白名單；規格允許、卻沒有對應 renderer 的值，只會變成另一種執行期錯誤。
+
+如果團隊用 pydantic v2，同一份規格可以寫成 `Literal["bar", "line"]` 搭配 `model_config = ConfigDict(extra="forbid")`，並把 `model_json_schema()` 交給 LLM API 的 structured output 功能。重點不在用哪個函式庫，而在**未知欄位要被拒絕，不是被忽略**。
 
 ---
 
@@ -209,7 +213,9 @@ def compile_sql(spec: ChartSpec, user_regions: list) -> tuple:
     m = METRICS[spec.metric]
     dims = [DIMENSIONS[d] for d in spec.dimensions]
     where = ["o.created_at >= %s", "o.created_at < %s"]
-    params = [spec.start, spec.end]
+    # Bind explicit UTC instants: a bare date is read in the session time zone.
+    params = [datetime.combine(spec.start, time.min, timezone.utc),
+              datetime.combine(spec.end, time.min, timezone.utc)]
     if m["where"]:
         where.append(m["where"])
     for f in spec.filters:
@@ -224,6 +230,8 @@ def compile_sql(spec: ChartSpec, user_regions: list) -> tuple:
         sql += " GROUP BY " + ", ".join(str(i + 1) for i in range(len(dims)))
     return sql + f" LIMIT {MAX_ROWS + 1}", params
 ```
+
+起訖時間刻意綁成帶時區的 UTC 時間點。`created_at` 是 `timestamptz` 時，PostgreSQL 會把裸日期 `'2026-10-01'` 解讀成 session 時區的午夜；若連線設成 UTC+8，邊界就變成 9/30 16:00 UTC，Q3 最後 8 小時的訂單被切掉。`DATE_TRUNC` 對 `timestamptz` 也看 session 時區，所以月份維度同樣寫明 `AT TIME ZONE 'UTC'`。如果報表要以台北時間切季、切月，就兩處都換成 `'Asia/Taipei'`，重點是起訖與分組用同一個時區。
 
 這段程式碼裡會被拼進 SQL 字串的，只有語意層裡由人寫好的片段；使用者和模型提供的值一律走參數。就算使用者在過濾條件裡塞了 `north' OR '1'='1`，它也只是一個找不到的區域名稱。
 
@@ -262,9 +270,9 @@ def compile_sql(spec: ChartSpec, user_regions: list) -> tuple:
         │                         │
         ▼                         ▼
  ┌──────────────────┐     ┌──────────────────┐
- │ apply default,   │     │ ask ONE question │
- │ write it into    │     │ with 2-3 options │
- │ spec.assumptions │     │ before querying  │
+ │ code applies the │     │ ask ONE question │
+ │ default, derives │     │ with 2-3 options │
+ │ the subtitle     │     │ before querying  │
  └────────┬─────────┘     └──────────────────┘
           ▼
  chart subtitle: "2026 Q3 (calendar) · net revenue, refunds excluded"
