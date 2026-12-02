@@ -102,14 +102,14 @@ WHERE EXCLUDED.event_version > orders.event_version;
 版本欄位要能**反映來源的提交順序**，可靠程度由高到低：
 
 ```
-來源 LSN / binlog position   ── 資料庫提交順序，最可靠（CDC 才拿得到）
-業務版本號（每次更新 +1）      ── 由應用程式維護，可靠但要有紀律
-updated_at                    ── 常見，但有時鐘偏差、精度不足、同一毫秒兩筆的問題
-Kafka offset                  ── 只在同一個 partition 內有序，跨 partition 不可比
-處理時間（now()）              ── 不能用：重跑時會產生「更新」的假版本
+來源 LSN / binlog 位置    ── 資料庫提交順序，最可靠（CDC 才拿得到）
+業務版本號（每次 +1）     ── 由應用程式維護，可靠但要有紀律
+updated_at               ── 常見，但有時鐘偏差、精度不足、同毫秒多筆
+Kafka offset             ── 只在同一個 partition 內有序，跨 partition 不可比
+處理時間（now()）         ── 不能用：重跑時會產生「更新」的假版本
 ```
 
-`updated_at` 精度不足時，用 `(updated_at, lsn)` 或 `(updated_at, event_id)` 組合排序，讓平手也有確定的勝出者。
+`updated_at` 精度不足時，用 `(updated_at, lsn)` 這樣的組合當版本，讓平手也有確定的勝出者。注意**整個組合都要存進目標表，並在守衛裡整組比較**：批次內用 `(updated_at, lsn)` 排序、守衛卻只比 `updated_at`，同一毫秒的兩筆更新若分在兩個批次，較新的那筆會被擋下。
 
 ---
 
@@ -131,10 +131,17 @@ USING (
   ) WHERE rn = 1
 ) s
 ON t.customer_id = s.customer_id
--- ② 版本守衛：只讓較新的資料生效
-WHEN MATCHED AND s.op = 'D' AND s.updated_at >= t.updated_at THEN DELETE
-WHEN MATCHED AND s.op <> 'D' AND s.updated_at > t.updated_at THEN UPDATE SET *
-WHEN NOT MATCHED AND s.op <> 'D' THEN INSERT *;
+-- ② 版本守衛：(updated_at, lsn) 整組比較，只讓較新的版本生效
+WHEN MATCHED AND (s.updated_at > t.updated_at
+              OR (s.updated_at = t.updated_at AND s.lsn > t.lsn))
+  THEN UPDATE SET
+    name       = s.name,
+    is_deleted = (s.op = 'D'),   -- ③ 刪除寫成墓碑，不真的刪掉
+    updated_at = s.updated_at,
+    lsn        = s.lsn
+WHEN NOT MATCHED
+  THEN INSERT (customer_id, name, is_deleted, updated_at, lsn)
+       VALUES (s.customer_id, s.name, s.op = 'D', s.updated_at, s.lsn);
 ```
 
 | 優點 | 缺點與失效條件 |
@@ -142,9 +149,9 @@ WHEN NOT MATCHED AND s.op <> 'D' THEN INSERT *;
 | 一個語句處理新增、更新、刪除 | 來源同一鍵有多筆時會報錯（Delta：multiple source rows matched），**一定要先去重** |
 | 表格式與倉儲都提供整批原子性 | 大表 MERGE 要掃描目標表；`ON` 條件加上分區欄位才能裁剪 |
 | 有版本守衛，重跑與亂序都安全 | Copy-on-write 模式下只改一列也要重寫整個檔案（寫入放大） |
-| 主流平台都支援 | 多個寫入端同時 MERGE 同一張表會提交衝突，需要重試 |
+| 主流平台都支援 | 多個寫入端同時 MERGE 同一張表，改到的檔案重疊時會提交衝突，需要重試 |
 
-**一個刪除的細節：** 刪除後如果又收到一筆**更舊**的 INSERT 事件，`WHEN NOT MATCHED` 會把它插回來（資料「復活」）。要完全擋住，就不能真的刪除，而是保留一列墓碑（`is_deleted = true` 加上版本），讓舊事件仍然會被守衛擋下。
+**為什麼刪除要寫成墓碑：** 如果真的刪掉這一列，目標表就不再記得它的版本。之後再收到一筆**更舊**的 INSERT 事件，它會走 `WHEN NOT MATCHED` 被插回來（資料「復活」）。保留一列 `is_deleted = true` 加上版本，舊事件就仍然會被守衛擋下。讀者透過 `WHERE NOT is_deleted` 的視圖查詢；墓碑可以在超過最大可能延遲之後再清除。
 
 ### 做法二：INSERT … ON CONFLICT（OLTP 資料庫）
 
@@ -157,7 +164,8 @@ PostgreSQL 的寫法如 2.1 節。MySQL 沒有 `WHERE` 子句，守衛要寫進�
 INSERT INTO customers (customer_id, name, updated_at)
 VALUES (:id, :name, :updated_at) AS new
 ON DUPLICATE KEY UPDATE
-  name       = IF(new.updated_at > customers.updated_at, new.name, customers.name),
+  name       = IF(new.updated_at > customers.updated_at,
+                  new.name, customers.name),
   updated_at = GREATEST(customers.updated_at, new.updated_at);
 -- MySQL 由左到右套用賦值，後面的式子看到的是已更新的值：
 -- 用來比較的 updated_at 必須放在最後一個更新
@@ -267,10 +275,20 @@ CREATE TABLE customers (
 ORDER BY customer_id;
 
 -- 背景合併前可能同時存在多個版本；需要精確結果時：
-SELECT * FROM customers FINAL WHERE customer_id = 123;
--- 或在查詢時依版本取最新值：
-SELECT customer_id, argMax(name, version) AS name
-FROM customers GROUP BY customer_id;
+SELECT * FROM customers FINAL
+WHERE customer_id = 123 AND is_deleted = 0;
+
+-- 或在查詢時依版本取最新值。name 和刪除旗標要取自同一個最新版本，
+-- 再排除已刪除的鍵；先過濾 is_deleted 會讓較舊的版本浮上來
+SELECT customer_id, name
+FROM (
+  SELECT customer_id,
+         argMax(name, version)       AS name,
+         argMax(is_deleted, version) AS is_deleted
+  FROM customers
+  GROUP BY customer_id
+)
+WHERE is_deleted = 0;
 ```
 
 幾個常被問到的細節：
@@ -283,8 +301,9 @@ FROM customers GROUP BY customer_id;
 | 優點 | 缺點與失效條件 |
 |---|---|
 | 寫入最快，重複寫入完全無害 | 合併是**最終一致**：查詢可能看到多個版本 |
-| 天然保留歷史 | 查詢要加 `FINAL` 或改寫成 `argMax`，成本較高 |
+| 寫入前不必先讀取目標表 | 查詢要加 `FINAL` 或改寫成 `argMax`，成本較高 |
 | 適合高頻、串流寫入 | 版本欄位錯了，合併就會保留錯的那一筆 |
+| | **不保留歷史**：背景合併後同一個鍵只剩最新版本；需要稽核歷史，另建只追加的歷史表 |
 
 ### 做法八：批次 ID 帳本（冪等鍵）
 
@@ -307,8 +326,8 @@ Spark Structured Streaming 寫 Delta 時有內建的版本：
 ```python
 def write_batch(batch_df, batch_id):
     (batch_df.write.format("delta")
-        .option("txnAppId", "orders_pipeline")   # 管線識別碼，要固定
-        .option("txnVersion", batch_id)          # 同一個 (appId, version) 只提交一次
+        .option("txnAppId", "orders_pipeline_v1")  # 同一個 checkpoint 內固定
+        .option("txnVersion", batch_id)  # (appId, version) 已提交過就跳過
         .mode("append")
         .saveAsTable("silver.orders"))
 
@@ -321,10 +340,11 @@ def write_batch(batch_df, batch_id):
 | 優點 | 缺點與失效條件 |
 |---|---|
 | 寫入動作不冪等時，整體仍然冪等 | 帳本與資料**必須在同一個交易**，否則毫無作用 |
+| | 換新的 checkpoint 時 `batch_id` 會從 0 重算，`txnAppId` 必須跟著換，否則新資料會被當成已提交而略過；新 checkpoint 會不會重放舊輸入，要另外規劃 |
 | 適合串流 micro-batch 與訊息消費 | 批次 ID 必須是確定性的：重跑要得到同一個 ID |
 | Flink 兩階段提交、Kafka 交易是同樣原理 | 重跑時輸入資料變了（例如修正錯誤），會被誤判為「已處理過」而跳過 |
 
-最後一列是回補時的陷阱：要修正一個已處理的批次，必須換一個新的批次 ID，或改用做法四重寫整個分區。
+最後一列是回補時的陷阱。要修正一個已處理的批次，**光換一個新的批次 ID 不夠**：原批次的效果還在，修正後的批次會疊加上去，append 變成重複、累加變成加兩次。必須搭配能撤銷原效果的寫法：在同一個交易內刪掉原批次寫入的列再寫入（列上要記 `batch_id`）、寫一筆沖銷紀錄，或改用做法四重寫整個分區。
 
 ---
 
@@ -384,8 +404,13 @@ S3 與 ClickHouse 都不支援              └──對帳──┘ 定期比�
 ```sql
 -- ❌ 每次重跑都產生新的鍵
 SELECT uuid() AS customer_sk, ...
--- ✅ 用業務鍵雜湊出確定性的鍵
-SELECT sha2(concat_ws('||', source_system, customer_id), 256) AS customer_sk, ...
+-- ✅ 用業務鍵雜湊出確定性的鍵，而且編碼不能有歧義：
+--    JSON 陣列會轉義分隔符號，NULL 也有明確的表示
+SELECT sha2(to_json(array(source_system,
+                          CAST(customer_id AS STRING))), 256)
+         AS customer_sk, ...
+-- ❌ concat_ws('||', a, b)：('a||b','c') 與 ('a','b||c') 得到同一個字串，
+--    而且 concat_ws 會直接略過 NULL
 ```
 
 **2. 累加不是冪等的。** `balance = balance + :amount` 重跑一次就多加一次。改成寫入最終值（加版本守衛），或把每筆變動寫進事件帳本，再從帳本加總。
@@ -404,7 +429,7 @@ WHEN MATCHED AND t.is_current AND t.row_hash <> s.row_hash THEN ...
 
 **7. 刪除。** 時間戳式增量抓不到硬刪除，要靠 CDC 的 `op = 'D'` 或軟刪除旗標；刪除也要有版本守衛，避免較舊的刪除事件誤刪了之後重新建立的資料。
 
-**8. 平行寫入衝突。** Delta 與 Iceberg 用樂觀並行控制，兩個任務同時 MERGE 同一張表，後提交的會失敗。讓不同任務寫不同分區，或由單一寫入端負責，並為衝突設定自動重試。
+**8. 平行寫入衝突。** Delta 與 Iceberg 用樂觀並行控制，兩個任務同時 MERGE 同一張表，若改到的檔案或分區重疊，後提交的會因衝突而失敗（各自改不同分區時可以都成功）。讓不同任務寫不同分區，或由單一寫入端負責，並為衝突設定自動重試。
 
 ---
 
@@ -448,7 +473,7 @@ ClickHouse（服務層，可從 Gold 重建）
 |---|---|---|---|
 | 冪等寫入 vs 分散式交易 | 重試安全、各系統獨立、不需要協調者 | 2PC 需要兩邊都支援 prepare；S3 與 ClickHouse 都不支援，延遲也高 | 業務不能接受任何短暫不一致，且所有參與者都在同一個交易型資料庫內 |
 | 分區覆寫 vs MERGE | 天生冪等、不需要主鍵、回補簡單 | MERGE 要去重與版本守衛，寫錯條件就靜默出錯 | 變動分散在上百個分區，或同一個鍵會跨分區更新 |
-| 嚴格 `>` 守衛 vs `>=` | 同版本重放什麼都不做，結果穩定 | `>=` 讓同版本重寫一次，若內容不同（同毫秒兩筆）結果取決於順序 | 刪除事件：用 `>=` 讓同版本的刪除仍然生效 |
+| 嚴格 `>` 守衛 vs `>=` | 同版本重放什麼都不做，結果穩定 | `>=` 讓同版本重寫一次，若內容不同（同毫秒兩筆）結果取決於順序 | 幾乎不需要；同一個時間戳可能有多筆變動時兩者都不夠，要把 LSN 之類的序號加進版本一起比較 |
 | 追加後合併 vs 寫入時 Upsert（ClickHouse） | MergeTree 擅長大批追加，合併在背景完成 | 用 mutation 模擬 Upsert 會重寫資料片段，頻繁執行會拖垮叢集 | 更新極少、但每次都要立即反映，例如偶爾修正一筆 |
 | 帳本先寫 vs 先 SELECT 再寫 | 主鍵約束在交易內擋重複，沒有競態 | 先檢查再寫，兩個同時重試的任務都會通過檢查 | 永遠只有單一寫入端，而且由排程器保證不重疊 |
 
@@ -464,7 +489,7 @@ ClickHouse（服務層，可從 Gold 重建）
 | 同批有重複鍵 | 重複 | MERGE 報錯或結果隨機 | 去重後確定 |
 | 下游是否需要額外去重查詢 | 需要（`argMax` / `GROUP BY`） | 不一定 | 只有 ClickHouse 的合併前視窗需要 |
 
-一句話總結：冪等 Upsert 的關鍵是**穩定的鍵、批次內去重、版本守衛、原子提交**。能用分區覆寫就優先用，因為它天生冪等；需要逐列更新時用加了版本條件的 MERGE；串流或至少一次投遞的情境，再加上批次帳本。
+一句話總結：冪等 Upsert 的關鍵是**穩定的鍵、批次內去重、版本守衛、確定性轉換、原子提交**。能用分區覆寫就優先用，因為它天生冪等；需要逐列更新時用加了版本條件的 MERGE；串流或至少一次投遞的情境，再加上批次帳本。
 
 ---
 

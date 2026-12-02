@@ -42,16 +42,18 @@ series: ["de-system-design-interview"]
 
 ```
 列式（Avro）：一筆資料的所有欄位放在一起
-┌──────────────────────────┬──────────────────────────┬─────────────────────────┐
-│ 1001, 10, 500, paid      │ 1002, 20, 800, pending   │ 1003, 30, 300, paid     │
-└──────────────────────────┴──────────────────────────┴─────────────────────────┘
-  寫入一筆：在尾端追加一段       讀取一個欄位：仍要掃過每一筆的全部欄位
+┌─────────────────────┬────────────────────────┬─────────────────────┐
+│ 1001, 10, 500, paid │ 1002, 20, 800, pending │ 1003, 30, 300, paid │
+└─────────────────────┴────────────────────────┴─────────────────────┘
+  寫入一筆：在尾端追加一段
+  讀取一個欄位：仍要掃過每一筆的全部欄位
 
 欄式（Parquet / ORC）：同一個欄位的值放在一起
 ┌──────────────────┬────────────┬───────────────┬──────────────────────┐
 │ 1001, 1002, 1003 │ 10, 20, 30 │ 500, 800, 300 │ paid, pending, paid  │
 └──────────────────┴────────────┴───────────────┴──────────────────────┘
-  讀取 amount：只讀這一段         同類型的值相鄰：壓縮與編碼效果好
+  讀取 amount：只讀這一段
+  同類型的值相鄰：壓縮與編碼效果好
 ```
 
 這張圖決定了後面所有的結論：
@@ -85,16 +87,17 @@ Avro 依欄位名稱比對兩份 schema，缺的欄位用讀取者 schema 的預
 寫入者 schema 放在哪裡，依使用情境而定：
 
 ```
-Avro 容器檔（.avro）                     Kafka 訊息（Confluent 線上格式）
-┌──────────────────────────┐            ┌──────┬────────────┬──────────────┐
-│ Header：完整 schema       │            │ 0x00 │ schema ID  │ Avro 二進位值  │
-├──────────────────────────┤            │ 1 B  │ 4 B        │              │
-│ Block 1（多筆資料，可壓縮）│            └──────┴─────┬──────┴──────────────┘
-│ sync marker               │                         │
-│ Block 2                   │                         ▼
-│ sync marker               │                 Schema Registry
-└──────────────────────────┘                 用 ID 取回寫入者 schema
- schema 隨檔案保存；sync marker 讓檔案可切分    每筆訊息只多 5 bytes
+Avro 容器檔（.avro）             Kafka 訊息（Confluent 線上格式）
+┌────────────────────────┐       ┌──────┬───────────┬──────────────┐
+│ Header：完整 schema    │       │ 0x00 │ schema ID │ Avro 二進位值│
+├────────────────────────┤       │ 1 B  │ 4 B       │              │
+│ Block 1（多筆，可壓縮）│       └──────┴─────┬─────┴──────────────┘
+│ sync marker            │                    │
+│ Block 2                │                    ▼
+│ sync marker            │             Schema Registry
+└────────────────────────┘             用 ID 取回寫入者 schema
+schema 隨檔案保存                每筆訊息只多 5 bytes
+sync marker 讓檔案可切分
 ```
 
 ### 2.2 為什麼 Avro 適合 Kafka
@@ -103,7 +106,7 @@ Avro 容器檔（.avro）                     Kafka 訊息（Confluent 線上格
 |---|---|
 | 訊息小、解析快 | 二進位、不含欄位名稱 |
 | 生產者與消費者約定格式 | schema 即契約，註冊在 Schema Registry |
-| 生產者先升級、消費者後升級（或反過來） | 讀寫 schema 解析，加上 Registry 的相容性檢查 |
+| 生產者與消費者分開升級 | 讀寫 schema 解析，加上 Registry 的相容性檢查；升級順序由相容性模式決定（`BACKWARD` 先升級消費者、`FORWARD` 先升級生產者、`FULL` 順序不限） |
 | 一次處理一筆 | 列式，序列化與反序列化都是整筆 |
 
 新增欄位是最常見的演進。只要帶預設值，舊資料就能被新的消費者讀取：
@@ -127,7 +130,7 @@ Avro 容器檔（.avro）                     Kafka 訊息（Confluent 線上格
 | 新增有預設值的欄位 | 相容 |
 | 刪除有預設值的欄位 | 相容 |
 | 新增**沒有**預設值的欄位 | 不向後相容：新的讀取者讀不了舊資料 |
-| 把 `int` 改成 `long` | 允許（Avro 的型別提升） |
+| 把 `int` 改成 `long` | `BACKWARD` 下允許（Avro 的型別提升）：新消費者讀得了舊的 int，但舊消費者讀不了新的 long，所以要先升級消費者 |
 | 把 `string` 改成 `int`、改欄位名稱而不加別名 | 不相容 |
 
 完整的相容性規則與變更流程見 [Part 8](/posts/de-system-design-interview-part8-schema-evolution-zh/)。
@@ -150,7 +153,7 @@ orders.parquet
 │   ├── Column Chunk: order_id     ── Page, Page, …   統計：min / max / null 數
 │   ├── Column Chunk: customer_id  ── Page, Page, …
 │   ├── Column Chunk: amount       ── Page, Page, …
-│   └── Column Chunk: status       ── Page, Page, …   字典編碼：paid=0, pending=1
+│   └── Column Chunk: status       ── Page, Page, …   字典：paid=0, pending=1
 ├── Row Group 2
 │   └── …
 └── Footer：schema、每個 row group 與 column chunk 的位置和統計
@@ -172,7 +175,7 @@ orders.parquet
 3. **Page 跳過**：有 page index 時，在 row group 內再跳過不符合的 page。
 4. **Bloom filter**（可選）：對高基數欄位的等值查詢，判斷某個值「一定不在」這個 row group。
 
-第 2、3 層只有在資料**依查詢欄位排序或叢集**時才有效。資料隨機分布時，每個 row group 的 min / max 都涵蓋整個範圍，什麼都跳不掉。
+第 2、3 層的效果取決於資料怎麼排列。資料**依查詢欄位排序或叢集**時，每個 row group 的 min / max 範圍窄，大部分都能跳過；資料隨機分布時，min / max 通常涵蓋大部分範圍，能跳過的很少（只有剛好不含該範圍的 row group，例如查一個罕見的值）。排序不是前提，但決定了這兩層能省多少。
 
 ### 3.3 編碼與壓縮
 
@@ -186,10 +189,11 @@ orders.parquet
 SELECT customer_id, SUM(amount)
 FROM orders
 WHERE order_date >= DATE '2026-11-01'
+  AND order_date <  DATE '2026-12-01'
 GROUP BY customer_id;
 ```
 
-假設 `orders` 共 10 TB、100 個欄位、各欄寬度相近，涵蓋 12 個月，依 `order_date` 按月分區，Athena 依掃描量計價（每 TB 5 美元）：
+假設 `orders` 共 10 TB、100 個欄位、各欄寬度相近，涵蓋 2026 年 12 個月且各月資料量相同，依 `order_date` 按月分區，查詢只讀 11 月一個分區，Athena 依掃描量計價（每 TB 5 美元）：
 
 | 格式與設計 | 需要讀的資料 | 單次查詢費用 |
 |---|---|---|
@@ -243,9 +247,9 @@ ORC 有三層統計：檔案、stripe、以及 stripe 內每 10,000 列一組的
 回到面試題的管線：
 
 ```
-Order Service ──► Kafka ──► S3 Raw ──► Spark ──► S3 Silver ──► Spark ──► S3 Gold ──► Athena
-                  Avro      Avro 或              Parquet                Parquet
-                            Parquet              （表格式）              （表格式）
+Service ─► Kafka ─► S3 Raw ─► Spark ─► S3 Silver ─► Spark ─► S3 Gold ─► Athena
+          Avro     Avro 或            Parquet                Parquet
+                   Parquet            （表格式）             （表格式）
 ```
 
 | 層 | 建議 | 理由 |
@@ -295,12 +299,12 @@ Delta Lake、Iceberg、Hudi 負責版本、交易、schema 管理與時間旅行
 
 小檔案會讓 S3 listing、查詢規劃和開檔的成本暴增，每個檔案的 footer 與統計也都要讀一次。做法：
 
-1. 寫入前減少輸出分區數（`repartition` 依分區欄位重分，`coalesce` 只合併不 shuffle）。
+1. 寫入前減少寫入 task 數（`repartition` 依表的分區欄位重分，讓同一個表分區集中在少數 task；`coalesce` 只合併、不 shuffle）。
 2. 拉長 trigger 間隔，讓每批資料變多。
 3. 定期壓實（compaction）：Delta 的 `OPTIMIZE`、Iceberg 的 `rewrite_data_files`。
 4. 目標檔案大小約 128 MB 到 1 GB。
 
-`coalesce(20)` 只決定檔案**數量**，不保證每個檔案的**大小**合理；資料量變化時，仍需要依實際大小調整或交給壓實作業。
+`coalesce(20)` 限制的是 Spark 的分區數，也就是寫入的 task 數，**不是檔案數**：一個 task 的資料若落在多個表分區，每個表分區各產生一個檔案，超過檔案大小上限還會再切。它也不保證每個檔案的大小合理。寫完要檢查實際的檔案數與大小，或交給壓實作業。
 
 ### 6.3 「Parquet 的 schema 演進怎麼做？」
 
@@ -312,7 +316,7 @@ Parquet 檔案自帶 schema，不同檔案的 schema 可以不同（例如新檔
 
 | 選擇 | 選 X 的理由 | 不選 Y 的理由 | 什麼時候改選 Y |
 |---|---|---|---|
-| Kafka 用 Avro vs JSON | 小、快、有 schema 契約與相容性檢查 | JSON 每筆帶欄位名稱，型別靠約定，演進時沒有檢查 | 對外開放的 API 或除錯優先、流量小的主題 |
+| Kafka 用 Avro vs JSON | 小、快、有 schema 契約與相容性檢查 | JSON 每筆帶欄位名稱；沒有搭配 JSON Schema 與 Registry 時，型別靠約定，演進沒有檢查 | 對外開放的 API、除錯優先的小流量主題，或已經用 JSON Schema + Registry 管理相容性 |
 | Kafka 用 Avro vs Protobuf | 動態 schema 解析、與資料湖生態整合好 | Protobuf 依欄位編號，需要產生程式碼 | 服務之間已大量使用 gRPC，想共用同一套定義 |
 | 分析層用 Parquet vs Avro | 欄位裁剪與資料跳過，掃描量差一到兩個數量級 | Avro 每次查詢都要讀完整資料 | 幾乎每次都讀整筆資料，例如重放事件 |
 | 新資料湖用 Parquet vs ORC | 生態最廣，表格式預設 | ORC 在 Hive 以外的引擎最佳化程度不一 | 平台以 Hive 為核心，或需要 Hive ACID 表 |

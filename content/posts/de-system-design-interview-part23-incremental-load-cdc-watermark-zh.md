@@ -43,12 +43,13 @@ series: ["de-system-design-interview"]
 增量更新要回答兩個問題：
 
 ```
-┌──────────┐   ① 擷取：哪些資料變了？      ┌──────────┐   ② 套用：怎麼寫進去？    ┌──────────┐
-│  來源     │ ─────────────────────────► │ 變動資料  │ ──────────────────────► │  目標表   │
-│ (OLTP)   │   水位線 / CDC / 快照比對     │ (staging)│   MERGE / 分區覆寫       │  (倉儲)   │
-└──────────┘                              └──────────┘                          └──────────┘
-                    ▲                                                                │
-                    └──────────── ③ 水位線：寫入成功後才前進 ◄──────────────────────────┘
+           ① 擷取：哪些變了？              ② 套用：怎麼寫？
+┌────────┐                    ┌──────────┐                  ┌────────┐
+│ 來源   │───────────────────►│ 變動資料 │─────────────────►│ 目標表 │
+│ (OLTP) │ 水位線/CDC/快照比對│ (staging)│ MERGE/分區覆寫   │ (倉儲) │
+└────────┘                    └──────────┘                  └───┬────┘
+     ▲                                                          │
+     └────────── ③ 水位線：寫入成功後才前進 ◄───────────────────┘
 ```
 
 ---
@@ -116,7 +117,7 @@ SELECT * FROM events WHERE id > :last_max_id ORDER BY id LIMIT 100000;
 | BigQuery | `APPENDS` / `CHANGES` 表值函數 |
 
 ```sql
--- Snowflake Streams：在 DML 交易中讀取並提交後，偏移量才前進（單純 SELECT 不會）
+-- Snowflake Streams：DML 交易提交後偏移量才前進，單純 SELECT 不會
 CREATE STREAM orders_stream ON TABLE raw.orders;
 MERGE INTO dw.orders t USING orders_stream s ON t.id = s.id ...;
 
@@ -176,7 +177,7 @@ WHERE n.id IS NULL;
 | **MERGE / Upsert** | 處理更新與刪除最完整 | 大表 MERGE 成本高，需要分區裁剪 | 維度表、會更新的事實表 |
 | **SCD Type 2** | 保留完整歷史 | 邏輯複雜，表會變大 | 需要時間點正確的維度表 |
 
-CDC 或水位線擷取到的變動，最常用 MERGE 套用。寫入前先去重，並加上版本守衛：
+擷取到的變動最常用 MERGE 套用。下面是 CDC 變動的寫法：每筆變動帶有 `op`（I / U / D）和來源的 `lsn`。寫入前先去重，再用 `(updated_at, lsn)` 整組當版本守衛，刪除寫成墓碑：
 
 ```sql
 MERGE INTO dw.orders t
@@ -188,12 +189,26 @@ USING (
   ) WHERE rn = 1
 ) s
 ON t.id = s.id
-WHEN MATCHED AND s.op = 'D' AND s.updated_at >= t.updated_at THEN DELETE
-WHEN MATCHED AND s.op <> 'D' AND s.updated_at > t.updated_at THEN UPDATE SET *
-WHEN NOT MATCHED AND s.op <> 'D' THEN INSERT *;
+WHEN MATCHED AND (s.updated_at > t.updated_at
+              OR (s.updated_at = t.updated_at AND s.lsn > t.lsn))
+  THEN UPDATE SET
+    status     = s.status,
+    amount     = s.amount,
+    is_deleted = (s.op = 'D'),
+    updated_at = s.updated_at,
+    lsn        = s.lsn
+WHEN NOT MATCHED
+  THEN INSERT (id, status, amount, is_deleted, updated_at, lsn)
+       VALUES (s.id, s.status, s.amount, s.op = 'D',
+               s.updated_at, s.lsn);
 ```
 
-`s.updated_at > t.updated_at` 讓亂序或重跑的舊資料不會蓋掉新資料。每一個條件為什麼必要，見 [Part 19](/posts/de-system-design-interview-part19-idempotent-upsert-patterns-zh/)。
+幾個條件各有用途：
+
+- **版本整組比較**：只比 `updated_at` 時，同一毫秒的兩筆更新若分在兩個批次，較新的那筆會被擋下；`lsn` 必須存進目標表，才能跨批次比較。
+- **刪除寫成墓碑**：真的刪掉這一列，目標表就不記得它的版本，之後重放一筆更舊的 INSERT 會走 `WHEN NOT MATCHED` 把它插回來。讀者透過 `WHERE NOT is_deleted` 的視圖查詢。
+
+**水位線擷取沒有 `op` 與 `lsn`**，同一段 MERGE 不能直接用：版本只能用 `updated_at`（把 `lsn` 的部分拿掉），刪除則要靠來源的軟刪除旗標，把它當成一般欄位更新進來。每一個條件的細節見 [Part 19](/posts/de-system-design-interview-part19-idempotent-upsert-patterns-zh/)。
 
 ---
 
@@ -215,7 +230,7 @@ WHEN NOT MATCHED AND s.op <> 'D' THEN INSERT *;
 
 **解法：**
 
-- 上界不用「現在」，改用「現在 − 安全緩衝」（例如 5–10 分鐘，要大於來源最長的交易時間）。
+- 上界不用「現在」，改用「現在 − 安全緩衝」（例如 5–10 分鐘）。只有在來源的交易長度有**確定的上限**、而且緩衝大於它時，這才是保證；否則它只是降低風險，超過緩衝的長交易仍會漏，要靠回溯與對帳接住。
 - 加上**回溯視窗**：每次多往回抓一段，再靠冪等寫入去重：
 
   ```sql
@@ -265,7 +280,14 @@ WHEN NOT MATCHED AND s.op <> 'D' THEN INSERT *;
 
 ### 4.7 誤差會累積
 
-增量更新的每一次錯誤都會留在目標表裡，不會自己修正。定期（例如每週）做一次全量對帳或全量重建，比對筆數與金額加總，是增量管線必要的安全網。
+增量更新的每一次錯誤都會留在目標表裡，不會自己修正。定期（例如每週）對帳是增量管線必要的安全網，但要知道每一種比對能抓到什麼：
+
+| 比對方式 | 能抓到 | 抓不到 |
+|---|---|---|
+| 筆數、金額加總 | 漏資料、重複的大部分情況 | 互相抵銷的錯誤：來源 [10, 20]、目標 [15, 15] 筆數與加總都相同 |
+| 依主鍵比對整列雜湊 | 每一個缺少、多出或內容不同的鍵 | 幾乎沒有，但成本接近一次全量抽取 |
+
+實務上先用便宜的筆數與加總每天檢查，再定期做主鍵層級的雜湊比對。找到差異之後還要**修復**：把有差異的鍵重新從來源抽取並 MERGE；差異太多時，直接全量重建那張表或那幾個分區。
 
 ---
 
@@ -283,8 +305,13 @@ WHEN NOT MATCHED AND s.op <> 'D' THEN INSERT *;
 
 SELECT * FROM {{ source('raw', 'orders') }}
 {% if is_incremental() %}
-  -- 從目標表推算水位線，並回溯 3 小時
-  WHERE updated_at > (SELECT MAX(updated_at) - INTERVAL '3 hours' FROM {{ this }})
+  -- 從目標表推算水位線並回溯 3 小時；目標表為空時從頭抓，
+  -- 否則 MAX() 是 NULL，條件永遠不成立
+  WHERE updated_at > (
+    SELECT COALESCE(MAX(updated_at), TIMESTAMP '1900-01-01')
+           - INTERVAL '3 hours'
+    FROM {{ this }}
+  )
 {% endif %}
 ```
 
@@ -293,6 +320,10 @@ dbt 的增量策略有 `append`、`merge`、`delete+insert`、`insert_overwrite`
 ### Airflow：用資料區間
 
 ```python
+from datetime import timedelta
+
+LOOKBACK = timedelta(hours=2)   # 吸收長交易與晚提交的資料
+
 @task
 def extract(data_interval_start=None, data_interval_end=None):
     sql = """
@@ -300,11 +331,12 @@ def extract(data_interval_start=None, data_interval_end=None):
         WHERE updated_at >  %(start)s
           AND updated_at <= %(end)s
     """
-    params = {"start": data_interval_start, "end": data_interval_end}
-    ...
+    params = {"start": data_interval_start - LOOKBACK,
+              "end":   data_interval_end}
+    ...   # 寫入端用 MERGE，回溯造成的重複由它去重
 ```
 
-每次執行對應固定的區間，重跑與回補都是冪等的。用參數化查詢，不要把時間直接拼進 SQL 字串。
+每次執行對應固定的區間，重跑與回補都是冪等的。但固定區間只解決重跑，**解決不了長交易**：10:00 寫入、10:05 才提交的資料，在結束於 10:04 的區間裡看不到，下一個區間又從 10:04 開始。所以仍要加回溯（上例的 `LOOKBACK`），或讓 DAG 在區間結束後延遲一段時間才執行。用參數化查詢，不要把時間直接拼進 SQL 字串。
 
 ### Spark：只處理新檔案
 
@@ -345,7 +377,7 @@ OLTP ──CDC──► Bronze（只追加的 changelog，保留所有變動）
                 ▼
              Gold（分區覆寫的彙總表）
                 │
-             每週全量對帳或重建，修正累積誤差
+             每週主鍵層級對帳，修復差異或重建
 ```
 
 面試情境的完整回答：用 CDC 取代 `updated_at` 擷取，從根本上解決長交易與硬刪除；如果短期內只能用時間戳，就加上安全緩衝、回溯視窗、MERGE 去重，請來源改用軟刪除，並每週用主鍵與金額做一次全量對帳。
@@ -369,10 +401,10 @@ OLTP ──CDC──► Bronze（只追加的 changelog，保留所有變動）
 | 指標 | 每天全量 | 時間戳增量（無防護） | CDC 或時間戳 + 完整防護 |
 |---|---|---|---|
 | 每日執行時間（面試情境） | ~6 小時，持續變長 | 數分鐘 | 數分鐘 |
-| 長交易漏資料 | 不會 | 會 | 不會（安全緩衝、回溯或依 LSN） |
+| 長交易漏資料 | 不會 | 會 | 依 LSN 不會；緩衝與回溯大幅降低，對帳兜底 |
 | 硬刪除 | 反映 | 不反映 | 反映（CDC 或定期主鍵比對） |
 | 重跑或回補 | 安全 | 可能重複 | 安全（MERGE / 分區覆寫） |
-| 累積誤差 | 每天歸零 | 持續累積 | 每週對帳歸零 |
+| 累積誤差 | 每天歸零 | 持續累積 | 每週主鍵層級對帳找出並修復 |
 
 一句話總結：增量更新的關鍵不只是「抓少一點資料」，而是 **(1) 抓得完整**（包括刪除和晚到資料）、**(2) 寫得冪等**（重跑結果相同）、**(3) 可以回補**、**(4) 定期對帳**。能用 CDC 或平台內建的變動追蹤就優先用；只能用時間戳時，一定要加上**安全緩衝、回溯視窗和 MERGE 去重**。
 
