@@ -17,7 +17,7 @@ aliases: ["/posts/de-system-design-interview-part5-mock-interview-scenarios-zh/"
 > 能通過的人靠的不是記得更多圖，而是**每一步都說得出這個決定是從哪個需求、哪個數字推出來的**。  
 > 這一篇不給你新的圖，而是示範同一套推導在真實對話中怎麼走完 45 分鐘。
 
-Part 1 到 Part 4 分別建立了[答題框架](/posts/de-system-design-interview-part1-framework-fundamentals-zh/)、[批次](/posts/de-system-design-interview-part2-batch-pipeline-ingestion-zh/)、[串流](/posts/de-system-design-interview-part3-streaming-realtime-zh/)與[儲存](/posts/de-system-design-interview-part4-storage-warehouse-lakehouse-zh/)的判斷方式，Part 5 到 Part 9 再把最常被追問的五個主題（新鮮度、重跑、事件正確性、Schema 演進、儲存與查詢效率）的策略選項逐一展開。本篇把它們放進兩場模擬面試：一場完整的 45 分鐘，一場精簡版；最後附上十一種常見題型的速查表。之後的 Part 11 到 Part 15 再各以一個產業（支付、廣告、叫車、影音串流、資安 SaaS）做完整的案例演練；Part 16 到 Part 18 則換成面試官逐題追問的形式，拆解同一類電商即時分析平台。
+Part 1 到 Part 4 分別建立了[答題框架](/posts/de-system-design-interview-part1-framework-fundamentals-zh/)、[批次](/posts/de-system-design-interview-part2-batch-pipeline-ingestion-zh/)、[串流](/posts/de-system-design-interview-part3-streaming-realtime-zh/)與[儲存](/posts/de-system-design-interview-part4-storage-warehouse-lakehouse-zh/)的判斷方式，Part 5 到 Part 9 再把最常被追問的五個主題（新鮮度、重跑、事件正確性、Schema 演進、儲存與查詢效率）的策略選項逐一展開。本篇把它們放進兩場模擬面試：一場完整的 45 分鐘，一場精簡版；最後附上十一種常見題型的速查表。之後的 Part 11 到 Part 15 再各以一個產業（支付、廣告、叫車、影音串流、資安 SaaS）做完整的案例演練；Part 16 到 Part 18 則換成面試官逐題追問的形式，拆解同一類電商即時分析平台；Part 19 到 Part 23 再把五個常被單獨追問的核心概念展開成專題。
 
 ---
 
@@ -399,6 +399,11 @@ per-minute buckets for product p (count of views)
 - [Part 16：電商即時分析追問演練（一）——需求、估算與架構選型](/posts/de-system-design-interview-part16-ecommerce-realtime-requirements-architecture-zh/)
 - [Part 17：電商即時分析追問演練（二）——Checkpoint、雙寫與事件正確性](/posts/de-system-design-interview-part17-ecommerce-checkpoint-dual-write-correctness-zh/)
 - [Part 18：電商即時分析追問演練（三）——服務層一致性、回補與 Schema 演進](/posts/de-system-design-interview-part18-ecommerce-serving-consistency-backfill-schema-zh/)
+- [Part 19：冪等 Upsert——五個前提與八種寫法](/posts/de-system-design-interview-part19-idempotent-upsert-patterns-zh/)
+- [Part 20：同步、非同步與半同步複寫——什麼時候才算寫入成功](/posts/de-system-design-interview-part20-sync-async-semi-sync-replication-zh/)
+- [Part 21：CAP 與 PACELC——別急著替資料倉儲貼 CP 或 AP 標籤](/posts/de-system-design-interview-part21-cap-pacelc-data-systems-zh/)
+- [Part 22：Avro、Parquet 與 ORC——依讀寫模式選檔案格式](/posts/de-system-design-interview-part22-avro-parquet-orc-file-formats-zh/)
+- [Part 23：增量更新——擷取、套用與水位線](/posts/de-system-design-interview-part23-incremental-load-cdc-watermark-zh/)
 
 **延伸閱讀**
 

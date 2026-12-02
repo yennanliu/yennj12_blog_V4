@@ -16,7 +16,7 @@ series: ["de-system-design-interview"]
 > DE 系統設計考的不是你認得幾個方框，而是你能不能**從查詢模式與資料量倒推出每個方框為什麼在那裡**。  
 > 先問、再算、後畫——順序對了，後面四十分鐘才有東西可以深挖。
 
-這個系列共十八篇，寫給準備 Data Engineer（DE）系統設計面試的人，由淺入深分成五段：Part 1 到 Part 4 是基本功，Part 5 到 Part 9 把五個最常被追問的主題展開成策略選單，Part 10 是一場完整的模擬面試，Part 11 到 Part 15 是五個產業案例，Part 16 到 Part 18 把一場追問式面試逐題拆解，對照第一反應與更好的回答。Part 1 給你兩樣東西：一套每題都能套用的**六步答題框架**，以及後面各篇會反覆用到的**資料系統基本功**。讀完你應該能在面試前十分鐘把題目收斂成「幾個數字加一組取捨」，而不是一張工具清單。
+這個系列共二十三篇，寫給準備 Data Engineer（DE）系統設計面試的人，由淺入深分成六段：Part 1 到 Part 4 是基本功，Part 5 到 Part 9 把五個最常被追問的主題展開成策略選單，Part 10 是一場完整的模擬面試，Part 11 到 Part 15 是五個產業案例，Part 16 到 Part 18 把一場追問式面試逐題拆解，對照第一反應與更好的回答，Part 19 到 Part 23 是五個常被單獨追問的核心概念（冪等 Upsert、複寫、CAP、檔案格式、增量更新）。Part 1 給你兩樣東西：一套每題都能套用的**六步答題框架**，以及後面各篇會反覆用到的**資料系統基本功**。讀完你應該能在面試前十分鐘把題目收斂成「幾個數字加一組取捨」，而不是一張工具清單。
 
 ---
 
@@ -365,6 +365,11 @@ exactly-once    each record's effect is applied once
 - [Part 16：電商即時分析追問演練（一）——需求、估算與架構選型](/posts/de-system-design-interview-part16-ecommerce-realtime-requirements-architecture-zh/)
 - [Part 17：電商即時分析追問演練（二）——Checkpoint、雙寫與事件正確性](/posts/de-system-design-interview-part17-ecommerce-checkpoint-dual-write-correctness-zh/)
 - [Part 18：電商即時分析追問演練（三）——服務層一致性、回補與 Schema 演進](/posts/de-system-design-interview-part18-ecommerce-serving-consistency-backfill-schema-zh/)
+- [Part 19：冪等 Upsert——五個前提與八種寫法](/posts/de-system-design-interview-part19-idempotent-upsert-patterns-zh/)
+- [Part 20：同步、非同步與半同步複寫——什麼時候才算寫入成功](/posts/de-system-design-interview-part20-sync-async-semi-sync-replication-zh/)
+- [Part 21：CAP 與 PACELC——別急著替資料倉儲貼 CP 或 AP 標籤](/posts/de-system-design-interview-part21-cap-pacelc-data-systems-zh/)
+- [Part 22：Avro、Parquet 與 ORC——依讀寫模式選檔案格式](/posts/de-system-design-interview-part22-avro-parquet-orc-file-formats-zh/)
+- [Part 23：增量更新——擷取、套用與水位線](/posts/de-system-design-interview-part23-incremental-load-cdc-watermark-zh/)
 
 **延伸閱讀**
 
