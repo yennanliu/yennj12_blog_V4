@@ -26,7 +26,7 @@ series: ["ai-coding-interview-prep"]
 4. **改善輸出結果**：先找出是哪個輸入出問題，再去改寫 prompt
 5. **為 Agent 撰寫規格**：把任務變成 Agent 能自我檢查的合約
 
-後五篇（Part 6–10）是**模擬面試實錄**：經典題、自然語言 BI 工具的新增與修改圖表、審查 AI 寫的 PR，以及帶著 Agent 在陌生 codebase 除錯，把前五篇的觀念放進真實的面試情境。
+後五篇（Part 6–10）是**模擬面試實錄**：經典題、自然語言 BI 工具的新增與修改圖表、審查 AI 寫的 PR，以及帶著 Agent 在陌生 codebase 除錯，把前五篇的觀念放進真實的面試情境。最後四篇（Part 11–14）覆盤一個真的用 coding Agent 做完的專案：做對了什麼、踩了哪些坑，再壓成 60 分鐘面試可以照做的流程，以及怎麼把它講成面試故事。
 
 本篇的論點：**LLM 產生的是對輸入「最合理的接續」，而不是經過驗證的答案。因此流暢不等於正確，你的工作是知道兩者在哪裡分開。**
 
@@ -249,5 +249,9 @@ def recent_orders(db, user_id):
 - [Part 8：模擬面試實錄：自然語言 BI 工具（下）修改圖表與報表](/posts/ai-coding-interview-prep-part8-mock-nl-bi-editing-reports-zh/)
 - [Part 9：模擬面試實錄：審查 AI 寫的 PR](/posts/ai-coding-interview-prep-part9-mock-reviewing-ai-pr-zh/)
 - [Part 10：模擬面試實錄：帶著 Agent 在陌生 codebase 除錯](/posts/ai-coding-interview-prep-part10-mock-agent-unfamiliar-codebase-zh/)
+- [Part 11：專案覆盤（上）：2 小時 20 分、25 個 PR 做對了什麼](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/)
+- [Part 12：專案覆盤（下）：930 多個測試全過，真實呼叫卻全部失敗](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)
+- [Part 13：60 分鐘操作流程：SCOPE → SLICE → GROW → PROVE](/posts/ai-coding-interview-prep-part13-60-minute-workflow-zh/)
+- [Part 14：把專案變成面試素材：STAR 故事、自我解釋檢查與出題](/posts/ai-coding-interview-prep-part14-turning-projects-into-interview-stories-zh/)
 
 相關文章：[Claude Code 上下文視窗深入解析](/posts/claude-code-context-window-deep-dive-zh/) · [Claude Code 最佳實踐](/posts/claude-code-best-practices-zh/)
