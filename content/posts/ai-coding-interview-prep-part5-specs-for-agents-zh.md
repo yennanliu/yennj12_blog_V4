@@ -288,9 +288,9 @@ sequenceDiagram
 - 讓規格在循環中運作：**寫程式前先有計畫與問題，完成後附上含證據的標準檢查清單**，並讓規格與決策保持同步。
 - 平行使用多個 Agent 時，**先凍結合約，並讓每個 Agent 擁有自己的檔案**。
 
-### 系列總結
+### 前五篇總結
 
-五篇文章反覆出現同一個觀念：**模型負責起草，你負責證據。**
+前五篇反覆出現同一個觀念：**模型負責起草，你負責證據。**
 
 | Part | 能力 | 一句話版本 |
 |---|---|---|
@@ -299,6 +299,8 @@ sequenceDiagram
 | 3 | 與模型協作 | 你掌握上下文、任務大小與檢查；讓它起草 |
 | 4 | 改善結果 | 診斷是哪個輸入出了問題；讓修正持久生效 |
 | 5 | 撰寫規格 | 給 Agent 一份它能自我檢查的合約 |
+
+接下來的 [Part 6](/posts/ai-coding-interview-prep-part6-mock-classic-problems-zh/) 到 Part 10 是模擬面試實錄，把這五項能力放進真實的面試題目裡逐分鐘拆解。
 
 ---
 
@@ -309,3 +311,8 @@ sequenceDiagram
 - [Part 3：與 LLM 協作](/posts/ai-coding-interview-prep-part3-working-with-llms-zh/)
 - [Part 4：改善輸出結果](/posts/ai-coding-interview-prep-part4-improving-results-zh/)
 - **Part 5：為 Agent 撰寫規格**（本篇）
+- [Part 6：模擬面試實錄：經典題](/posts/ai-coding-interview-prep-part6-mock-classic-problems-zh/)
+- [Part 7：模擬面試實錄：自然語言 BI 工具（上）新增圖表](/posts/ai-coding-interview-prep-part7-mock-nl-bi-new-charts-zh/)
+- [Part 8：模擬面試實錄：自然語言 BI 工具（下）修改圖表與報表](/posts/ai-coding-interview-prep-part8-mock-nl-bi-editing-reports-zh/)
+- [Part 9：模擬面試實錄：審查 AI 寫的 PR](/posts/ai-coding-interview-prep-part9-mock-reviewing-ai-pr-zh/)
+- [Part 10：模擬面試實錄：帶著 Agent 在陌生 codebase 除錯](/posts/ai-coding-interview-prep-part10-mock-agent-unfamiliar-codebase-zh/)
