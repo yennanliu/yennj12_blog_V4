@@ -77,14 +77,22 @@ def current_graph() -> TaskGraph:         # 所有 route 透過 Depends 拿圖
 資料表的第一版：
 
 ```sql
-CREATE TABLE graphs (
+CREATE TABLE graphs (                -- 每張圖一列：名字與目前版本
   id         TEXT PRIMARY KEY,
   name       TEXT NOT NULL,
-  version    INTEGER NOT NULL,        -- 追問 2 會用到
+  version    INTEGER NOT NULL         -- 追問 2 會用到
+);
+
+CREATE TABLE graph_versions (        -- 只新增、不修改：每個版本一列
+  graph_id   TEXT NOT NULL REFERENCES graphs(id),
+  version    INTEGER NOT NULL,
   body       JSONB NOT NULL,          -- 整張圖：{"A": ["B", "C"], ...}
-  updated_at TIMESTAMPTZ NOT NULL
+  created_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (graph_id, version)
 );
 ```
+
+為什麼版本要各自一列，而不是覆蓋 `body`？因為一個執行可能讀的是版本 7，而執行過程中有人存了版本 8。如果 8 覆蓋了 7，server 重啟或快取被淘汰之後，就再也拿不到那個執行用的圖了。spec Roadmap 裡的「執行紀錄」（記下 graph id 與版本）也要靠這張表才查得回來。
 
 ### 代價
 
@@ -125,16 +133,20 @@ sequenceDiagram
     S-->>B: 409 Conflict, current version=8
 ```
 
-核心是一行 SQL：
+核心是一個 transaction 裡的兩行 SQL：
 
 ```sql
-UPDATE graphs
-SET body = $1, version = version + 1, updated_at = now()
-WHERE id = $2 AND version = $3;          -- $3 = 客戶端讀到的版本
--- 影響 0 列 → 有人先存了 → 回 409，附上目前的版本讓前端重新載入或合併
+UPDATE graphs SET version = version + 1
+WHERE id = $1 AND version = $2;          -- $2 = 客戶端讀到的版本
+-- 影響 0 列 → 有人先存了 → rollback，回 409，附上目前的版本
+
+INSERT INTO graph_versions (graph_id, version, body, created_at)
+VALUES ($1, $2 + 1, $3, now());          -- 舊版本保留，不覆蓋
 ```
 
-同一個概念還解決了另一個問題：**執行時讀哪個版本？** `/run` 開始時讀一個固定的 `(id, version)`，整個執行過程都用它。這其實就是 Part 13 的不可變 snapshot，只是從「一個 process 裡的物件」變成「DB 裡的一個版本」。
+（為了讓圖和流程對得上，上面的時序圖把它簡化成一個 `UPDATE`。）
+
+同一個概念還解決了另一個問題：**執行時讀哪個版本？** `/run` 開始時讀一個固定的 `(id, version)`，整個執行過程都用它；因為 `graph_versions` 只新增不修改，這個版本之後永遠查得到。這其實就是 Part 13 的不可變 snapshot，只是從「一個 process 裡的物件」變成「DB 裡的一列」。
 
 ### 為什麼不用悲觀鎖
 
@@ -186,7 +198,7 @@ Kahn 演算法裡，`ready` 裡的任務彼此之間沒有依賴，可以同時�
 
 | 問題 | 為什麼會發生 | 做法 |
 |---|---|---|
-| **重試會重複執行** | worker 跑完了但回報前斷線，scheduler 以為失敗 | 任務要**冪等**：同一個 `(run_id, task)` 跑兩次結果一樣；或用 run_id 去重 |
+| **重試會重複執行** | worker 跑完了但回報前斷線，scheduler 以為失敗 | 任務的**效果**要冪等：同一個 `(run_id, task)` 執行兩次，對外部世界的影響和一次相同（不只是回傳值相同）。做不到時，用 `(run_id, task)` 當去重 key，而且「記錄已執行」和「產生效果」要在同一個 transaction 裡，否則兩步之間當掉還是會重複 |
 | **失敗要不要擋下游** | `test` 失敗，`deploy` 還要跑嗎？ | 預設擋，下游標 `SKIPPED`；少數任務標 `allow_failure` |
 | **scheduler 自己掛掉** | 狀態只在記憶體裡 | 每次狀態變化寫進 DB（`task_runs` 表），重啟後從 DB 恢復 |
 
@@ -332,7 +344,7 @@ Kahn 演算法裡，`ready` 裡的任務彼此之間沒有依賴，可以同時�
 - [Part 11：專案覆盤：NL BI 工具（上）：2 小時 20 分、25 個 PR 做對了什麼](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/)
 - [Part 12：專案覆盤：NL BI 工具（下）：930 多個測試全過，真實呼叫卻全部失敗](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)
 - [Part 13：專案覆盤：Task Runner（上）：93 分鐘、9 個 commit，驗證做對了什麼](/posts/ai-coding-interview-prep-part13-task-runner-retro-what-worked-zh/)
-- [Part 14：專案覆盤：Task Runner（下）：邊的方向反了、30 分鐘變 93 分鐘](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/)
+- [Part 14：專案覆盤：Task Runner（下）：邊的方向反了、範圍從 1 個模式長成 3 個](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/)
 
 **面試方法（Part 15–18）**
 

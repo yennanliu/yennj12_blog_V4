@@ -95,7 +95,7 @@ STAR 是 Situation（情境）、Task（任務）、Action（行動）、Result�
 
 | 故事 | Situation / Task | Action（分清 AI 與你） | Result |
 |---|---|---|---|
-| 理解錯題意 | 第 27 分鐘發現邊的方向反了 | AI 兩種讀法都寫得出來；你用 `{"A": ["B"]}` 重新確認語意，DFS 改成 Kahn | 9 個檔案重寫；之後開頭一律用最小例子確認（[Part 15](/posts/ai-coding-interview-prep-part15-clarifying-requirements-zh/)） |
+| 理解錯題意 | 第 27 分鐘發現邊的方向反了 | AI 兩種讀法都寫得出來；你用 `{"A": ["B"]}` 重新確認語意，DFS 改成 Kahn | 修改了 9 個檔案；之後開頭一律用最小例子確認（[Part 15](/posts/ai-coding-interview-prep-part15-clarifying-requirements-zh/)） |
 | 不信任 AI 的測試 | AI 寫了演算法，也寫了測試 | 你另寫 `oracles.py`：stdlib `graphlib` 加暴力列舉，不共用程式碼，在隨機圖上比對 | 數百張隨機圖兩邊一致；也能說出它抓不到題意錯誤 |
 | 用數字證明 race | 存檔時執行可能讀到存到一半的圖 | 你設計正反兩張 1,000 節點的圖，讓錯誤答案一眼可辨；改用不可變 snapshot | 舊版 900 次請求錯 32～44 次，新版 5 輪全過，舊 commit 可重現 |
 
@@ -309,7 +309,7 @@ git ls-files 'src/**/*.py' | python3 -c 'import sys, random; print("".join(rando
 - [Part 11：專案覆盤：NL BI 工具（上）：2 小時 20 分、25 個 PR 做對了什麼](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/)
 - [Part 12：專案覆盤：NL BI 工具（下）：930 多個測試全過，真實呼叫卻全部失敗](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)
 - [Part 13：專案覆盤：Task Runner（上）：93 分鐘、9 個 commit，驗證做對了什麼](/posts/ai-coding-interview-prep-part13-task-runner-retro-what-worked-zh/)
-- [Part 14：專案覆盤：Task Runner（下）：邊的方向反了、30 分鐘變 93 分鐘](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/)
+- [Part 14：專案覆盤：Task Runner（下）：邊的方向反了、範圍從 1 個模式長成 3 個](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/)
 
 **面試方法（Part 15–18）**
 

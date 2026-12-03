@@ -16,11 +16,11 @@ series: ["ai-coding-interview-prep"]
 > 抽象的問題得到抽象的回答，雙方都以為彼此懂了。\
 > 一個具體的例子只有一個答案，誤會在 10 秒鐘內就會浮出來。
 
-[Part 14](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/) 的 task runner 專案在第 27 分鐘才發現邊的方向理解反了，重寫了 9 個檔案。這不是演算法能力的問題，而是開頭少問了一個問題。
+[Part 14](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/) 的 task runner 專案在第 27 分鐘才發現邊的方向理解反了，修改了 9 個檔案。這不是演算法能力的問題，而是開頭少問了一個問題。
 
 這一篇把那個教訓整理成方法。
 
-本篇的論點：**在 AI coding 面試裡，開頭 5 分鐘是唯一 AI 完全幫不上忙的時間。AI 不管你怎麼理解題目都寫得出程式，所以題意錯了它不會提醒你。用最小的具體例子確認語意，是整場面試投資報酬率最高的 5 分鐘。**
+本篇的論點：**在 AI coding 面試裡，開頭 5 分鐘是 AI 最幫不上忙的時間：它可以幫你找出歧義，但沒辦法替你確認面試官要的是哪一種。AI 不管你怎麼理解題目都寫得出程式，所以題意錯了它不會提醒你。用最小的具體例子確認語意，是整場面試投資報酬率最高的 5 分鐘。**
 
 ---
 
@@ -233,7 +233,7 @@ AI 不能替你確認題意，但可以幫你**找出哪裡有歧義**。一個�
 
 ## 重點整理
 
-- 開頭 5 分鐘是 **AI 完全幫不上忙的時間**：它兩種理解都寫得出來，題意錯了也不會提醒你。
+- 開頭 5 分鐘，**AI 能幫你找歧義，但不能替你確認題意**：它兩種理解都寫得出來，題意錯了也不會提醒你。
 - **用例子問，不要用定義問。** 「是拓撲排序嗎？」能藏住誤會；「`{"A": ["B"]}` 從 A 開始答案是什麼？」藏不住。
 - 五類問題依序問：**方向、失敗、不可達、輸出順序、規模**。前兩類必問，最後兩類沒時間就寫成假設。
 - 第 5 分鐘把答案寫成 **5 行 spec 唸出來**，這是最後一次低成本修正的機會。
@@ -267,7 +267,7 @@ AI 不能替你確認題意，但可以幫你**找出哪裡有歧義**。一個�
 - [Part 11：專案覆盤：NL BI 工具（上）：2 小時 20 分、25 個 PR 做對了什麼](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/)
 - [Part 12：專案覆盤：NL BI 工具（下）：930 多個測試全過，真實呼叫卻全部失敗](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)
 - [Part 13：專案覆盤：Task Runner（上）：93 分鐘、9 個 commit，驗證做對了什麼](/posts/ai-coding-interview-prep-part13-task-runner-retro-what-worked-zh/)
-- [Part 14：專案覆盤：Task Runner（下）：邊的方向反了、30 分鐘變 93 分鐘](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/)
+- [Part 14：專案覆盤：Task Runner（下）：邊的方向反了、範圍從 1 個模式長成 3 個](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/)
 
 **面試方法（Part 15–18）**
 

@@ -2,7 +2,7 @@
 title: "AI Coding 面試準備 - Part 13 - 專案覆盤：Task Runner（上）：93 分鐘、9 個 commit，驗證做對了什麼"
 date: 2026-12-03T17:00:00+08:00
 draft: false
-description: "覆盤一個用 AI 在 93 分鐘內做完的依賴任務執行器：5 分鐘做出 MVP、和程式碼不共用一行的 oracle、用 900 次請求證明 race condition 存在，再用不可變 snapshot 取代加鎖。每一項都附 commit 與數字。"
+description: "覆盤一個用 AI 做的依賴任務執行器（9 個 commit、到第 93 分鐘的重構為止）：5 分鐘做出 MVP、和程式碼不共用一行的 oracle、用 900 次請求證明 race condition 存在，再用不可變 snapshot 取代加鎖。每一項都附 commit 與數字。"
 categories: ["all", "ai", "tools"]
 tags: ["Interview", "AI Coding", "AI Agents", "Testing", "Concurrency", "Topological Sort"]
 authors: ["yen"]
@@ -22,13 +22,13 @@ series: ["ai-coding-interview-prep"]
 
 本篇的論點：**這個專案最值錢的不是功能，而是驗證：一個獨立的 oracle、一份用數字寫成的 bug 報告、一個能說出代價的設計。功能 AI 幾分鐘就寫得出來，這三樣它不會主動給你。**
 
-下一篇（Part 14）講它的另一面：邊的方向在第 27 分鐘整個反過來、30 分鐘的目標變成 93 分鐘、還有 2,029 個測試講不出來。
+下一篇（Part 14）講它的另一面：邊的方向在第 27 分鐘整個反過來、MVP 之後範圍從 1 個模式長成 3 個、還有 2,029 個測試講不出來。
 
 ---
 
 ## 一、專案與時間軸
 
-完整的 git 歷史只有 10 個 commit，全部直接進 `main`，沒有 PR：
+完整的 git 歷史只有 10 個 commit，全部直接進 `main`，沒有 PR。標題的「93 分鐘、9 個 commit」算到 08:41 的重構為止；第 10 個 commit（第 106 分鐘）只補上之前沒 commit 的併發測試與文件，沒有改程式：
 
 | 時間 | Commit | 內容 | 累計 |
 |---|---|---|---|
@@ -90,7 +90,7 @@ Phase 1: Core runner — tests first:
 
 這和 [Part 5](/posts/ai-coding-interview-prep-part5-specs-for-agents-zh/) 的論點一樣：給 AI 一份它能自我檢查的合約。那 6 個 Phase 1 測試案例，就是 AI 寫完 `runner.py` 之後要通過的驗收條件。
 
-**但要能說出代價**：spec 寫了「30 分鐘」和「Out: race conditions」，最後卻花了 93 分鐘，還在第 82～93 分鐘專門處理 race condition。範圍寫得很好，守得不好。這是 Part 14 的主題。
+**但要能說出代價**：「30 分鐘內可用」的目標在第 5 分鐘就達成了，但 spec 列為「Out」的 race condition，最後還是在第 82～93 分鐘專門處理。範圍寫得很好，MVP 之後沒有守住。這是 Part 14 的主題。
 
 ---
 
@@ -229,7 +229,7 @@ BACKWARD = {f"n{i}": [f"n{j}" for j in range(i - 1, max(i - K - 1, -1), -1)] for
    6 個併發測試：                                             5 輪全過
 ```
 
-而且測試可以指向任何正在跑的 server（環境變數 `TASK_RUNNER_URL`），所以**隨時可以 checkout 舊 commit 重現 bug**。
+而且測試可以指向任何正在跑的 server（環境變數 `TASK_RUNNER_URL`），所以**舊版的 bug 隨時可以重現**。要注意做法：`test_concurrency.py` 是後來才加的，而且會 import 新版的 `TaskGraph` 來算期望值，所以不能直接 checkout `cb4d120` 跑。測試要留在新版的 checkout 裡，另開一個目錄（例如 `git worktree add ../old cb4d120`）啟動舊版 server，再把 `TASK_RUNNER_URL` 指向它。
 
 **為什麼這在面試裡值錢**：「我怎麼證明這是 bug、怎麼證明修好了」是資深工程師和初級工程師最大的差別之一。這份紀錄同時回答了三個追問：怎麼重現（指定 commit + 環境變數）、多常發生（900 次中 32～44 次）、修好的證據（5/5）。
 
@@ -279,7 +279,7 @@ def run_task(req, g: TaskGraph = Depends(current_graph)):
 |---|---|---|
 | 檢查整張圖 | 每個請求一次 | 存檔時一次 |
 | 存檔時有請求在跑 | 可能看到存到一半的圖 | 拿著自己的 snapshot |
-| 修改圖 | 任何拿到 dict 的人都能改 | 不可能，只能建新的 |
+| 修改圖 | 任何拿到 dict 的人都能改 | 沒有公開的修改方式，要改就建新的（`_edges` 內部仍是 dict，所以這個保證建立在「不碰私有屬性」的慣例上） |
 | 換資料來源 | 改 route | 覆寫 `current_graph`（測試已經這樣做） |
 
 ### 代價（文件裡就寫了）
@@ -315,7 +315,7 @@ def run_task(req, g: TaskGraph = Depends(current_graph)):
 - race condition **用數字證明**：正反兩張圖讓錯誤答案一眼可辨，舊 commit 隨時能重現，修好的證據也是數字。
 - 不可變 snapshot 讓讀取不需要鎖；**代價寫進文件**，最後一條代價就是 system design 追問的入口。
 
-下一篇 Part 14 是同一個專案的另一面：邊的方向在第 27 分鐘整個反過來，30 分鐘的目標變成 93 分鐘，還有看不出決策的 git log。
+下一篇 Part 14 是同一個專案的另一面：邊的方向在第 27 分鐘整個反過來，MVP 之後範圍從 1 個模式長成 3 個，還有看不出決策的 git log。
 
 ---
 
@@ -342,7 +342,7 @@ def run_task(req, g: TaskGraph = Depends(current_graph)):
 - [Part 11：專案覆盤：NL BI 工具（上）：2 小時 20 分、25 個 PR 做對了什麼](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/)
 - [Part 12：專案覆盤：NL BI 工具（下）：930 多個測試全過，真實呼叫卻全部失敗](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)
 - **Part 13：專案覆盤：Task Runner（上）：93 分鐘、9 個 commit，驗證做對了什麼**（本篇）
-- [Part 14：專案覆盤：Task Runner（下）：邊的方向反了、30 分鐘變 93 分鐘](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/)
+- [Part 14：專案覆盤：Task Runner（下）：邊的方向反了、範圍從 1 個模式長成 3 個](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/)
 
 **面試方法（Part 15–18）**
 

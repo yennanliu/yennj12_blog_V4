@@ -371,7 +371,7 @@ Part 6 到 Part 10 的題型差很多：經典演算法題、從零設計自然�
 | 拒絕治標 | Part 9、Part 10 | 讓症狀消失就好 | 說得出假設的預測，用資料否決錯的解釋 |
 | 為交出的每一行負責 | 每一場 | 「那段是 AI 寫的」 | 能解釋並辯護每一行，包括決定不做的事 |
 
-### 系列總結
+### 系列總結（Part 1–10）
 
 | Part | 主題 | 一句話版本 |
 |---|---|---|
@@ -453,7 +453,7 @@ Part 6 到 Part 10 的題型差很多：經典演算法題、從零設計自然�
 - [Part 11：專案覆盤：NL BI 工具（上）：2 小時 20 分、25 個 PR 做對了什麼](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/)
 - [Part 12：專案覆盤：NL BI 工具（下）：930 多個測試全過，真實呼叫卻全部失敗](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)
 - [Part 13：專案覆盤：Task Runner（上）：93 分鐘、9 個 commit，驗證做對了什麼](/posts/ai-coding-interview-prep-part13-task-runner-retro-what-worked-zh/)
-- [Part 14：專案覆盤：Task Runner（下）：邊的方向反了、30 分鐘變 93 分鐘](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/)
+- [Part 14：專案覆盤：Task Runner（下）：邊的方向反了、範圍從 1 個模式長成 3 個](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/)
 
 **面試方法（Part 15–18）**
 

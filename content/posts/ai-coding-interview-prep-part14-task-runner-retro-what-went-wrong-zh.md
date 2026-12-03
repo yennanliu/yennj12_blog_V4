@@ -1,8 +1,8 @@
 ---
-title: "AI Coding 面試準備 - Part 14 - 專案覆盤：Task Runner（下）：邊的方向反了、30 分鐘變 93 分鐘"
+title: "AI Coding 面試準備 - Part 14 - 專案覆盤：Task Runner（下）：邊的方向反了、範圍從 1 個模式長成 3 個"
 date: 2026-12-03T18:00:00+08:00
 draft: false
-description: "同一個依賴任務執行器的另一面：第 27 分鐘才發現邊的方向理解反了、沒說出口的隱藏語意、範圍從 1 個模式膨脹成 3 個、2,029 個測試講不出來、count 模式過嚴的 cycle 判斷、混用的回傳型別，以及看不出決策的 git log。每一項都附面試官的追問與改法。"
+description: "同一個依賴任務執行器的另一面：第 27 分鐘才發現邊的方向理解反了、沒說出口的隱藏語意、MVP 之後範圍從 1 個模式膨脹成 3 個、2,029 個測試講不出來、count 模式過嚴的 cycle 合約、混用的回傳型別，以及看不出決策的 git log。每一項都附面試官的追問與改法。"
 categories: ["all", "ai", "tools"]
 tags: ["Interview", "AI Coding", "AI Agents", "Requirements", "Testing", "Git"]
 authors: ["yen"]
@@ -64,7 +64,7 @@ Start A → ["A", "B", "C", "D"]      （先跑 A，再跑後面的）
 
 ### 代價
 
-這不只是把輸出反轉。`97a9a72` 動了 9 個檔案（+209/−86）：spec、plan、`runner.py` 從 DFS 改寫成 Kahn、所有測試的期望值、`examples.json`、README、UI 的說明文字。在第 18～27 分鐘寫的測試，幾乎每一個期望值都要重寫。
+這不只是把輸出反轉。`97a9a72` 修改了 9 個檔案（+209/−86）：spec、plan、`runner.py` 從 DFS 改寫成 Kahn、所有測試的期望值、`examples.json`、README、UI 的說明文字。在第 18～27 分鐘寫的測試，幾乎每一個期望值都要重寫。
 
 真實面試裡，這等於浪費了將近 10 分鐘，而且更糟的是給面試官的印象：**你一開始沒聽懂題目，也沒有問。**
 
@@ -115,9 +115,9 @@ for node in reachable:                   # 只數子圖裡的邊
 
 ---
 
-## 三、問題 3：30 分鐘的目標變成 93 分鐘
+## 三、問題 3：MVP 之後，範圍從 1 個模式長成 3 個
 
-spec 第一段寫著「Target: working in 30 minutes; iterate later」，範圍是 1 個模式、少於 10 個節點、happy path。實際的 93 分鐘裡，範圍是這樣長大的：
+spec 第一段寫著「Target: working in 30 minutes; iterate later」，範圍是 1 個模式、少於 10 個節點、happy path。**這個目標本身達成了**：第 5 分鐘就有能跑的版本。問題在「iterate later」那一半：MVP 之後的 88 分鐘裡，範圍是這樣長大的：
 
 ```
  分鐘   0    10    20    30    40    50    60    70    80    90
@@ -133,7 +133,7 @@ spec 第一段寫著「Target: working in 30 minutes; iterate later」，範圍�
                                └─ spec 的 30 分鐘目標
 ```
 
-每一項單獨看都有道理：shortest 和 count 是有趣的延伸，隨機圖讓測試更強，併發修了一個真的 bug。但加起來，**原本 spec 列為「Out」的併發問題，最後花了第 82～93 分鐘。**
+每一項單獨看都有道理：shortest 和 count 是有趣的延伸，隨機圖讓測試更強，併發修了一個真的 bug。但加起來，**原本 spec 列為「Out」的併發問題，最後花了第 82～93 分鐘。** 在沒有時限的練習裡這是正常的迭代；放進 60 分鐘的面試，這些時間就是從邊界情況和收尾說明那裡借來的。
 
 ### 為什麼這在面試裡扣分
 
@@ -184,7 +184,7 @@ AI 讓加功能的成本降到幾乎是零：「再加一個 count 模式」只�
 
 ---
 
-## 五、問題 5：count 模式的 cycle 判斷太嚴格
+## 五、問題 5：count 模式的 cycle 合約太嚴格
 
 ### 反例
 
@@ -199,15 +199,27 @@ count A → B
    └──▶ C ◀─┐
         └───┘
 
-   正確答案：1
+   直覺上的答案：1
    目前回傳：false（因為從 A 走得到一個 cycle）
 ```
 
-`find_paths` 第一步就呼叫 `_order(start)`，只要從 start 走得到任何 cycle 就回傳 `False`。但那個 cycle 不在任何 A→B 的路徑上，路徑數是有限的。
+先說清楚：**這符合目前的 spec**。Modes 表寫的是「If a cycle is reachable from start → `false`」，`find_paths` 第一步呼叫 `_order(start)`，照合約回傳 `False`。所以這不是實作 bug，而是**合約本身比需要的嚴格**：那個 cycle 不在任何 A→B 的路徑上，答案明明是有限的。要改的是合約，程式跟著改。
 
-### 正確的條件
+### 先決定數的是什麼
 
-只有當 cycle 落在「從 start 走得到、而且走得到 end」的節點之間時，路徑數才是無限多。所以要檢查的是這個交集子圖有沒有 cycle：
+改合約之前，要先回答一個問題：count 數的是**簡單路徑**（不重複經過節點），還是**walk**（可以重複經過）？
+
+| | 簡單路徑 | walk |
+|---|---|---|
+| `A→B→C`、`B→B`，數 A→C | 1 條：`[A, B, C]` | 無限多：`[A,B,C]`、`[A,B,B,C]`、… |
+| 路線上有 cycle 時 | 仍然有限，但不能用 DP，要列舉（最壞指數時間） | 無限多，回傳 `false` 合理 |
+| 這個專案現在 | oracle 數的是簡單路徑 | DP 在 DAG 上兩者相同 |
+
+在沒有 cycle 的圖上兩者一樣，所以目前的 DP 和 oracle 對得上。一旦允許 cycle，就要選一種。比較自然的新合約是：**cycle 不在任何路線上 → 用 DP 算出有限的數字；cycle 在路線上 → 回傳 `false`（walk 無限多，簡單路徑也沒辦法有效率地數）**。這又是一個該在開頭問面試官的問題。
+
+### 新合約的條件
+
+cycle 會出現在路線上，若且唯若它落在「從 start 走得到、而且走得到 end」的節點之間。所以要檢查的是這個交集子圖有沒有 cycle：
 
 ```
    reachable(start)  ∩  can_reach(end)  =  真正會出現在路徑上的節點
@@ -215,7 +227,7 @@ count A → B
      從 start 正向 BFS      從 end 反向 BFS（不能用拓撲順序，因為可能有 cycle）
                                     │
                               在交集上跑 Kahn
-                              有 cycle → false（路徑無限多）
+                              有 cycle → false（walk 無限多）
                               沒 cycle → DP 計數
 ```
 
@@ -225,9 +237,9 @@ count A → B
 
 1. 先 commit 一個會失敗的測試：`assert count_paths({"A": ["B", "C"], "C": ["C"]}, "A", "B") == 1`
 2. 再 commit 修正。
-3. 同時更新 `examples.json`、README、spec 的 Modes 表（目前寫的是「If a cycle is reachable from start → `false`」）。
+3. 同時更新 `examples.json`、README、spec 的 Modes 表（從「If a cycle is reachable from start」改成「If a cycle lies on a route from start to end」）。
 
-**為什麼這是好的面試討論點**：它考的是你能不能區分「圖有 cycle」和「答案是無限的」。前者是一個結構性質，後者才是真正要回傳 `false` 的理由。能自己找出這個反例，比寫出正確的 DP 更有分量。
+**為什麼這是好的面試討論點**：它考的是你能不能區分「圖有 cycle」和「答案是無限的」，以及「簡單路徑」和「walk」。前者是一個結構性質，後者才是真正要回傳 `false` 的理由。能自己找出這個反例，比寫出正確的 DP 更有分量。
 
 ---
 
@@ -300,7 +312,7 @@ AI coding 面試常常會回頭看 git log，因為**它是你思考過程唯一
 | 順序 | 項目 | 為什麼排這裡 |
 |---|---|---|
 | 1 | commit 未提交的檔案，之後一律走分支 + PR | 最便宜，而且讓後面每一步都有乾淨的起點 |
-| 2 | count 的 cycle 修正：先 commit 失敗的測試，再修 | 真正的行為問題，也是練「紅燈先於修正」最好的題目 |
+| 2 | count 的 cycle 合約修正：先改 spec，再 commit 失敗的測試，最後修 | 真正的行為問題，也是練「紅燈先於修正」最好的題目 |
 | 3 | 寫 `clarifying_questions.md` 與 `decision_log.md` | 直接對應問題 1、2、7 |
 | 4 | 把「只算可達子圖的 indegree」寫進 docstring 與 spec | 隱藏語意變成文件化的決定 |
 | 5 | 整理測試，README 加核心測試清單 | 對應問題 4 |
@@ -316,9 +328,9 @@ AI coding 面試常常會回頭看 git log，因為**它是你思考過程唯一
 
 - 最貴的錯誤發生在**寫第一行程式之前**：邊的方向理解反了，第 27 分鐘才發現。用一個最小的例子 10 秒鐘就能確認。
 - **隱藏語意要主動講**：從中間開始時忽略前置任務是對的決定，但沒寫進文件、沒說出口，看起來就像沒想過。
-- AI 讓加功能幾乎免費，所以**決定不做什麼**才是分數。40 分鐘之後，把擴充方向交給面試官選。
+- MVP 在第 5 分鐘就有了；之後 AI 讓加功能幾乎免費，所以**決定不做什麼**才是分數。40 分鐘之後，把擴充方向交給面試官選。
 - 測試要**講得出來**，不是越多越好。準備一份 5～8 項的核心測試清單，每項對應一個風險。
-- 「圖有 cycle」不等於「答案無限多」。找得出 count 模式的反例，比寫出 DP 更有分量。
+- 「圖有 cycle」不等於「答案無限多」。找得出 count 模式的反例、分清簡單路徑和 walk，比寫出 DP 更有分量。
 - 看得出 AI 的寫法**哪裡能動但不夠好**（混用 sentinel、繞路的唯讀），本身就是 review 能力的展示。
 
 下一段（Part 15～18）把這兩個專案的教訓整理成方法：開頭 5 分鐘怎麼問、60 分鐘怎麼分配、git 紀錄怎麼留、後半段的 system design 怎麼答。
@@ -348,7 +360,7 @@ AI coding 面試常常會回頭看 git log，因為**它是你思考過程唯一
 - [Part 11：專案覆盤：NL BI 工具（上）：2 小時 20 分、25 個 PR 做對了什麼](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/)
 - [Part 12：專案覆盤：NL BI 工具（下）：930 多個測試全過，真實呼叫卻全部失敗](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)
 - [Part 13：專案覆盤：Task Runner（上）：93 分鐘、9 個 commit，驗證做對了什麼](/posts/ai-coding-interview-prep-part13-task-runner-retro-what-worked-zh/)
-- **Part 14：專案覆盤：Task Runner（下）：邊的方向反了、30 分鐘變 93 分鐘**（本篇）
+- **Part 14：專案覆盤：Task Runner（下）：邊的方向反了、範圍從 1 個模式長成 3 個**（本篇）
 
 **面試方法（Part 15–18）**
 

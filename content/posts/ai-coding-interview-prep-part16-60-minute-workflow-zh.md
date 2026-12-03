@@ -17,7 +17,7 @@ aliases: ["/posts/ai-coding-interview-prep-part13-60-minute-workflow-zh/"]
 > 前者的風險全部堆在最後，後者每 15 分鐘就清掉一次。\
 > 面試官看的不是你做完多少，而是你在哪一分鐘知道自己是對的。
 
-[Part 11](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/) 和 [Part 12](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/) 覆盤了一個用 Agent 在 2 小時 20 分內做完的專案：寫規格 → 定 contract → 先寫測試再實作 → **最後**才用真實模型整合 → 用 eval 改 prompt。[Part 13](/posts/ai-coding-interview-prep-part13-task-runner-retro-what-worked-zh/) 和 [Part 14](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/) 的 task runner 則是另一種失敗：5 分鐘就有 MVP，卻在 30 分鐘的目標上花了 93 分鐘。[Part 15](/posts/ai-coding-interview-prep-part15-clarifying-requirements-zh/) 處理了開頭 5 分鐘的需求確認，這一篇接著分配剩下的時間。
+[Part 11](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/) 和 [Part 12](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/) 覆盤了一個用 Agent 在 2 小時 20 分內做完的專案：寫規格 → 定 contract → 先寫測試再實作 → **最後**才用真實模型整合 → 用 eval 改 prompt。[Part 13](/posts/ai-coding-interview-prep-part13-task-runner-retro-what-worked-zh/) 和 [Part 14](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/) 的 task runner 則是另一種失敗：5 分鐘就有 MVP，之後範圍卻一路長到 93 分鐘。[Part 15](/posts/ai-coding-interview-prep-part15-clarifying-requirements-zh/) 處理了開頭 5 分鐘的需求確認，這一篇接著分配剩下的時間。
 
 面試只有 60 分鐘，不能照搬。這一篇把那個專案的經驗壓成一份可以照著做的流程，原則只有一條：**保留做對的部分，修正做錯的部分。**
 
@@ -363,7 +363,7 @@ revert 到上一個綠燈的 commit，然後用剩下的時間說明：做到哪
 - [Part 11：專案覆盤：NL BI 工具（上）：2 小時 20 分、25 個 PR 做對了什麼](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/)
 - [Part 12：專案覆盤：NL BI 工具（下）：930 多個測試全過，真實呼叫卻全部失敗](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)
 - [Part 13：專案覆盤：Task Runner（上）：93 分鐘、9 個 commit，驗證做對了什麼](/posts/ai-coding-interview-prep-part13-task-runner-retro-what-worked-zh/)
-- [Part 14：專案覆盤：Task Runner（下）：邊的方向反了、30 分鐘變 93 分鐘](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/)
+- [Part 14：專案覆盤：Task Runner（下）：邊的方向反了、範圍從 1 個模式長成 3 個](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/)
 
 **面試方法（Part 15–18）**
 
