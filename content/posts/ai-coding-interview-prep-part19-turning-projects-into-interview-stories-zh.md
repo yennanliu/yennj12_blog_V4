@@ -1,14 +1,15 @@
 ---
-title: "AI Coding 面試準備 - Part 14 - 把專案變成面試素材：STAR 故事、自我解釋檢查與出題"
+title: "AI Coding 面試準備 - Part 19 - 把專案變成面試素材：STAR 故事、自我解釋檢查與出題"
 date: 2026-12-03T15:00:00+08:00
 draft: false
-description: "系列收尾：把一個用 Agent 做完的真實專案整理成三個經得起追問的 STAR 故事，用「不看 AI 能否解釋」的檢查找出會被打穿的地方，再從面試官的角度看同一個專案能出哪三種題目、怎麼評分。"
+description: "系列收尾：把用 Agent 做完的真實專案整理成經得起追問的 STAR 故事，用「不看 AI 能否解釋」的檢查找出會被打穿的地方，再從面試官的角度看同一個專案能出哪三種題目、怎麼評分。"
 categories: ["all", "ai", "tools"]
 tags: ["Interview", "AI Coding", "AI Agents", "STAR", "Behavioral Interview", "LLM Evaluation"]
 authors: ["yen"]
 readTime: "14 min"
-weight: 14
+weight: 19
 series: ["ai-coding-interview-prep"]
+aliases: ["/posts/ai-coding-interview-prep-part14-turning-projects-into-interview-stories-zh/"]
 ---
 
 > 多數候選人把 AI 做的專案放進履歷，被問到時講的是功能清單和技術棧。\
@@ -16,7 +17,9 @@ series: ["ai-coding-interview-prep"]
 > 面試官會挑一個檔案要你現場改，那一刻履歷上的行數一點用也沒有。\
 > 用 AI 做出來的東西，要能不靠 AI 講清楚，才算是你的。
 
-前面三篇用同一個專案（[`llm_bi_tool`](https://github.com/yennanliu/ai_experiment/tree/main/dev/llm_bi_tool)，PR #36–#60）談了做對的事（[Part 11](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/)）、踩過的坑（[Part 12](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)），以及壓縮成 60 分鐘的流程（[Part 13](/posts/ai-coding-interview-prep-part13-60-minute-workflow-zh/)）。
+前面八篇用兩個真實專案談了做對的事與踩過的坑：[`llm_bi_tool`](https://github.com/yennanliu/ai_experiment/tree/main/dev/llm_bi_tool)（PR #36–#60，[Part 11](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/)、[Part 12](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)）和 [`task_runner_with_dep`](https://github.com/yennanliu/ai_experiment/tree/main/dev/task_runner_with_dep)（[Part 13](/posts/ai-coding-interview-prep-part13-task-runner-retro-what-worked-zh/)、[Part 14](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/)），再把教訓整理成方法：開頭 5 分鐘的需求確認（[Part 15](/posts/ai-coding-interview-prep-part15-clarifying-requirements-zh/)）、60 分鐘的流程（[Part 16](/posts/ai-coding-interview-prep-part16-60-minute-workflow-zh/)）、git 與決策紀錄（[Part 17](/posts/ai-coding-interview-prep-part17-git-history-and-decision-log-zh/)）、system design 追問（[Part 18](/posts/ai-coding-interview-prep-part18-system-design-follow-ups-zh/)）。
+
+下面以 `llm_bi_tool` 為主要例子，第二節最後補上 task runner 的三個故事。
 
 這一篇回答最後一個問題：**這個專案，在面試裡怎麼用？** 候選人和面試官各有一種用法。候選人把它整理成故事；面試官把它拆成題目。兩邊看的其實是同一組東西。
 
@@ -86,6 +89,20 @@ STAR 是 Situation（情境）、Task（任務）、Action（行動）、Result�
 
 ---
 
+### 第二個專案的三個故事：task runner
+
+同一套結構用在 [Part 13](/posts/ai-coding-interview-prep-part13-task-runner-retro-what-worked-zh/)、[Part 14](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/) 的 task runner 上，可以得到三個不同類型的故事。兩個專案各準備三個，面試官從哪個方向問都接得住：
+
+| 故事 | Situation / Task | Action（分清 AI 與你） | Result |
+|---|---|---|---|
+| 理解錯題意 | 第 27 分鐘發現邊的方向反了 | AI 兩種讀法都寫得出來；你用 `{"A": ["B"]}` 重新確認語意，DFS 改成 Kahn | 9 個檔案重寫；之後開頭一律用最小例子確認（[Part 15](/posts/ai-coding-interview-prep-part15-clarifying-requirements-zh/)） |
+| 不信任 AI 的測試 | AI 寫了演算法，也寫了測試 | 你另寫 `oracles.py`：stdlib `graphlib` 加暴力列舉，不共用程式碼，在隨機圖上比對 | 數百張隨機圖兩邊一致；也能說出它抓不到題意錯誤 |
+| 用數字證明 race | 存檔時執行可能讀到存到一半的圖 | 你設計正反兩張 1,000 節點的圖，讓錯誤答案一眼可辨；改用不可變 snapshot | 舊版 900 次請求錯 32～44 次，新版 5 輪全過，舊 commit 可重現 |
+
+*注意：第一個故事是「錯誤」故事，而且錯在你，不在 AI。這類故事最難講，也最有說服力：重點放在你怎麼發現、之後改了什麼習慣。*
+
+---
+
 ## 三、「自己能否解釋」的檢查
 
 故事是主動的，追問是被動的。準備被動的部分，最有效的方法是這個檢查：
@@ -118,7 +135,7 @@ git ls-files 'src/**/*.py' | python3 -c 'import sys, random; print("".join(rando
 
 ### 練一次縮小版
 
-檢查完之後，用 [Part 13](/posts/ai-coding-interview-prep-part13-60-minute-workflow-zh/) 的流程練一次縮小版：60 分鐘、單一 Agent，只做「一個問題 → query spec → SQL → 一張圖」。前 8 分鐘寫規格，第 30 分鐘前要用真的模型跑通。錄影之後只回答三個問題：
+檢查完之後，用 [Part 16](/posts/ai-coding-interview-prep-part16-60-minute-workflow-zh/) 的流程練一次縮小版：60 分鐘、單一 Agent，只做「一個問題 → query spec → SQL → 一張圖」。前 8 分鐘寫規格，第 30 分鐘前要用真的模型跑通。錄影之後只回答三個問題：
 
 1. 第一次真實呼叫在第幾分鐘？
 2. 有幾個 diff 我沒有講出來就接受了？
@@ -192,9 +209,9 @@ git ls-files 'src/**/*.py' | python3 -c 'import sys, random; print("".join(rando
 
 ---
 
-## 六、系列收尾：十四篇在講什麼
+## 六、系列收尾：十九篇在講什麼
 
-這個系列分成四段：
+這個系列分成五段：
 
 ```
  Part 1-5     the skills            understand / check / work with / improve / spec
@@ -203,11 +220,15 @@ git ls-files 'src/**/*.py' | python3 -c 'import sys, random; print("".join(rando
  Part 6-10    mock interviews       classic / NL BI x2 / review / debug
      |
      v
- Part 11-12   a real project        what worked / what went wrong
+ Part 11-14   two real projects     NL BI tool: what worked / what went wrong
+                                    task runner: what worked / what went wrong
      |
      v
- Part 13-14   turning it into       a 60-min workflow / stories and questions
-              interview practice
+ Part 15-18   the method            first 5 min / 60-min workflow /
+                                    git + decision log / system design follow-ups
+     |
+     v
+ Part 19      wrap-up               stories and questions
 ```
 
 | Part | 主題 | 一句話版本 |
@@ -222,12 +243,17 @@ git ls-files 'src/**/*.py' | python3 -c 'import sys, random; print("".join(rando
 | 8 | 實錄：NL BI 修改圖表 | 修改是對既有狀態的小幅變更，不是重新生成 |
 | 9 | 實錄：審查 AI 的 PR | 依影響範圍排序，每個阻擋性意見都附一個修正前會失敗的測試 |
 | 10 | 實錄：陌生 codebase 除錯 | 先重現、再篩選假設，最後才讓 Agent 修 |
-| 11 | 專案覆盤：做對的事 | 快是因為每一段都先定義了「對」 |
-| 12 | 專案覆盤：踩過的坑 | 產出跑在驗證前面；最貴的 bug 對應最便宜的檢查 |
-| 13 | 60 分鐘流程 | 第 30 分鐘前用真實依賴打通最薄的路徑 |
-| 14 | 面試素材 | 不靠 AI 講得出 AI 錯在哪、你怎麼發現、怎麼防止再犯 |
+| 11 | NL BI 覆盤：做對的事 | 快是因為每一段都先定義了「對」 |
+| 12 | NL BI 覆盤：踩過的坑 | 產出跑在驗證前面；最貴的 bug 對應最便宜的檢查 |
+| 13 | Task runner 覆盤：做對的事 | 獨立 oracle、有數字的 bug 報告、說得出代價的設計 |
+| 14 | Task runner 覆盤：踩過的坑 | 最貴的錯誤發生在第一行程式之前；決定不做什麼才是分數 |
+| 15 | 開頭 5 分鐘 | 用最小的例子問，不要用定義問 |
+| 16 | 60 分鐘流程 | 第 30 分鐘前用真實依賴打通最薄的路徑 |
+| 17 | Git 與決策紀錄 | 程式碼證明不了能力，決策才能；紅燈 commit 先於修正 |
+| 18 | System design 追問 | 現況 → 改法 → 代價 → 什麼時候才做 |
+| 19 | 面試素材 | 不靠 AI 講得出 AI 錯在哪、你怎麼發現、怎麼防止再犯 |
 
-把十四篇壓成一句話：**模型負責起草和跑腿；你負責定義什麼是對的、盡早證明它、並為交出的每一行負責。**
+把十九篇壓成一句話：**模型負責起草和跑腿；你負責定義什麼是對的、盡早證明它、並為交出的每一行負責。**
 
 ---
 
@@ -262,17 +288,36 @@ git ls-files 'src/**/*.py' | python3 -c 'import sys, random; print("".join(rando
 
 ### 系列導航
 
+**基礎：理解、檢查與引導 AI（Part 1–5）**
+
 - [Part 1：理解 LLM 的輸出](/posts/ai-coding-interview-prep-part1-understanding-llm-output-zh/)
 - [Part 2：檢查輸出品質](/posts/ai-coding-interview-prep-part2-checking-output-quality-zh/)
 - [Part 3：與 LLM 協作](/posts/ai-coding-interview-prep-part3-working-with-llms-zh/)
 - [Part 4：改善輸出結果](/posts/ai-coding-interview-prep-part4-improving-results-zh/)
 - [Part 5：為 Agent 撰寫規格](/posts/ai-coding-interview-prep-part5-specs-for-agents-zh/)
+
+**模擬面試實錄（Part 6–10）**
+
 - [Part 6：模擬面試實錄：經典題](/posts/ai-coding-interview-prep-part6-mock-classic-problems-zh/)
 - [Part 7：模擬面試實錄：自然語言 BI 工具（上）新增圖表](/posts/ai-coding-interview-prep-part7-mock-nl-bi-new-charts-zh/)
 - [Part 8：模擬面試實錄：自然語言 BI 工具（下）修改圖表與報表](/posts/ai-coding-interview-prep-part8-mock-nl-bi-editing-reports-zh/)
 - [Part 9：模擬面試實錄：審查 AI 寫的 PR](/posts/ai-coding-interview-prep-part9-mock-reviewing-ai-pr-zh/)
 - [Part 10：模擬面試實錄：帶著 Agent 在陌生 codebase 除錯](/posts/ai-coding-interview-prep-part10-mock-agent-unfamiliar-codebase-zh/)
-- [Part 11：專案覆盤（上）：2 小時 20 分、25 個 PR 做對了什麼](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/)
-- [Part 12：專案覆盤（下）：930 多個測試全過，真實呼叫卻全部失敗](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)
-- [Part 13：60 分鐘操作流程：SCOPE → SLICE → GROW → PROVE](/posts/ai-coding-interview-prep-part13-60-minute-workflow-zh/)
-- **Part 14：把專案變成面試素材：STAR 故事、自我解釋檢查與出題**（本篇）
+
+**真實專案覆盤（Part 11–14）**
+
+- [Part 11：專案覆盤：NL BI 工具（上）：2 小時 20 分、25 個 PR 做對了什麼](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/)
+- [Part 12：專案覆盤：NL BI 工具（下）：930 多個測試全過，真實呼叫卻全部失敗](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)
+- [Part 13：專案覆盤：Task Runner（上）：93 分鐘、9 個 commit，驗證做對了什麼](/posts/ai-coding-interview-prep-part13-task-runner-retro-what-worked-zh/)
+- [Part 14：專案覆盤：Task Runner（下）：邊的方向反了、30 分鐘變 93 分鐘](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/)
+
+**面試方法（Part 15–18）**
+
+- [Part 15：開頭 5 分鐘：用最小的例子把需求語意問清楚](/posts/ai-coding-interview-prep-part15-clarifying-requirements-zh/)
+- [Part 16：60 分鐘操作流程：SCOPE → SLICE → GROW → PROVE](/posts/ai-coding-interview-prep-part16-60-minute-workflow-zh/)
+- [Part 17：Git 紀錄與決策紀錄：讓面試官看見你怎麼用 AI](/posts/ai-coding-interview-prep-part17-git-history-and-decision-log-zh/)
+- [Part 18：System Design 追問：把單機 Task Runner 講到多人、持久化與平行執行](/posts/ai-coding-interview-prep-part18-system-design-follow-ups-zh/)
+
+**收尾（Part 19）**
+
+- **Part 19：把專案變成面試素材：STAR 故事、自我解釋檢查與出題**（本篇）
