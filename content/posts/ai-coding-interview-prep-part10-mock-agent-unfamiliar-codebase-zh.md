@@ -2,7 +2,7 @@
 title: "AI Coding 面試準備 - Part 10 - 模擬面試實錄：帶著 Agent 在陌生 codebase 除錯"
 date: 2026-12-02T18:00:00+08:00
 draft: false
-description: "一場 75 分鐘的模擬面試：拿到陌生的庫存服務和一個 coding Agent，先重現再修正時區邊界 bug、拒絕治標的修法、用 query 計數抓出 N+1，並收尾整個系列。"
+description: "一場 75 分鐘的模擬面試：拿到陌生的庫存服務和一個 coding Agent，先重現再修正時區邊界 bug、拒絕治標的修法、用 query 計數抓出 N+1，並收尾模擬面試這一段。"
 categories: ["all", "ai", "tools"]
 tags: ["Interview", "AI Coding", "AI Agents", "Debugging", "Performance", "Mock Interview"]
 authors: ["yen"]
@@ -371,7 +371,7 @@ Part 6 到 Part 10 的題型差很多：經典演算法題、從零設計自然�
 | 拒絕治標 | Part 9、Part 10 | 讓症狀消失就好 | 說得出假設的預測，用資料否決錯的解釋 |
 | 為交出的每一行負責 | 每一場 | 「那段是 AI 寫的」 | 能解釋並辯護每一行，包括決定不做的事 |
 
-### 系列總結
+### 系列總結（Part 1–10）
 
 | Part | 主題 | 一句話版本 |
 |---|---|---|
@@ -426,23 +426,42 @@ Part 6 到 Part 10 的題型差很多：經典演算法題、從零設計自然�
 - 驗證要看**紅轉綠的輸出、完整測試套件、測試的 diff**，最後再用業務資料對帳。
 - 五場模擬面試考的是同一件事：**模型負責起草和跑腿，你負責釐清問題、提出證據，並為交出的每一行負責。**
 
-模擬面試到這裡結束。接下來的 [Part 11](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/) 到 Part 14 換成真實專案：把一個用 Agent 在 2 小時 20 分內做完的自然語言 BI 工具攤開來覆盤，再整理成面試流程與故事。
+模擬面試到這裡結束。接下來的 [Part 11](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/) 到 Part 14 換成兩個真實專案：一個用 Agent 在 2 小時 20 分內做完的自然語言 BI 工具，和一個 93 分鐘做完的依賴任務執行器。Part 15～18 再把教訓整理成面試方法，Part 19 收尾。
 
 ---
 
 ### 系列導航
+
+**基礎：理解、檢查與引導 AI（Part 1–5）**
 
 - [Part 1：理解 LLM 的輸出](/posts/ai-coding-interview-prep-part1-understanding-llm-output-zh/)
 - [Part 2：檢查輸出品質](/posts/ai-coding-interview-prep-part2-checking-output-quality-zh/)
 - [Part 3：與 LLM 協作](/posts/ai-coding-interview-prep-part3-working-with-llms-zh/)
 - [Part 4：改善輸出結果](/posts/ai-coding-interview-prep-part4-improving-results-zh/)
 - [Part 5：為 Agent 撰寫規格](/posts/ai-coding-interview-prep-part5-specs-for-agents-zh/)
+
+**模擬面試實錄（Part 6–10）**
+
 - [Part 6：模擬面試實錄：經典題](/posts/ai-coding-interview-prep-part6-mock-classic-problems-zh/)
 - [Part 7：模擬面試實錄：自然語言 BI 工具（上）新增圖表](/posts/ai-coding-interview-prep-part7-mock-nl-bi-new-charts-zh/)
 - [Part 8：模擬面試實錄：自然語言 BI 工具（下）修改圖表與報表](/posts/ai-coding-interview-prep-part8-mock-nl-bi-editing-reports-zh/)
 - [Part 9：模擬面試實錄：審查 AI 寫的 PR](/posts/ai-coding-interview-prep-part9-mock-reviewing-ai-pr-zh/)
 - **Part 10：模擬面試實錄：帶著 Agent 在陌生 codebase 除錯**（本篇）
-- [Part 11：專案覆盤（上）：2 小時 20 分、25 個 PR 做對了什麼](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/)
-- [Part 12：專案覆盤（下）：930 多個測試全過，真實呼叫卻全部失敗](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)
-- [Part 13：60 分鐘操作流程：SCOPE → SLICE → GROW → PROVE](/posts/ai-coding-interview-prep-part13-60-minute-workflow-zh/)
-- [Part 14：把專案變成面試素材：STAR 故事、自我解釋檢查與出題](/posts/ai-coding-interview-prep-part14-turning-projects-into-interview-stories-zh/)
+
+**真實專案覆盤（Part 11–14）**
+
+- [Part 11：專案覆盤：NL BI 工具（上）：2 小時 20 分、25 個 PR 做對了什麼](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/)
+- [Part 12：專案覆盤：NL BI 工具（下）：930 多個測試全過，真實呼叫卻全部失敗](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)
+- [Part 13：專案覆盤：Task Runner（上）：93 分鐘、9 個 commit，驗證做對了什麼](/posts/ai-coding-interview-prep-part13-task-runner-retro-what-worked-zh/)
+- [Part 14：專案覆盤：Task Runner（下）：邊的方向反了、範圍從 1 個模式長成 3 個](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/)
+
+**面試方法（Part 15–18）**
+
+- [Part 15：開頭 5 分鐘：用最小的例子把需求語意問清楚](/posts/ai-coding-interview-prep-part15-clarifying-requirements-zh/)
+- [Part 16：60 分鐘操作流程：SCOPE → SLICE → GROW → PROVE](/posts/ai-coding-interview-prep-part16-60-minute-workflow-zh/)
+- [Part 17：Git 紀錄與決策紀錄：讓面試官看見你怎麼用 AI](/posts/ai-coding-interview-prep-part17-git-history-and-decision-log-zh/)
+- [Part 18：System Design 追問：把單機 Task Runner 講到多人、持久化與平行執行](/posts/ai-coding-interview-prep-part18-system-design-follow-ups-zh/)
+
+**收尾（Part 19）**
+
+- [Part 19：把專案變成面試素材：STAR 故事、自我解釋檢查與出題](/posts/ai-coding-interview-prep-part19-turning-projects-into-interview-stories-zh/)

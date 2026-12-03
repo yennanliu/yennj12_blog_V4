@@ -1,5 +1,5 @@
 ---
-title: "AI Coding 面試準備 - Part 11 - 專案覆盤（上）：2 小時 20 分、25 個 PR 做對了什麼"
+title: "AI Coding 面試準備 - Part 11 - 專案覆盤：NL BI 工具（上）：2 小時 20 分、25 個 PR 做對了什麼"
 date: 2026-12-03T09:00:00+08:00
 draft: false
 description: "覆盤一個用 coding Agent 在 2 小時 20 分內做完的自然語言 BI 工具：先寫規格、先定 contract、LLM 只選選單不寫 SQL、test commit 先於 feat commit、用 eval 量化 prompt 改進。每一項都附上 PR 編號與數字。"
@@ -72,7 +72,7 @@ series: ["ai-coding-interview-prep"]
 
 **為什麼這在面試裡值錢**：面試官最常看到的失敗模式，是拿到題目就叫 AI 開寫。能指著 git 歷史說「前 31 分鐘我沒寫任何程式碼」，是很有力的證據，證明你理解問題先於解決問題。
 
-**但要能說出代價**：789 行規格在 60 分鐘面試裡不可能寫完。[Part 13](/posts/ai-coding-interview-prep-part13-60-minute-workflow-zh/) 會把它壓成 5 行。
+**但要能說出代價**：789 行規格在 60 分鐘面試裡不可能寫完。[Part 16](/posts/ai-coding-interview-prep-part16-60-minute-workflow-zh/) 會把它壓成 5 行。
 
 ---
 
@@ -250,7 +250,7 @@ demo script 第一次跑時，有一題是「依產品類別看前 5 名營收�
 
 *注意：拆開後兩列加起來是 600，但這張訂單的實際營收是 300。數字看起來完全合理，只是錯了。系統選擇報錯，demo 改問「銷售量」。*
 
-**為什麼這在面試裡值錢**：「寧可報錯，也不給看似合理的錯誤數字」是 AI 資料產品的核心原則。一個會說「不」的系統，比一個什麼都答得出來的系統更值得信任。這個例子也是很好的面試陷阱題，[Part 14](/posts/ai-coding-interview-prep-part14-turning-projects-into-interview-stories-zh/) 會談怎麼用它出題。
+**為什麼這在面試裡值錢**：「寧可報錯，也不給看似合理的錯誤數字」是 AI 資料產品的核心原則。一個會說「不」的系統，比一個什麼都答得出來的系統更值得信任。這個例子也是很好的面試陷阱題，[Part 19](/posts/ai-coding-interview-prep-part19-turning-projects-into-interview-stories-zh/) 會談怎麼用它出題。
 
 ---
 
@@ -304,17 +304,36 @@ schema 只說明形狀，範例說明行為：空結果長什麼樣、版本衝�
 
 ### 系列導航
 
+**基礎：理解、檢查與引導 AI（Part 1–5）**
+
 - [Part 1：理解 LLM 的輸出](/posts/ai-coding-interview-prep-part1-understanding-llm-output-zh/)
 - [Part 2：檢查輸出品質](/posts/ai-coding-interview-prep-part2-checking-output-quality-zh/)
 - [Part 3：與 LLM 協作](/posts/ai-coding-interview-prep-part3-working-with-llms-zh/)
 - [Part 4：改善輸出結果](/posts/ai-coding-interview-prep-part4-improving-results-zh/)
 - [Part 5：為 Agent 撰寫規格](/posts/ai-coding-interview-prep-part5-specs-for-agents-zh/)
+
+**模擬面試實錄（Part 6–10）**
+
 - [Part 6：模擬面試實錄：經典題](/posts/ai-coding-interview-prep-part6-mock-classic-problems-zh/)
 - [Part 7：模擬面試實錄：自然語言 BI 工具（上）新增圖表](/posts/ai-coding-interview-prep-part7-mock-nl-bi-new-charts-zh/)
 - [Part 8：模擬面試實錄：自然語言 BI 工具（下）修改圖表與報表](/posts/ai-coding-interview-prep-part8-mock-nl-bi-editing-reports-zh/)
 - [Part 9：模擬面試實錄：審查 AI 寫的 PR](/posts/ai-coding-interview-prep-part9-mock-reviewing-ai-pr-zh/)
 - [Part 10：模擬面試實錄：帶著 Agent 在陌生 codebase 除錯](/posts/ai-coding-interview-prep-part10-mock-agent-unfamiliar-codebase-zh/)
-- **Part 11：專案覆盤（上）：2 小時 20 分、25 個 PR 做對了什麼**（本篇）
-- [Part 12：專案覆盤（下）：930 多個測試全過，真實呼叫卻全部失敗](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)
-- [Part 13：60 分鐘操作流程：SCOPE → SLICE → GROW → PROVE](/posts/ai-coding-interview-prep-part13-60-minute-workflow-zh/)
-- [Part 14：把專案變成面試素材：STAR 故事、自我解釋檢查與出題](/posts/ai-coding-interview-prep-part14-turning-projects-into-interview-stories-zh/)
+
+**真實專案覆盤（Part 11–14）**
+
+- **Part 11：專案覆盤：NL BI 工具（上）：2 小時 20 分、25 個 PR 做對了什麼**（本篇）
+- [Part 12：專案覆盤：NL BI 工具（下）：930 多個測試全過，真實呼叫卻全部失敗](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)
+- [Part 13：專案覆盤：Task Runner（上）：93 分鐘、9 個 commit，驗證做對了什麼](/posts/ai-coding-interview-prep-part13-task-runner-retro-what-worked-zh/)
+- [Part 14：專案覆盤：Task Runner（下）：邊的方向反了、範圍從 1 個模式長成 3 個](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/)
+
+**面試方法（Part 15–18）**
+
+- [Part 15：開頭 5 分鐘：用最小的例子把需求語意問清楚](/posts/ai-coding-interview-prep-part15-clarifying-requirements-zh/)
+- [Part 16：60 分鐘操作流程：SCOPE → SLICE → GROW → PROVE](/posts/ai-coding-interview-prep-part16-60-minute-workflow-zh/)
+- [Part 17：Git 紀錄與決策紀錄：讓面試官看見你怎麼用 AI](/posts/ai-coding-interview-prep-part17-git-history-and-decision-log-zh/)
+- [Part 18：System Design 追問：把單機 Task Runner 講到多人、持久化與平行執行](/posts/ai-coding-interview-prep-part18-system-design-follow-ups-zh/)
+
+**收尾（Part 19）**
+
+- [Part 19：把專案變成面試素材：STAR 故事、自我解釋檢查與出題](/posts/ai-coding-interview-prep-part19-turning-projects-into-interview-stories-zh/)

@@ -1,5 +1,5 @@
 ---
-title: "AI Coding 面試準備 - Part 13 - 60 分鐘操作流程：SCOPE → SLICE → GROW → PROVE"
+title: "AI Coding 面試準備 - Part 16 - 60 分鐘操作流程：SCOPE → SLICE → GROW → PROVE"
 date: 2026-12-03T13:00:00+08:00
 draft: false
 description: "把一個 2 小時 20 分的真實 Agent 專案壓成 60 分鐘面試可以直接照做的流程：5 行規格、只讀不改的 READ、第 30 分鐘前用真實依賴打通最薄路徑、紅燈到 commit 的小步循環、迷你 eval 與收尾說明，附時間檢查點與依題型的調整。"
@@ -7,8 +7,9 @@ categories: ["all", "ai", "tools"]
 tags: ["Interview", "AI Coding", "AI Agents", "TDD", "Workflow", "LLM Evaluation"]
 authors: ["yen"]
 readTime: "15 min"
-weight: 13
+weight: 16
 series: ["ai-coding-interview-prep"]
+aliases: ["/posts/ai-coding-interview-prep-part13-60-minute-workflow-zh/"]
 ---
 
 > 多數候選人把 60 分鐘當成「盡量做多一點」：開場就叫 AI 開寫，最後 10 分鐘才第一次跑起來。\
@@ -16,7 +17,7 @@ series: ["ai-coding-interview-prep"]
 > 前者的風險全部堆在最後，後者每 15 分鐘就清掉一次。\
 > 面試官看的不是你做完多少，而是你在哪一分鐘知道自己是對的。
 
-[Part 11](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/) 和 [Part 12](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/) 覆盤了一個用 Agent 在 2 小時 20 分內做完的專案：寫規格 → 定 contract → 先寫測試再實作 → **最後**才用真實模型整合 → 用 eval 改 prompt。
+[Part 11](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/) 和 [Part 12](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/) 覆盤了一個用 Agent 在 2 小時 20 分內做完的專案：寫規格 → 定 contract → 先寫測試再實作 → **最後**才用真實模型整合 → 用 eval 改 prompt。[Part 13](/posts/ai-coding-interview-prep-part13-task-runner-retro-what-worked-zh/) 和 [Part 14](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/) 的 task runner 則是另一種失敗：5 分鐘就有 MVP，之後範圍卻一路長到 93 分鐘。[Part 15](/posts/ai-coding-interview-prep-part15-clarifying-requirements-zh/) 處理了開頭 5 分鐘的需求確認，這一篇接著分配剩下的時間。
 
 面試只有 60 分鐘，不能照搬。這一篇把那個專案的經驗壓成一份可以照著做的流程，原則只有一條：**保留做對的部分，修正做錯的部分。**
 
@@ -267,7 +268,7 @@ def matches(got, expected):
 | **Debug** | 跳過 SLICE，改成：重現問題 → 提出 2～3 個假設 → 用最小實驗驗證 → 先寫回歸測試再修（[Part 10](/posts/ai-coding-interview-prep-part10-mock-agent-unfamiliar-codebase-zh/)） |
 | **Review AI 程式碼** | 用 GROW 的 diff 檢查表逐項掃，特別注意 mock 遮住的整合問題，以及看似合理的錯誤數字（[Part 9](/posts/ai-coding-interview-prep-part9-mock-reviewing-ai-pr-zh/)） |
 | **打造 LLM 功能** | LLM 輸出結構化 schema → 驗證 → 修復一次 → 交給確定性的程式碼；另外加迷你 eval（[Part 7](/posts/ai-coding-interview-prep-part7-mock-nl-bi-new-charts-zh/)） |
-| **帶回家作業 + 現場說明** | 可以完整走 spec → contract → TDD，但要另外準備：核心檔案的逐行說明、3 個 STAR 故事、保留集的分數（[Part 14](/posts/ai-coding-interview-prep-part14-turning-projects-into-interview-stories-zh/)） |
+| **帶回家作業 + 現場說明** | 可以完整走 spec → contract → TDD，但要另外準備：核心檔案的逐行說明、3 個 STAR 故事、保留集的分數（[Part 19](/posts/ai-coding-interview-prep-part19-turning-projects-into-interview-stories-zh/)） |
 
 Debug 題型的時間分配差最多，值得單獨畫出來：
 
@@ -335,23 +336,42 @@ revert 到上一個綠燈的 commit，然後用剩下的時間說明：做到哪
 - **PROVE** 的迷你 eval 要先分類失敗，並主動說出「這個分數只代表我調過的這幾題」。
 - 依題型調整比例：debug 題的前 30 分鐘幾乎不改正式程式碼。
 
-下一篇 Part 14 是系列收尾：怎麼把一個真實專案整理成面試裡講得出細節的 STAR 故事，以及面試官怎麼反過來用它出題。
+下一篇 Part 17 談這 60 分鐘留下的紀錄：commit 怎麼寫、怎麼拆、紅燈測試怎麼先於修正，以及一份記錄 AI 提議與你取捨的決策紀錄。
 
 ---
 
 ### 系列導航
+
+**基礎：理解、檢查與引導 AI（Part 1–5）**
 
 - [Part 1：理解 LLM 的輸出](/posts/ai-coding-interview-prep-part1-understanding-llm-output-zh/)
 - [Part 2：檢查輸出品質](/posts/ai-coding-interview-prep-part2-checking-output-quality-zh/)
 - [Part 3：與 LLM 協作](/posts/ai-coding-interview-prep-part3-working-with-llms-zh/)
 - [Part 4：改善輸出結果](/posts/ai-coding-interview-prep-part4-improving-results-zh/)
 - [Part 5：為 Agent 撰寫規格](/posts/ai-coding-interview-prep-part5-specs-for-agents-zh/)
+
+**模擬面試實錄（Part 6–10）**
+
 - [Part 6：模擬面試實錄：經典題](/posts/ai-coding-interview-prep-part6-mock-classic-problems-zh/)
 - [Part 7：模擬面試實錄：自然語言 BI 工具（上）新增圖表](/posts/ai-coding-interview-prep-part7-mock-nl-bi-new-charts-zh/)
 - [Part 8：模擬面試實錄：自然語言 BI 工具（下）修改圖表與報表](/posts/ai-coding-interview-prep-part8-mock-nl-bi-editing-reports-zh/)
 - [Part 9：模擬面試實錄：審查 AI 寫的 PR](/posts/ai-coding-interview-prep-part9-mock-reviewing-ai-pr-zh/)
 - [Part 10：模擬面試實錄：帶著 Agent 在陌生 codebase 除錯](/posts/ai-coding-interview-prep-part10-mock-agent-unfamiliar-codebase-zh/)
-- [Part 11：專案覆盤（上）：2 小時 20 分、25 個 PR 做對了什麼](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/)
-- [Part 12：專案覆盤（下）：930 多個測試全過，真實呼叫卻全部失敗](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)
-- **Part 13：60 分鐘操作流程：SCOPE → SLICE → GROW → PROVE**（本篇）
-- [Part 14：把專案變成面試素材：STAR 故事、自我解釋檢查與出題](/posts/ai-coding-interview-prep-part14-turning-projects-into-interview-stories-zh/)
+
+**真實專案覆盤（Part 11–14）**
+
+- [Part 11：專案覆盤：NL BI 工具（上）：2 小時 20 分、25 個 PR 做對了什麼](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/)
+- [Part 12：專案覆盤：NL BI 工具（下）：930 多個測試全過，真實呼叫卻全部失敗](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/)
+- [Part 13：專案覆盤：Task Runner（上）：93 分鐘、9 個 commit，驗證做對了什麼](/posts/ai-coding-interview-prep-part13-task-runner-retro-what-worked-zh/)
+- [Part 14：專案覆盤：Task Runner（下）：邊的方向反了、範圍從 1 個模式長成 3 個](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/)
+
+**面試方法（Part 15–18）**
+
+- [Part 15：開頭 5 分鐘：用最小的例子把需求語意問清楚](/posts/ai-coding-interview-prep-part15-clarifying-requirements-zh/)
+- **Part 16：60 分鐘操作流程：SCOPE → SLICE → GROW → PROVE**（本篇）
+- [Part 17：Git 紀錄與決策紀錄：讓面試官看見你怎麼用 AI](/posts/ai-coding-interview-prep-part17-git-history-and-decision-log-zh/)
+- [Part 18：System Design 追問：把單機 Task Runner 講到多人、持久化與平行執行](/posts/ai-coding-interview-prep-part18-system-design-follow-ups-zh/)
+
+**收尾（Part 19）**
+
+- [Part 19：把專案變成面試素材：STAR 故事、自我解釋檢查與出題](/posts/ai-coding-interview-prep-part19-turning-projects-into-interview-stories-zh/)
