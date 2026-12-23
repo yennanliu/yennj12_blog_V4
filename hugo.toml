@@ -74,7 +74,7 @@ paginate = 25
   [[menu.main]]
     parent = 'series'
     name = 'FDE Interview Guide'
-    url = '/tags/fde/'
+    url = '/tags/fde-interview-guide/'
     weight = 10
     [menu.main.params]
       note = 'Forward-deployed engineering, end to end'
