@@ -5,675 +5,306 @@ draft: false
 authors: ["yen"]
 categories: ["all", "engineering", "architecture", "infrastructure"]
 tags: ["Kubernetes", "EKS", "AWS", "CDK", "Microservices", "kafka", "Monitoring", "Observability"]
-description: "Stand up a production EKS platform with CDK: Kafka streaming, data-engineering services, metrics, logs and tracing, cost analysis and lessons past MVP scale."
-readTime: "22 min"
+description: "An EKS cluster in CDK that can host stateful workloads: node groups, autoscaling, EBS storage and access control, with a line-by-line monthly cost."
+readTime: "10 min"
 ---
 
-Building a production-ready Kubernetes platform goes far beyond deploying a basic cluster. Modern containerized applications require sophisticated infrastructure that handles data processing, real-time streaming, monitoring, and observability at scale. This post explores the architectural decisions and implementation details of a comprehensive Kubernetes platform built on AWS EKS using CDK.
+An EKS cluster is easy to create and easy to get wrong in ways that only show later: pods that cannot get storage, node groups that never scale, an API server open to the internet. This post builds a cluster with CDK that avoids those problems, looks honestly at the data platform a demo repository runs on it, and works out what it costs.
 
-## The Challenge: Beyond Basic Container Orchestration
-
-While Kubernetes excels at container orchestration, production environments require a complete ecosystem of supporting services. Enterprise Kubernetes platforms must address:
-
-- **Multi-Service Coordination**: Managing complex microservices interdependencies
-- **Data Processing at Scale**: Real-time streaming and batch processing capabilities  
-- **Comprehensive Observability**: Metrics, logs, and distributed tracing across all services
-- **Development Workflow**: Tools for data engineering and application development
-- **Operational Excellence**: Automated scaling, monitoring, and incident response
-- **Cost Optimization**: Efficient resource utilization across diverse workloads
-
-## Why AWS EKS + CDK for Enterprise Kubernetes?
-
-Before diving into the architecture, let's understand why this technology combination excels for enterprise platforms:
-
-### **EKS vs. Self-Managed Kubernetes**
+## EKS or Self-Managed Kubernetes?
 
 | Aspect | AWS EKS | Self-Managed |
 |--------|---------|--------------|
 | **Control Plane Management** | Fully managed by AWS | Manual setup and maintenance |
-| **Security Updates** | Automatic | Manual patching required |
+| **Security Updates** | Automatic for the control plane; you still roll the nodes | Manual patching required |
 | **High Availability** | Multi-AZ by default | Complex HA setup |
 | **AWS Integration** | Native service integration | Custom integration work |
 | **Compliance** | SOC, PCI DSS certified | DIY compliance |
 | **Operational Overhead** | Minimal | Significant DevOps burden |
 
-### **Infrastructure as Code Benefits**
+## What Runs on the Cluster
 
-Using CDK for EKS provisioning provides several advantages over manual configuration:
-
-- **Version Control**: All infrastructure changes tracked and reviewed
-- **Environment Consistency**: Identical infrastructure across dev/staging/prod
-- **Automated Deployment**: Repeatable, error-free provisioning
-- **Cost Transparency**: Clear resource allocation and cost attribution
-- **Disaster Recovery**: Infrastructure can be rebuilt from code
-
-### **Enterprise Platform Requirements**
-
-Modern data-driven applications require more than basic Kubernetes:
+The demo repository deploys a data platform on top of the cluster with plain Kubernetes manifests:
 
 ```
-Traditional K8s Deployment    →    Enterprise Platform
-- Basic pod scheduling       →    - Service mesh architecture
-- Manual scaling             →    - Intelligent auto-scaling
-- Limited monitoring         →    - Full observability stack
-- Simple workloads           →    - Complex data pipelines
-- Development only           →    - Production-grade operations
+┌──────────────────────────────────────────────────────────────┐
+│ Workloads (kubectl apply -f k8s/...)                         │
+│                                                              │
+│  Kafka + Kafka UI     Spark master/worker    Airflow         │
+│  MongoDB + Express    HDFS name/data node    Java Maze App   │
+│  Prometheus + Grafana + node-exporter + kube-state-metrics   │
+└───────────────────────────────┬──────────────────────────────┘
+                                ▼
+┌──────────────────────────────────────────────────────────────┐
+│ EKS (CDK)                                                    │
+│  Control plane    Managed node group    ALB controller       │
+│                   Cluster Autoscaler    EBS CSI driver       │
+└───────────────────────────────┬──────────────────────────────┘
+                                ▼
+┌──────────────────────────────────────────────────────────────┐
+│ VPC (CDK): 3 AZs, public + private subnets, NAT gateways     │
+└──────────────────────────────────────────────────────────────┘
 ```
 
-## Architecture Overview
+Those manifests are for learning, not production. Every stateful service runs a single replica, and Kafka, MongoDB, HDFS, Prometheus and the Airflow DAG folder have no persistent volume (`emptyDir` or nothing at all). A pod restart on a different node loses the data. The rest of this post builds a cluster that could host production versions, and says what each workload would still need.
 
-Our Kubernetes platform implements a layered architecture designed for scalability, observability, and operational excellence:
-
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                           CLIENT ACCESS LAYER                              │
-│  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐      │
-│  │   Grafana   │  │ Kafka UI    │  │   Airflow   │  │ Spark WebUI │      │
-│  │  (Port 4000)│  │ (Port 8082) │  │ (Port 9999) │  │ (Port 8080) │      │
-│  └─────────────┘  └─────────────┘  └─────────────┘  └─────────────┘      │
-└──────────────┬────────────┬────────────┬────────────┬─────────────────────┘
-               │            │            │            │
-               ▼            ▼            ▼            ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                       KUBERNETES SERVICE LAYER                             │
-│                                                                             │
-│  ┌─────────────────┐  ┌─────────────────┐  ┌─────────────────┐            │
-│  │   MONITORING    │  │ DATA PROCESSING │  │  APPLICATIONS   │            │
-│  │                 │  │                 │  │                 │            │
-│  │ • Prometheus    │  │ • Kafka/Zookeeper│ • Java Maze App  │            │
-│  │ • Grafana       │  │ • Spark Master   │ • Custom Services│            │
-│  │ • Node Exporter │  │ • Spark Workers  │ • Web UIs        │            │
-│  │ • Alert Manager │  │ • Hadoop HDFS    │                  │            │
-│  └─────────────────┘  └─────────────────┘  └─────────────────┘            │
-│                                                                             │
-│  ┌─────────────────┐  ┌─────────────────┐  ┌─────────────────┐            │
-│  │   ORCHESTRATION │  │    DATABASES    │  │      WORKFLOW   │            │
-│  │                 │  │                 │  │                 │            │
-│  │ • Airflow       │  │ • MongoDB       │  │ • Job Scheduler │            │
-│  │ • DAG Management│  │ • Mongo Express │  │ • Data Pipeline │            │
-│  │ • Task Execution│  │ • Data Storage  │  │ • ETL Processes │            │
-│  └─────────────────┘  └─────────────────┘  └─────────────────┘            │
-└──────────────┬───────────────────────┬───────────────────────┬─────────────┘
-               │                       │                       │
-               ▼                       ▼                       ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                         EKS CLUSTER INFRASTRUCTURE                         │
-│                                                                             │
-│  ┌─────────────────┐  ┌─────────────────┐  ┌─────────────────┐            │
-│  │  CONTROL PLANE  │  │   WORKER NODES  │  │   NETWORKING    │            │
-│  │                 │  │                 │  │                 │            │
-│  │ • API Server    │  │ • Managed Nodes │  │ • VPC (3 AZs)   │            │
-│  │ • etcd          │  │ • Auto Scaling  │  │ • Public Subnets│            │
-│  │ • Scheduler     │  │ • t3.medium     │  │ • Private Subnets│           │
-│  │ • Controller Mgr│  │ • 1-5 Instances │  │ • NAT Gateways  │            │
-│  └─────────────────┘  └─────────────────┘  └─────────────────┘            │
-└──────────────┬───────────────────────┬───────────────────────┬─────────────┘
-               │                       │                       │
-               ▼                       ▼                       ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                            AWS FOUNDATION LAYER                            │
-│                                                                             │
-│  ┌─────────────────┐  ┌─────────────────┐  ┌─────────────────┐            │
-│  │     COMPUTE     │  │     STORAGE     │  │    OBSERVABILITY│            │
-│  │                 │  │                 │  │                 │            │
-│  │ • EC2 Instances │  │ • EBS Volumes   │  │ • CloudWatch    │            │
-│  │ • Auto Scaling  │  │ • EFS Storage   │  │ • Container Logs│            │
-│  │ • Load Balancers│  │ • S3 Buckets    │  │ • X-Ray Tracing │            │
-│  └─────────────────┘  └─────────────────┘  └─────────────────┘            │
-└─────────────────────────────────────────────────────────────────────────────┘
-```
-
-### System Architecture Patterns
-
-#### **Microservices Orchestration Flow**
-```
-Request → ALB → EKS Service → Pod → Application Container
-    ↓
-Service Discovery → Internal Communication → Cross-Service API Calls
-    ↓  
-Monitoring Agent → Metrics Collection → Prometheus → Grafana Dashboard
-```
-
-#### **Data Processing Pipeline**
-```
-Data Source → Kafka → Stream Processing → Storage/Analytics
-     ↓              ↓            ↓              ↓
- External APIs → Zookeeper → Spark Jobs → MongoDB/HDFS
-     ↓              ↓            ↓              ↓
- File Systems → Topic Mgmt → ML Pipeline → Reporting Layer
-```
-
-#### **Observability Stack Integration**
-```
-Application Logs → Node Exporter → Prometheus → Alerting
-       ↓               ↓              ↓           ↓
-Container Metrics → Service Discovery → Storage → Grafana
-       ↓               ↓              ↓           ↓
-Custom Metrics → Scraping Config → Analysis → Notifications
-```
-
-## Technology Stack Deep Dive
-
-### **Why This Service Composition?**
-
-The platform integrates multiple technologies, each chosen for specific architectural requirements:
-
-| Service | Purpose | Why This Choice |
-|---------|---------|----------------|
-| **Kafka + Zookeeper** | Real-time streaming | Industry standard for event streaming at scale |
-| **MongoDB** | Document storage | Flexible schema for rapid development |  
-| **Spark + Hadoop** | Big data processing | Distributed computing for large datasets |
-| **Airflow** | Workflow orchestration | Complex DAG management with monitoring |
-| **Prometheus + Grafana** | Monitoring stack | Cloud-native observability standard |
-
-### **EKS Cluster Architecture**
-
-The foundation layer implements production-grade Kubernetes with enterprise features:
+## Cluster in CDK
 
 ```typescript
-// Essential EKS cluster configuration
-const cluster = new eks.Cluster(this, 'EKSCluster', {
-  // 1.31 is in paid EKS extended support as of 2026; use the newest version your
-  // aws-cdk-lib supports (and its matching kubectl layer) for a new cluster
-  version: eks.KubernetesVersion.V1_31,
-  defaultCapacity: 0, // Use managed node groups
-  vpc: vpc,
-  endpointAccess: eks.EndpointAccess.PUBLIC_AND_PRIVATE
-});
+// lib/eks-platform-stack.ts
+import * as cdk from 'aws-cdk-lib';
+import { Construct } from 'constructs';
+import * as ec2 from 'aws-cdk-lib/aws-ec2';
+import * as eks from 'aws-cdk-lib/aws-eks';
+import * as iam from 'aws-cdk-lib/aws-iam';
+import { KubectlV36Layer } from '@aws-cdk/lambda-layer-kubectl-v36';
+
+export interface EksPlatformStackProps extends cdk.StackProps {
+  adminRoleArn: string;        // IAM role your operators assume
+  apiAllowedCidrs: string[];   // e.g. your office or VPN range
+}
+
+export class EksPlatformStack extends cdk.Stack {
+  constructor(scope: Construct, id: string, props: EksPlatformStackProps) {
+    super(scope, id, props);
+
+    const vpc = new ec2.Vpc(this, 'EksVpc', {
+      maxAzs: 3,
+      natGateways: 3, // one per AZ; use 1 for a development cluster
+      subnetConfiguration: [
+        { cidrMask: 24, name: 'public', subnetType: ec2.SubnetType.PUBLIC },
+        // Pods take VPC addresses, so private subnets need far more room
+        { cidrMask: 19, name: 'private', subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+      ],
+    });
+
+    const cluster = new eks.Cluster(this, 'EksCluster', {
+      version: eks.KubernetesVersion.V1_36,
+      kubectlLayer: new KubectlV36Layer(this, 'KubectlLayer'), // must match version
+      vpc,
+      vpcSubnets: [{ subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS }],
+      endpointAccess: eks.EndpointAccess.PUBLIC_AND_PRIVATE.onlyFrom(...props.apiAllowedCidrs),
+      authenticationMode: eks.AuthenticationMode.API_AND_CONFIG_MAP,
+      defaultCapacity: 0, // the node group below replaces it
+      clusterLogging: [
+        eks.ClusterLoggingTypes.API,
+        eks.ClusterLoggingTypes.AUDIT,
+        eks.ClusterLoggingTypes.AUTHENTICATOR,
+      ],
+      albController: { version: eks.AlbControllerVersion.V2_17_1 },
+    });
+
+    // Access entries replace hand-edited aws-auth mappings
+    cluster.grantAccess('Admins', props.adminRoleArn, [
+      eks.AccessPolicy.fromAccessPolicyName('AmazonEKSClusterAdminPolicy', {
+        accessScopeType: eks.AccessScopeType.CLUSTER,
+      }),
+    ]);
+
+    cluster.addNodegroupCapacity('PrimaryNodes', {
+      instanceTypes: [ec2.InstanceType.of(ec2.InstanceClass.M5, ec2.InstanceSize.LARGE)],
+      amiType: eks.NodegroupAmiType.AL2023_X86_64_STANDARD,
+      capacityType: eks.CapacityType.ON_DEMAND,
+      minSize: 3,
+      desiredSize: 3,
+      maxSize: 6,
+      diskSize: 50,
+      subnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+    });
+
+    this.addEbsCsiDriver(cluster);
+    this.addClusterAutoscaler(cluster);
+
+    new cdk.CfnOutput(this, 'KubeconfigCommand', {
+      value: `aws eks update-kubeconfig --region ${this.region} --name ${cluster.clusterName}`,
+    });
+  }
+
+  /** Without this driver, PersistentVolumeClaims stay Pending. */
+  private addEbsCsiDriver(cluster: eks.Cluster) {
+    const role = new iam.Role(this, 'EbsCsiRole', {
+      assumedBy: new iam.ServicePrincipal('pods.eks.amazonaws.com').withSessionTags(),
+      managedPolicies: [
+        iam.ManagedPolicy.fromAwsManagedPolicyName('service-role/AmazonEBSCSIDriverPolicy'),
+      ],
+    });
+    const podIdentity = new eks.CfnAddon(this, 'PodIdentityAgent', {
+      clusterName: cluster.clusterName,
+      addonName: 'eks-pod-identity-agent',
+    });
+    const ebsCsi = new eks.CfnAddon(this, 'EbsCsiAddon', {
+      clusterName: cluster.clusterName,
+      addonName: 'aws-ebs-csi-driver',
+      podIdentityAssociations: [
+        { serviceAccount: 'ebs-csi-controller-sa', roleArn: role.roleArn },
+      ],
+    });
+    ebsCsi.node.addDependency(podIdentity);
+  }
+
+  /** Managed node groups do not scale on their own; something must resize them. */
+  private addClusterAutoscaler(cluster: eks.Cluster) {
+    const serviceAccount = cluster.addServiceAccount('AutoscalerSA', {
+      name: 'cluster-autoscaler',
+      namespace: 'kube-system',
+    });
+    serviceAccount.addToPrincipalPolicy(new iam.PolicyStatement({
+      actions: [
+        'autoscaling:DescribeAutoScalingGroups',
+        'autoscaling:DescribeAutoScalingInstances',
+        'autoscaling:DescribeLaunchConfigurations',
+        'autoscaling:DescribeScalingActivities',
+        'autoscaling:DescribeTags',
+        'ec2:DescribeImages',
+        'ec2:DescribeInstanceTypes',
+        'ec2:DescribeLaunchTemplateVersions',
+        'ec2:GetInstanceTypesFromInstanceRequirements',
+        'eks:DescribeNodegroup',
+      ],
+      resources: ['*'],
+    }));
+    serviceAccount.addToPrincipalPolicy(new iam.PolicyStatement({
+      actions: [
+        'autoscaling:SetDesiredCapacity',
+        'autoscaling:TerminateInstanceInAutoScalingGroup',
+      ],
+      resources: ['*'],
+      conditions: {
+        StringEquals: { 'aws:ResourceTag/k8s.io/cluster-autoscaler/enabled': 'true' },
+      },
+    }));
+
+    const chart = cluster.addHelmChart('ClusterAutoscaler', {
+      chart: 'cluster-autoscaler',
+      repository: 'https://kubernetes.github.io/autoscaler',
+      namespace: 'kube-system',
+      values: {
+        awsRegion: this.region,
+        autoDiscovery: { clusterName: cluster.clusterName },
+        rbac: { serviceAccount: { create: false, name: 'cluster-autoscaler' } },
+      },
+    });
+    chart.node.addDependency(serviceAccount);
+  }
+}
 ```
 
-**Key Architectural Decisions:**
+**Decisions worth explaining:**
 
-1. **Multi-AZ VPC Design**: Ensures high availability across failure domains
-2. **Managed Node Groups**: AWS handles node provisioning and lifecycle management  
-3. **Public + Private Endpoints**: Balanced security with operational access
-4. **Container Insights**: Deep observability into cluster performance
-5. **Cluster Autoscaler**: Automatic capacity management based on workload demands
+- **Kubernetes version.** Each version gets about 14 months of standard support, then 12 months of extended support at $0.60 instead of $0.10 per cluster-hour. The demo repository pins 1.31, which has already left both. Pick a version in [standard support](https://docs.aws.amazon.com/eks/latest/userguide/kubernetes-versions.html) and plan one upgrade a year.
+- **`addNodegroupCapacity`** is the CDK method for managed node groups. AWS provisions and drains the nodes, but it does not scale them; that is the Cluster Autoscaler's job. It reacts to pods that cannot be scheduled, not to CPU or memory percentages, so accurate resource requests matter more than any threshold.
+- **Restricted public endpoint.** `PUBLIC_AND_PRIVATE` without `onlyFrom` exposes the API server to the whole internet, protected only by IAM.
+- **Large private subnets.** The default VPC CNI gives every pod a VPC address. A `/24` holds 251, shared between nodes, pods and load balancers.
 
-### **Node Group Strategy**
+The [Kubernetes autoscaling series](/posts/kubernetes-autoscaling-complete-guide-part2-cluster-autoscaling/) compares the Cluster Autoscaler with Karpenter in more depth.
 
-**Compute Optimization for Mixed Workloads:**
+## Capacity: Add Up the Requests
 
-| Workload Type | Node Configuration | Scaling Strategy |
-|---------------|-------------------|------------------|
-| **Data Processing** | CPU-optimized (c5.xlarge) | Horizontal scaling |
-| **Streaming Services** | Memory-optimized (r5.large) | Predictable capacity |
-| **Monitoring** | General purpose (t3.medium) | Minimal baseline |
-| **Development** | Burstable (t3.small) | Cost-optimized |
+The demo repository uses two `t3.medium` nodes (2 vCPU and 4 GiB each). That is enough to try one or two services, not the whole list: the Airflow manifests alone request several GiB of memory.
 
-```typescript
-// Production node group configuration
-cluster.addManagedNodeGroup('primary-nodes', {
-  instanceTypes: [ec2.InstanceType.of(ec2.InstanceClass.T3, ec2.InstanceSize.MEDIUM)],
-  minSize: 1,
-  maxSize: 5,
-  desiredSize: 2,
-  capacityType: eks.CapacityType.ON_DEMAND,
-  diskSize: 30
-});
+Size the node group from requests, not from service names:
+
+```yaml
+# Every container needs this block, or the scheduler is guessing
+resources:
+  requests:
+    memory: "512Mi"
+    cpu: "250m"
+  limits:
+    memory: "1Gi"
 ```
 
-## Service Architecture Deep Dive
+Sum the requests of all pods, add the DaemonSets that run on every node, and leave room for losing one node. If the total does not fit in N-1 nodes, a single node failure leaves pods Pending. Data services usually belong in their own node group with a taint, so a Spark job cannot starve Kafka.
 
-### **Data Streaming Infrastructure**
+## Managed or Self-Hosted?
 
-**Kafka Architecture Design:**
+Running a stateful service in the cluster means owning its backups, upgrades and failover. For most of this list a managed service is the better default:
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                    KAFKA ECOSYSTEM                         │
-│                                                             │
-│  ┌─────────────┐    ┌─────────────┐    ┌─────────────┐    │
-│  │   PRODUCER  │    │    BROKER   │    │  CONSUMER   │    │
-│  │             │───▶│             │───▶│             │    │
-│  │ • Java Apps │    │ • Topic Mgmt│    │ • Spark Jobs│    │
-│  │ • External  │    │ • Partitions│    │ • Analytics │    │
-│  │   Systems   │    │ • Replication│   │ • Storage   │    │
-│  └─────────────┘    └─────────────┘    └─────────────┘    │
-│           │                 │                   │          │
-│           ▼                 ▼                   ▼          │
-│  ┌─────────────┐    ┌─────────────┐    ┌─────────────┐    │
-│  │ KAFKA UI    │    │ ZOOKEEPER   │    │ MONITORING  │    │
-│  │             │    │             │    │             │    │
-│  │ • Topic Mgmt│    │ • Cluster   │    │ • JMX Metrics│   │
-│  │ • Monitoring│    │   Coord     │    │ • Lag Monitor│   │
-│  │ • Admin UI  │    │ • Config    │    │ • Alerting  │    │
-│  └─────────────┘    └─────────────┘    └─────────────┘    │
-└─────────────────────────────────────────────────────────────┘
-```
+| Service | Managed alternative | Self-host when |
+|---------|---------------------|----------------|
+| **Kafka** | Amazon MSK | You need a version or plugin MSK lacks, or already run an operator such as Strimzi |
+| **Airflow** | Amazon MWAA | You need the Kubernetes executor or custom images |
+| **MongoDB** | MongoDB Atlas, or Amazon DocumentDB if its API subset is enough | Data must stay in your own account and team |
+| **Spark + HDFS** | EMR on EKS with S3 | HDFS is rarely worth running next to S3 |
+| **Prometheus + Grafana** | Amazon Managed Prometheus and Grafana | Metric volume makes per-sample pricing unattractive |
 
-**Design Benefits:**
-- **Fault Tolerance**: Multi-replica topic configuration  
-- **Scalability**: Horizontal partition scaling for high throughput
-- **Operational Visibility**: Comprehensive UI for topic management
-- **Performance Monitoring**: Built-in metrics and alerting
+If you do self-host, each service needs at least a StatefulSet (or an operator), persistent volumes, a PodDisruptionBudget and a tested restore. For Kafka, skip ZooKeeper: Kafka 4.0 removed it in favour of KRaft.
 
-### **Big Data Processing Layer**
-
-**Spark + Hadoop Integration:**
-
-```
-┌───────────────────────────────────────────────────────────────┐
-│                  DISTRIBUTED COMPUTING                       │
-│                                                               │
-│  ┌─────────────────┐         ┌─────────────────┐             │
-│  │  SPARK MASTER   │         │     WORKERS     │             │
-│  │                 │────────▶│                 │             │
-│  │ • Job Scheduling│         │ • Task Execution│             │
-│  │ • Resource Mgmt │         │ • Data Processing│            │
-│  │ • Cluster Coord │         │ • Local Storage │             │
-│  └─────────────────┘         └─────────────────┘             │
-│           │                           │                       │
-│           ▼                           ▼                       │
-│  ┌─────────────────┐         ┌─────────────────┐             │
-│  │ HADOOP NAMENODE │         │   DATANODES     │             │
-│  │                 │────────▶│                 │             │
-│  │ • Metadata Mgmt │         │ • Block Storage │             │
-│  │ • File System   │         │ • Data Locality │             │
-│  │ • Cluster State │         │ • Replication   │             │
-│  └─────────────────┘         └─────────────────┘             │
-└───────────────────────────────────────────────────────────────┘
-```
-
-**Architectural Advantages:**
-- **Data Locality**: Processing co-located with data storage
-- **Fault Recovery**: Automatic failover and data replication
-- **Resource Efficiency**: Dynamic resource allocation based on workload
-- **Development Flexibility**: Support for multiple programming languages
-
-### **Workflow Orchestration Strategy**
-
-**Airflow DAG Management:**
-
-| Component | Function | Integration Points |
-|-----------|----------|-------------------|
-| **Scheduler** | Task execution timing | Kubernetes executor |
-| **Web Server** | DAG visualization | Authentication/authorization |
-| **Worker Nodes** | Task processing | Spark job submission |
-| **Metadata DB** | State management | PostgreSQL backend |
-
-## Observability Architecture
-
-### **Comprehensive Monitoring Strategy**
-
-The observability stack provides end-to-end visibility across all platform components:
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                    OBSERVABILITY PIPELINE                      │
-│                                                                 │
-│  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐  ┌────────┐ │
-│  │   METRICS   │  │    LOGS     │  │   TRACES    │  │ALERTS │ │
-│  │             │  │             │  │             │  │        │ │
-│  │• Prometheus │  │• Fluentd    │  │• Jaeger     │  │• Alert │ │
-│  │• Node Export│  │• CloudWatch │  │• X-Ray      │  │  Mgr   │ │
-│  │• Custom     │  │• App Logs   │  │• Custom     │  │• PagerD│ │
-│  └──────┬──────┘  └──────┬──────┘  └──────┬──────┘  └───┬────┘ │
-└─────────┼─────────────────┼─────────────────┼──────────────┼────┘
-          │                 │                 │              │
-          ▼                 ▼                 ▼              ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                      GRAFANA DASHBOARDS                        │
-│                                                                 │
-│  ┌─────────────────┐  ┌─────────────────┐  ┌─────────────────┐ │
-│  │   CLUSTER       │  │   APPLICATION   │  │   BUSINESS      │ │
-│  │   OVERVIEW      │  │   METRICS       │  │   METRICS       │ │
-│  │                 │  │                 │  │                 │ │
-│  │• Node Health    │  │• Response Time  │  │• Data Volume    │ │
-│  │• Resource Usage │  │• Error Rates    │  │• Job Success    │ │
-│  │• Pod Status     │  │• Throughput     │  │• User Activity  │ │
-│  └─────────────────┘  └─────────────────┘  └─────────────────┘ │
-└─────────────────────────────────────────────────────────────────┘
-```
-
-### **Monitoring Metrics Hierarchy**
-
-**Infrastructure Metrics:**
-- **Node-Level**: CPU, memory, disk, network utilization
-- **Pod-Level**: Container resource consumption and health  
-- **Service-Level**: Request rates, latencies, error rates
-- **Application-Level**: Business logic metrics and KPIs
-
-**Custom Metrics Collection:**
-
-```javascript
-// Essential monitoring setup
-const monitoringConfig = {
-  scrapeInterval: '15s',
-  evaluationInterval: '15s',
-  targets: [
-    'kafka-broker:9092',
-    'spark-master:8080', 
-    'mongodb:27017',
-    'airflow-webserver:8080'
-  ]
-};
-```
-
-## CDK Infrastructure Implementation
-
-### **Network Architecture Design**
-
-The foundation starts with a robust VPC configuration optimized for Kubernetes workloads:
-
-```typescript
-// Essential VPC configuration for EKS
-const vpc = new ec2.Vpc(this, 'EksVpc', {
-  maxAzs: 3,
-  natGateways: 3,
-  subnetConfiguration: [
-    {
-      cidrMask: 24,
-      name: 'public',
-      subnetType: ec2.SubnetType.PUBLIC
-    },
-    {
-      cidrMask: 24,
-      name: 'private',
-      subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS
-    }
-  ]
-});
-```
-
-**Network Design Principles:**
-- **Multi-AZ Distribution**: Ensures high availability across failure domains
-- **Public/Private Segmentation**: Internet access control and security isolation  
-- **NAT Gateway per AZ**: Eliminates cross-AZ data transfer charges
-- **Optimized CIDR Blocks**: Sufficient IP space for scaling
-
-### **Security and Access Management**
-
-**Cluster Access Control:**
-
-```typescript
-// IAM integration for cluster access
-cluster.awsAuth.addUserMapping(adminUser, {
-  groups: ['system:masters'],
-  username: 'admin-user'
-});
-
-cluster.awsAuth.addRoleMapping(nodeRole, {
-  groups: ['system:nodes', 'system:bootstrappers'],
-  username: 'system:node:{{EC2PrivateDNSName}}'
-});
-```
-
-**Security Architecture Benefits:**
-- **Least Privilege Access**: Granular IAM role mapping
-- **Network Isolation**: Private subnets for sensitive workloads
-- **Encryption at Rest**: EBS volume encryption enabled
-- **Audit Logging**: CloudTrail integration for compliance
-
-## Deployment Strategy and Operations
-
-### **Deployment Pipeline Architecture**
-
-| Stage | Actions | Validation |
-|-------|---------|------------|
-| **Infrastructure** | CDK deploy EKS cluster | Health checks, connectivity tests |
-| **Base Services** | Deploy monitoring stack | Metrics collection verification |
-| **Data Layer** | Deploy databases and streaming | Data flow validation |
-| **Applications** | Deploy business applications | End-to-end testing |
-| **Validation** | Integration testing | Performance benchmarking |
-
-### **Operational Workflows**
-
-**Service Deployment Pattern:**
+## Deploying the Demo Workloads
 
 ```bash
-# Essential deployment workflow
-kubectl apply -f k8s/monitoring/namespace.yaml
-kubectl apply -f k8s/kafka/
-kubectl apply -f k8s/mongodb/
-kubectl apply -f k8s/spark/
-kubectl apply -f k8s/airflow/
+aws eks update-kubeconfig --region us-east-1 --name <cluster-name>
+
+# From the demo repository, eks-stack-2/
+kubectl apply -f k8s/prometheus/
+kubectl apply -f k8s/kafka-zk-kafkaUI-deployment.yaml
+kubectl apply -f k8s/mongo-deployment.yaml
+kubectl apply -f k8s/spark_hadoop/
+kubectl apply -f k8s/airflow/airflow-deployment.yaml
 ```
 
-**Key Operational Benefits:**
-- **Declarative Configuration**: Infrastructure and applications defined as code
-- **Version Control**: All changes tracked and auditable
-- **Rollback Capability**: Quick recovery from deployment issues
-- **Environment Consistency**: Identical deployments across environments
-
-### **Port Forwarding and Development Access**
-
-**Local Development Integration:**
+Several of the demo Services are of type `LoadBalancer`, which creates a public load balancer for a UI that may have no login. Change them to `ClusterIP` and use port forwarding instead:
 
 | Service | Local Port | Purpose |
 |---------|------------|---------|
 | **Kafka UI** | 8082 | Topic management and monitoring |
 | **Grafana** | 4000 | Metrics visualization |
 | **Airflow** | 9999 | Workflow management |
-| **Spark Master** | 8080 | Job monitoring and resource allocation |
+| **Spark Master** | 8080 | Job monitoring |
 | **MongoDB Express** | 8081 | Database administration |
 
-## Architecture Tradeoffs Analysis
-
-### **EKS vs. Self-Managed Kubernetes: When Each Wins**
-
-| Decision Factor | EKS Advantage | Self-Managed Advantage |
-|----------------|---------------|----------------------|
-| **Operational Overhead** | Minimal control plane management | Full control over configurations |
-| **Security Updates** | Automatic patching | Custom security policies |
-| **Cost Structure** | Control plane costs (~$73/month) | No management fees |
-| **AWS Integration** | Native service integration | Cloud-agnostic deployment |
-| **Compliance** | Built-in certifications | Custom compliance implementation |
-
-### **Container vs. VM-Based Architecture**
-
-**Why Containers Excel for This Platform:**
-
-```
-Traditional VMs              →    Container Architecture
-- OS overhead per service    →    - Shared kernel efficiency
-- Slow scaling (minutes)     →    - Rapid scaling (seconds)  
-- Manual dependency mgmt     →    - Declarative dependencies
-- Complex networking         →    - Service mesh integration
-- Resource over-provisioning →    - Fine-grained resource control
-```
-
-### **Managed vs. Self-Hosted Services**
-
-**Service Hosting Decision Matrix:**
-
-| Service | Deployment Choice | Rationale |
-|---------|------------------|-----------|
-| **Prometheus** | Self-hosted in cluster | Custom metrics and retention policies |
-| **Kafka** | Self-hosted in cluster | Data locality and performance control |
-| **Airflow** | Self-hosted in cluster | Custom workflow integration |
-| **Monitoring** | Hybrid (CloudWatch + Grafana) | Cost optimization with flexibility |
-
-## Performance Engineering
-
-### **Resource Optimization Strategies**
-
-**Cluster Autoscaling Configuration:**
-
-| Metric | Threshold | Action |
-|--------|-----------|--------|
-| **CPU Utilization** | > 70% | Scale out worker nodes |
-| **Memory Pressure** | > 80% | Add memory-optimized nodes |  
-| **Pod Pending** | > 5 minutes | Increase cluster capacity |
-| **Network I/O** | > 80% | Optimize pod placement |
-
-### **Application-Level Optimizations**
-
-**Resource Request/Limit Strategy:**
+Two security settings are cheap to add from the start:
 
 ```yaml
-# Essential resource management
-resources:
-  requests:
-    memory: "512Mi"
-    cpu: "250m"
-  limits:
-    memory: "1Gi"  
-    cpu: "500m"
-```
-
-**Performance Monitoring Metrics:**
-- **Kafka Throughput**: Messages/second, consumer lag
-- **Spark Job Performance**: Task completion time, resource utilization
-- **Database Performance**: Query latency, connection pool status
-- **Network Performance**: Service-to-service latency
-
-## Cost Analysis and Economics
-
-### **Total Cost of Ownership Breakdown**
-
-| Component | Monthly Cost | Percentage | Optimization Opportunities |
-|-----------|-------------|------------|---------------------------|
-| **EKS Control Plane** | $73 | 25% | Fixed cost, no optimization |
-| **EC2 Compute** | $150 | 50% | Right-size instances, spot instances |
-| **EBS Storage** | $40 | 14% | gp3 volumes, lifecycle policies |
-| **Data Transfer** | $20 | 7% | VPC endpoint optimization |
-| **CloudWatch** | $12 | 4% | Log retention policies |
-| **Total** | **$295** | 100% | **~30% potential savings** |
-
-### **Cost Optimization Strategies**
-
-**Compute Cost Management:**
-- **Spot Instances**: 60-70% savings for batch workloads
-- **Reserved Instances**: 40% savings for predictable workloads  
-- **Right-Sizing**: Continuous monitoring and adjustment
-- **Cluster Autoscaling**: Automatic capacity optimization
-
-**Storage Cost Optimization:**
-- **gp3 EBS Volumes**: 20% cheaper than gp2 with better performance
-- **Data Lifecycle Policies**: Automatic cleanup of temporary data
-- **Compression**: Reduce storage footprint for log data
-
-## Security Architecture
-
-### **Multi-Layer Security Strategy**
-
-| Security Layer | Implementation | Purpose |
-|---------------|----------------|---------|
-| **Network** | VPC, Security Groups, NACLs | Traffic isolation and control |
-| **Identity** | IAM, RBAC, Service Accounts | Authentication and authorization |
-| **Data** | Encryption at rest/transit | Data protection |
-| **Runtime** | Pod Security Standards | Container security |
-
-### **Kubernetes Security Best Practices**
-
-**Essential Security Configuration:**
-
-```yaml
-# Pod security context
+# Pod level
 securityContext:
   runAsNonRoot: true
   runAsUser: 1000
   fsGroup: 2000
-  capabilities:
-    drop:
-      - ALL
+containers:
+  - name: app
+    # Container level: capabilities are not a pod-level field
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["ALL"]
 ```
 
-**Security Implementation Highlights:**
-- **Network Policies**: Microsegmentation between services
-- **Secret Management**: Kubernetes secrets and AWS Secrets Manager integration
-- **Image Security**: Container image vulnerability scanning
-- **Audit Logging**: Complete API access audit trail
+## Monitoring
 
-## Scaling Beyond MVP
+Prometheus must scrape an endpoint that speaks its format. Kafka, Spark, MongoDB and Airflow do not expose one on their service ports, so pointing a scrape target at `kafka-broker:9092` or `mongodb:27017` only produces a target that is always down. Each needs an exporter: the JMX exporter for Kafka and Spark, `mongodb_exporter`, and a StatsD exporter for Airflow. [Part 4 of the autoscaling series](/posts/kubernetes-autoscaling-complete-guide-part4-monitoring-alerting/) covers the in-cluster Prometheus setup.
 
-### **Growth Architecture Strategy**
+Start with four signals:
 
-As the platform scales, additional capabilities become critical:
+- **Pods Pending for more than 5 minutes**: the cluster is out of capacity or at `maxSize`.
+- **Kafka consumer lag**: rising lag means processing is falling behind.
+- **Persistent volume usage**: a full volume stops Kafka, MongoDB and Prometheus outright.
+- **Node memory pressure**: evictions usually follow missing or wrong requests.
 
-| Growth Stage | Enhancements | Implementation |
-|-------------|--------------|----------------|
-| **Multi-Team** | Namespace isolation, RBAC | Kubernetes multi-tenancy |
-| **Multi-Region** | Cross-region replication | EKS clusters per region |
-| **Enterprise** | Service mesh, advanced monitoring | Istio, OpenTelemetry |
-| **Global Scale** | CDN integration, edge computing | CloudFront, Lambda@Edge |
+## Cost
 
-### **Advanced Platform Features**
+On-demand list prices for us-east-1 from the AWS price list, December 2026, at 730 hours per month:
 
-**Service Mesh Integration:**
-```
-Application Traffic → Istio Gateway → Service Mesh → Backend Services
-        ↓                    ↓               ↓              ↓
-    Load Balancing → Traffic Policies → mTLS Security → Observability
-```
+| Component | Demo repository | Stack in this post |
+|-----------|-----------------|--------------------|
+| **Control plane** ($0.10/h) | 1 → $73.00 | 1 → $73.00 |
+| **Nodes** | 2 × t3.medium × $0.0416/h → $60.74 | 3 × m5.large × $0.096/h → $210.24 |
+| **Node disks** (gp3, $0.08/GB) | 2 × 30 GB → $4.80 | 3 × 50 GB → $12.00 |
+| **NAT gateways** ($0.045/h) | 1 → $32.85 | 3 → $98.55 |
+| **One ALB** ($0.0225/h, before LCUs) | $16.43 | $16.43 |
+| **Public IPv4** ($0.005/h each) | 1 NAT + 3 ALB → $14.60 | 3 NAT + 3 ALB → $21.90 |
+| **Total per month** | **$202.42** | **$432.12** |
 
-**Enhanced Observability:**
-- **Distributed Tracing**: OpenTelemetry integration across all services
-- **Chaos Engineering**: Automated reliability testing with Chaos Monkey
-- **SLI/SLO Management**: Service level objective tracking and alerting
-- **Capacity Planning**: Predictive scaling based on historical patterns
+Not included: NAT data processing ($0.045 per GB), load balancer capacity units, persistent volumes, CloudWatch logs and cross-AZ traffic. The ALB rows assume a load balancer spanning three AZs.
 
-## Production Lessons Learned
+Two observations. NAT gateways cost more than the control plane once you run one per AZ, so development clusters should use one. And the fixed part of this bill exists before any workload runs, which is the main reason a small application is cheaper on ECS Fargate.
 
-### **Critical Success Factors**
+## When Not to Build This
 
-| Principle | Implementation | Business Impact |
-|-----------|---------------|----------------|
-| **Start with Observability** | Deploy monitoring before applications | 90% faster incident resolution |
-| **Automate Everything** | Infrastructure as code from day one | 80% reduction in deployment errors |
-| **Plan for Scale** | Design for 10x growth | Seamless scaling during traffic spikes |
-| **Security by Default** | Zero-trust networking model | Zero security incidents in production |
+- **One or two stateless services**: ECS Fargate has no control-plane fee and no nodes to patch.
+- **Only the data services**: MSK, MWAA and EMR Serverless need no cluster at all.
+- **No one to own upgrades**: a yearly Kubernetes upgrade is not optional, and neither are the add-on upgrades that go with it.
 
-### **Operational Excellence Practices**
+EKS pays off when several teams share one platform, or when you already depend on Kubernetes-native tooling.
 
-**1. Infrastructure as Code First**
-- All infrastructure defined in CDK/CloudFormation
-- Environment parity through code reuse
-- Automated testing of infrastructure changes
-- Version-controlled infrastructure evolution
-
-**2. Observability-Driven Development**
-- Metrics and logging designed with applications
-- SLI/SLO definition for all critical services  
-- Automated alerting for business-critical thresholds
-- Runbook automation for common incident types
-
-**3. Cost-Conscious Architecture**
-- Regular cost review and optimization cycles
-- Resource tagging strategy for cost attribution
-- Automated cost anomaly detection
-- Performance-cost optimization feedback loops
-
-## Conclusion
-
-Building a production-ready Kubernetes platform requires careful orchestration of infrastructure, applications, and operational practices. This EKS-based architecture demonstrates how AWS managed services can significantly reduce operational complexity while maintaining enterprise-grade capabilities.
-
-### **Why This Architecture Succeeds**
-
-The integrated approach provides several key advantages:
-
-- **Operational Simplicity**: Managed control plane removes etcd and control-plane operations from your team
-- **Built-in Scalability**: Auto-scaling handles traffic growth from 10 to 10,000+ requests/second  
-- **Comprehensive Observability**: Full-stack monitoring enables proactive issue detection
-- **Cost Optimization**: Pay-per-use model scales costs with actual usage
-- **Developer Productivity**: Self-service platform capabilities accelerate feature delivery
-
-### **Architecture Decision Framework**
-
-The key decisions that enable production success:
-
-1. **EKS over Self-Managed**: No control plane to patch, back up or scale
-2. **CDK for Infrastructure**: Version-controlled, repeatable deployments  
-3. **Integrated Observability**: Prometheus + Grafana provide complete visibility
-4. **Multi-Service Architecture**: Each service optimized for its specific workload
-
-### **Design Targets (Illustrative, Not Measured)**
-
-These are the targets this platform is designed for, not measurements from the demo repository. Benchmark your own workload before quoting them:
-- **99.9% availability** with automatic failover and recovery
-- **Sub-second application startup** times with optimized container images
-- **30% cost reduction** vs traditional VM-based architectures  
-- **10x faster deployment** cycles with automated CI/CD pipelines
-
-### **Beyond Container Orchestration**
-
-The patterns demonstrated here extend to many enterprise scenarios:
-- **Data Engineering Platforms** requiring complex pipeline orchestration
-- **ML/AI Workloads** needing GPU resources and distributed training
-- **Event-Driven Systems** with real-time processing requirements  
-- **Multi-Tenant Platforms** serving diverse customer workloads
-
-The complete implementation, including all CDK code and Kubernetes manifests, is available in the [CDK playground repository](https://github.com/yennanliu/cdk-playground/tree/main/eks-stack-2).
-
-Whether you're building your first Kubernetes platform or scaling an existing system to enterprise requirements, this architecture provides a proven foundation for reliable, cost-effective container orchestration on AWS.
+The demo code and manifests are in the [CDK playground repository](https://github.com/yennanliu/cdk-playground/tree/fe6a02dfb5bd7f4bb8a8e703c9ad0e280f0394f2/eks-stack-2). It differs from this post: one NAT gateway, two `t3.medium` nodes, Kubernetes 1.31, an API endpoint open to `0.0.0.0/0`, and no EBS CSI driver.
