@@ -59,11 +59,11 @@ Implement TTLCache(capacity, ttl_seconds):
  min  0     5        12   15          28      33              47   50
       |-----|--------|----|-----------|-------|---------------|----|
       clarify tests   ask  review+fix  concur-  rate limiter   wrap
-              first   AI   (4 bugs)    rency    (case 2)        up
+              first   AI   (5 bugs)    rency    (case 2)        up
                                        talk
 ```
 
-*注意：前 12 分鐘一行 cache 程式碼都還沒出現。這不是浪費時間：第 15 到 28 分鐘能這麼快找出四個 bug，靠的就是前面寫好的測試。*
+*注意：前 12 分鐘一行 cache 程式碼都還沒出現。這不是浪費時間：第 15 到 28 分鐘能這麼快找出五個 bug，其中四個靠的就是前面寫好的測試。*
 
 對照一位評分「弱」的候選人：第 1 分鐘就把題目整段貼給 AI，第 3 分鐘拿到程式碼，接下來 20 分鐘都在「讀起來沒問題」和面試官提示的 bug 之間來回修補。
 
@@ -239,7 +239,7 @@ class TTLCache:
 強的候選人沒有直接說「會，改用 read-write lock」，而是先估算：
 
 - 一般情況下，每次操作在 lock 內只做幾次 dict 操作，粗估 1 µs 以內。例外是過期清理：如果 10 萬筆同時過期，下一次 `put` 會在 lock 內一口氣刪掉 10 萬筆，其他執行緒要等上數十毫秒。攤提成本低，不代表每一次都短；若這種停頓不能接受，就限制每次 `put` 最多清 N 筆，剩下的留給下一次或背景清理。
-- 一把 lock 的理論上限約每秒數十萬次操作，以單一 process 來說通常夠用。
+- 以每次 1 µs 計，一把 lock 的理論上限約是每秒百萬次操作，以單一 process 來說通常夠用。
 - 而且 LRU 的 `get` 也會**改變順序**，本質上是寫入，read-write lock 幫不上忙。
 
 真的不夠時，再談 **分片（sharding）**：用 `hash(key) % N` 拆成 N 個獨立的 cache，各自一把 lock。代價是 LRU 變成「每個分片內的 LRU」，全域淘汰順序不再精確。候選人把這個取捨講出來，比直接寫出分片程式碼更有分數。
@@ -270,7 +270,7 @@ def allow(self, key):
     return False
 ```
 
-prompt 裡要求的那個測試直接抓到 bug：limit 為 3，實際放行了 4 次。`<=` 應該是 `<`。
+prompt 裡要求的那個測試直接抓到 bug：limit 為 3，實際放行了 4 次。`<=` 應該是 `<`。（另一個問題靠讀就看得到：prompt 要求 clock 可注入，初稿卻直接呼叫 `time.time()`。）
 
 ```
  window = 60s, limit = 3          t=0   t=0   t=0   t=0
@@ -287,7 +287,7 @@ prompt 裡要求的那個測試直接抓到 bug：limit 為 3，實際放行了 
 | 問題 | 數字 | 處理方式 |
 |---|---|---|
 | 單機並行 | 限制 3 次，兩個 thread 同時看到 `len(q) == 2`，都放行，實際變 4 次 | 清理過期、檢查上限、append 三步要在同一把 lock 內完成，就算只有一台機器也一樣 |
-| 記憶體 | 10 萬個 key × 每個最多 100 個 timestamp ≈ 1,000 萬個 float，數百 MB | 改用 token bucket，每個 key 只存（token 數、上次時間）兩個值 |
+| 記憶體 | 10 萬個 key × 每個最多 100 個 timestamp ≈ 1,000 萬個 float，數百 MB | 改用 token bucket，每個 key 只存（token 數、上次時間）兩個值；代價是不再嚴格保證「任意 60 秒最多 100 次」 |
 | key 永不刪除 | `defaultdict` 對每個新 key 都建一個 deque，掃描攻擊可以塞爆記憶體 | 定期清掉閒置的 key，或改用有 TTL 的儲存 |
 | 多台機器 | 4 台 API server 各自計數，實際上限變成 400 | 計數放到共用儲存（例如 Redis），用原子操作或 Lua script 更新 |
 
@@ -298,7 +298,7 @@ prompt 裡要求的那個測試直接抓到 bug：limit 為 3，實際放行了 
 | Sliding window counter | 近似（加權前後兩個視窗） | 2 個計數器 | 大多數 API 的折衷 |
 | Token bucket | 允許短暫突發 | 2 個值 | 想容許突發流量、記憶體敏感 |
 
-面試官最後問：「你會選哪個？」候選人回答：「limit 是每分鐘 100、key 有 10 萬個，我選 token bucket 或 sliding window counter。如果業務要求『絕不能超過 100』，才用 log 版，並接受記憶體成本。」**有條件的答案，比單一的「最佳解」更像資深工程師。**
+面試官最後問：「你會選哪個？」候選人回答：「題目寫的是『任意 60 秒最多 100 次』，照字面只有 log 版嚴格符合，代價是剛才算的記憶體。如果業務能接受近似，10 萬個 key 的規模我會選 token bucket 或 sliding window counter；但要先講明，容量 100 的 token bucket 在滿桶時，60 秒內最多可能放行接近 200 次。」**有條件的答案，比單一的「最佳解」更像資深工程師。**
 
 ---
 

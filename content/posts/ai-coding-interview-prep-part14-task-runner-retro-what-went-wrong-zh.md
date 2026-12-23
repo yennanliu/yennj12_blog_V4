@@ -235,8 +235,8 @@ cycle 會出現在路線上，若且唯若它落在「從 start 走得到、而�
 
 ### 改法的順序
 
-1. 先 commit 一個會失敗的測試：`assert count_paths({"A": ["B", "C"], "C": ["C"]}, "A", "B") == 1`
-2. 再 commit 修正。
+1. 先 commit 一個會失敗的測試：`assert count_paths({"A": ["B", "C"], "C": ["C"]}, "A", "B") == 1`。既有測試裡有一批（隨機圖、每對節點）是照舊合約斷言「走得到 cycle 就是 `False`」，也要在這個 commit 改成新合約
+2. 再 commit 修正，只動實作。
 3. 同時更新 `examples.json`、README、spec 的 Modes 表（從「If a cycle is reachable from start」改成「If a cycle lies on a route from start to end」）。
 
 **為什麼這是好的面試討論點**：它考的是你能不能區分「圖有 cycle」和「答案是無限的」，以及「簡單路徑」和「walk」。前者是一個結構性質，後者才是真正要回傳 `false` 的理由。能自己找出這個反例，比寫出正確的 DP 更有分量。
@@ -260,7 +260,7 @@ order = g.run(req.start)
 return RunAllResult(ok=order is not False, order=order or None)
 ```
 
-`order or None` 能動，但它依賴一個巧合：成功時 `order` 一定非空（至少有 start）。如果有一天成功也可能回傳空 list，這行就會把成功當成失敗。
+`order or None` 能動，但它依賴一個巧合：成功時 `order` 一定非空（至少有 start）。如果有一天成功也可能回傳空 list，這行就會回出 `ok=true`、`order=null` 這種自相矛盾的結果。
 
 **怎麼講**：「spec 要求 API 回傳 `false`，所以我讓函式直接回傳 `False`。如果是我設計，函式內部會丟 `CycleError`，由 `app.py` 統一轉成 API 的 `false` / `null`。這樣三個函式的成功型別都乾淨，`order or None` 這種寫法也可以拿掉。」
 

@@ -207,7 +207,7 @@ AI 也列了第三條：「`json.loads` 失敗會回傳 500」。候選人看了
 
 **🔴 Blocking 1：重送會重複入帳（`webhooks.py` 的 SELECT → INSERT）**
 
-> check-then-insert 在並行投遞下有競態：兩個請求都看到事件不存在，都會加錢。服務商是 at-least-once、10 秒逾時，我們的 handler 在高峰時 p99 約 3 秒，所以並行重送是會發生的。假設每天 2 萬筆付款、0.5% 遇到並行重送、平均 1,500 元，就是每天約 15 萬元的重複入帳。\
+> check-then-insert 在並行投遞下有競態：兩個請求都看到事件不存在，都會加錢。服務商是 at-least-once、10 秒沒收到 2xx 就重送，所以只要 handler 在高峰時偶爾超過 10 秒，重送就會和還沒做完的第一次並行。假設每天 2 萬筆付款、0.5% 遇到並行重送、平均 1,500 元，就是每天約 15 萬元的重複入帳。\
 > 修正：`payments.event_id` 加 UNIQUE constraint，用 `INSERT ... ON CONFLICT DO NOTHING`，依 rowcount 判斷是否為重複事件。\
 > 測試：兩個 thread 送同一個事件、在 SELECT 後同步，斷言餘額只增加一次。目前的程式碼會失敗。
 

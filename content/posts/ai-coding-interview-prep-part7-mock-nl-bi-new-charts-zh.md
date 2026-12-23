@@ -175,7 +175,7 @@ class ChartSpec:
 
 `chart_type` 也只開放前端真的畫得出來的 `bar` 和 `line`。等圓餅圖或表格元件做好，再把它們加進白名單；規格允許、卻沒有對應 renderer 的值，只會變成另一種執行期錯誤。
 
-如果團隊用 pydantic v2，同一份規格可以寫成 `Literal["bar", "line"]` 搭配 `model_config = ConfigDict(extra="forbid")`，並把 `model_json_schema()` 交給 LLM API 的 structured output 功能。重點不在用哪個函式庫，而在**未知欄位要被拒絕，不是被忽略**。
+如果團隊用 pydantic v2，同一份規格可以寫成 `Literal["bar", "line"]` 搭配 `model_config = ConfigDict(extra="forbid")`，並把 `model_json_schema()` 交給 LLM API 的 structured output 功能。要注意，交給模型的 schema 得拿掉 `assumptions`，時間也改成「時間詞或明確日期」；上面的 `ChartSpec` 是程式換算之後的版本。重點不在用哪個函式庫，而在**未知欄位要被拒絕，不是被忽略**。
 
 ---
 
@@ -245,7 +245,7 @@ def compile_sql(spec: ChartSpec, user_regions: list) -> tuple:
 
 `LIMIT MAX_ROWS + 1` 是個小技巧：多取一列，就能知道結果是否被截斷，並在圖上提示「只顯示前 500 筆」，而不是默默地少畫。
 
-編譯之後、執行之前還有一道成本檢查：對 SQL 跑 `EXPLAIN`，估計掃描列數超過門檻（例如 5,000 萬列）就拒絕，並設定 statement timeout（例如 10 秒）。這保護的是資料庫，不是正確性。
+編譯之後、執行之前還有一道成本檢查：對 SQL 跑 `EXPLAIN`，估計掃描列數超過門檻（例如 1,000 萬列，在這張 1,200 萬列的表上等於擋下接近全表的掃描）就拒絕，並設定 statement timeout（例如 10 秒）。這保護的是資料庫，不是正確性。
 
 ---
 

@@ -34,7 +34,7 @@ series: ["ai-coding-interview-prep"]
 | 16:34 | 拆成 spec / prd / tech_design / plan / plan_backend / plan_frontend | 無 |
 | 16:42 | C0：API contract | #36（合併）、#37（關閉） |
 | 16:45–17:55 | 前後端兩個 Agent 並行：後端 B0–B8、前端 F0–F7，約 20 個 stacked PR | #38–#55 |
-| 18:03–18:22 | 第一次用真的模型跑，修三個問題 | #56、#58、#59 |
+| 18:03–18:22 | 第一次實際啟動 app、接上真的模型，修三個問題 | #56、#58、#59 |
 | 18:29 | demo script：10 份報表、21 張圖全部成功 | #60 |
 
 合計約 25 個 PR、約 5,800 行程式碼、7,200 行測試，最後一次的完整測試是 939 個。
@@ -232,7 +232,7 @@ TDD 在這裡還抓到一個非 AI 的 bug：#46 在手算期望數字時發現�
 
 ### 6. 抓到 AI 對 API 的錯誤假設（#54）
 
-tech design 預設可以對 `claude-sonnet-5-5` 使用強制 `tool_choice` 和自訂 `temperature`。這是很「合理」的假設：很多模型和舊版 API 都支援。實際呼叫時兩者都回 400。#54 改成用 structured outputs（`output_config.format`）約束輸出，並在 PR 描述裡明寫「這是相對 tech design §2 的變更」。
+tech design 預設可以對 `claude-sonnet-5-5` 使用強制 `tool_choice` 和自訂 `temperature`。這是很「合理」的假設：很多模型和舊版 API 都支援，但這個模型對兩者都回 400。#54 改成用 structured outputs（`output_config.format`）約束輸出，並在 PR 描述裡明寫「這是相對 tech design §2 的變更」。
 
 這是 [Part 1](/posts/ai-coding-interview-prep-part1-understanding-llm-output-zh/) 說的典型失敗模式：AI 依「這類 API 通常怎麼用」補上沒驗證過的細節。能講出「設計文件是 AI 寫的，裡面有一個 API 假設是錯的，我在哪個 PR、用什麼證據發現」，是面試裡非常強的正面訊號。
 

@@ -59,7 +59,7 @@ STAR 是 Situation（情境）、Task（任務）、Action（行動）、Result�
 |---|---|
 | **S** | 用 Agent 做一個自然語言 BI 工具。tech design 是在 AI 協助下寫的，裡面預設 LLM 呼叫可以使用強制 `tool_choice` 和自訂 `temperature`。 |
 | **T** | 實作 NL 層：模型要輸出一個受 schema 約束的 Action（意圖加上 query spec）。 |
-| **A** | 實際呼叫時兩者都回 400。我沒有讓 Agent 去找繞過的方法，而是改用 structured outputs 約束輸出格式，並在 PR 描述裡明寫「這是相對 tech design §2 的變更」，讓之後讀設計文件的人知道它已經過時。 |
+| **A** | 這個模型對兩者都回 400。我沒有讓 Agent 去找繞過的方法，而是改用 structured outputs 約束輸出格式，並在 PR 描述裡明寫「這是相對 tech design §2 的變更」，讓之後讀設計文件的人知道它已經過時。 |
 | **R** | NL 層用正式支援的方式約束輸出；設計文件與實作的落差被記錄下來，而不是靜靜地藏在程式碼裡。 |
 | **學到的** | AI 協助寫的設計文件裡，對外部 API 的描述是「宣稱」，不是事實。越早用真的 API 驗證越好。 |
 
