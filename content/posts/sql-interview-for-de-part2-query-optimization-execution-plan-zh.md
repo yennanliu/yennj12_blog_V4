@@ -149,7 +149,7 @@ Execution Time: 5151.2 ms
 |---|---|---|
 | `WHERE DATE(created_at) = '2026-11-01'` | `WHERE created_at >= '2026-11-01' AND created_at < '2026-11-02'` | 索引存的是欄位值，不是函數的結果 |
 | `WHERE amount * 1.05 > 100` | `WHERE amount > 100 / 1.05` | 把運算移到常數那一邊 |
-| `WHERE user_id = '123'`（欄位是整數，或反過來） | 型別一致 | 隱含轉型可能套在欄位上 |
+| `WHERE order_no = 123`（欄位是字串） | `WHERE order_no = '123'` | MySQL 等引擎會把整欄隱含轉成數字再比較；PostgreSQL 則直接報錯 |
 | `WHERE email LIKE '%@x.com'` | 存一個反轉或網域欄位 | 開頭萬用字元無法定位起點 |
 | `WHERE COALESCE(status,'x') = 'paid'` | `WHERE status = 'paid'` | 函數包住了欄位 |
 
@@ -226,7 +226,7 @@ Shuffle 是分散式查詢中最貴的操作，因為它要序列化、傳輸、
 Shuffle 依鍵分配資料。某一個鍵特別多時，持有它的那個分割就特別大：
 
 ```
- shuffle partitions for JOIN ON user_id  (200 partitions, 4 shown)
+ shuffle partitions for LEFT JOIN ON user_id  (200 partitions, 4 shown)
 
  p000  ██                               1.1M rows     12 s
  p001  ██                               1.0M rows     11 s
@@ -252,7 +252,7 @@ LIMIT 20;
 
 | 原因 | 處理 |
 |---|---|
-| 鍵是 NULL 或預設值（`0`、`'unknown'`、空字串） | 這些列本來就配對不到，在 JOIN 前先濾掉，需要保留時事後 `UNION ALL` 回來 |
+| 鍵是 NULL 或預設值（`0`、`'unknown'`、空字串） | 這些列本來就配對不到，在 JOIN 前先濾掉，需要保留時事後 `UNION ALL` 回來（Spark 的 `INNER JOIN` 會自動濾掉 NULL 鍵，外連接與預設值不會） |
 | 少數真實的熱門鍵（大客戶、機器人帳號） | 開啟 Spark AQE 的 skew join 處理（3.2 起 AQE 預設開啟），它會自動拆開過大的分割 |
 | AQE 處理不了，或引擎沒有對應功能 | 把熱門鍵拆出來單獨處理（對小表做 broadcast），其餘照常，再 `UNION ALL` |
 | 彙總時傾斜 | 兩階段彙總：先依（鍵, 隨機數）分組做部分彙總，再依鍵做最終彙總（salting） |

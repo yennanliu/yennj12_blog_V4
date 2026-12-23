@@ -82,7 +82,7 @@ CAP 定理說的是：**網路分區發生時**，系統不可能同時保證 C 
 | MongoDB Replica Set | CP | 單一 primary 寫入；`w: "majority"` |
 | Spanner、CockroachDB | CP | 共識協定（Paxos / Raft） |
 | HBase | CP | 每個 region 同一時間只由一台 RegionServer 服務 |
-| ClickHouse（ReplicatedMergeTree） | AP | 預設非同步複寫；`insert_quorum` 會改變取捨 |
+| ClickHouse（ReplicatedMergeTree） | 讀取偏 AP，單一標籤不準確 | 預設非同步複寫，副本可能讀到舊資料；連不上 Keeper 時拒絕寫入。`insert_quorum` 會改變取捨 |
 | Redshift、Snowflake、BigQuery | 不宜直接標記 | 見第三節 |
 
 ### 2.1 Cassandra：AP，但一致性可調
@@ -141,9 +141,11 @@ table.get_item(Key={"order_id": "1001"}, ConsistentRead=True)
 
 Eric Brewer 在 2017 年一篇討論 Spanner 的文章中有一個常被引用的說法：它技術上是 CP，但由於底層網路的分區極少，實際可用性高到使用者幾乎可以把它當成 CA 系統。這正好說明 CAP 標籤無法描述系統在**正常時**的表現。
 
-### 2.5 ClickHouse：預設非同步，AP 傾向
+### 2.5 ClickHouse：預設非同步，讀取偏 AP
 
 `ReplicatedMergeTree` 寫入任一副本即回覆成功，再透過 Keeper 協調、非同步地把資料片段複製到其他副本。剛寫完就讀另一個副本，可能讀到舊資料。
+
+但寫入並不是「任何一側都能繼續」：`INSERT` 需要 Keeper，連不上 Keeper 時會丟出例外，`SELECT` 則不經過 Keeper，仍可回傳本地（可能過時）的資料。所以單一的 AP 標籤只描述了讀取那一半。
 
 開啟 `insert_quorum` 會要求多個副本確認後才回覆，搭配 `select_sequential_consistency` 讀取，取捨就往一致性移動，分區時寫入也可能因此失敗。
 

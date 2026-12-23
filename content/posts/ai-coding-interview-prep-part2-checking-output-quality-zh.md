@@ -124,7 +124,7 @@ LLM 的程式碼打破了這個習慣。它一律整齊，所以有 bug 的那�
 **同義反覆的測試（tautological test）**：預期值的算法和程式碼本身一模一樣。
 
 ```python
-# Bad: re-implements the function, so it can never disagree with it
+# Bad: copies the function's formula, so a wrong formula passes too
 def test_apply_discount():
     price, rate = 100, 0.15
     assert apply_discount(price, rate) == price * (1 - rate)
@@ -150,7 +150,7 @@ def test_rejects_rate_above_one():
 
 **被弱化的測試**：既有的斷言在「修好」bug 的同一個改動裡被放寬了（`==` 變成 `in`、精確的數量變成 `> 0`）。
 
-有一個技巧能同時抓到這四種：**確認測試會失敗。** 故意把程式碼弄壞，例如刪掉修正、反轉一個條件，確認測試變紅。變異測試（mutation testing）工具會自動做這件事（Python 有 `mutmut`，JavaScript 等語言有 Stryker）。當寫測試變得很便宜，「確認測試會失敗」才是讓測試保持誠實的那一步。
+有一個技巧能抓到後三種：**確認測試會失敗。** 故意把程式碼弄壞，例如刪掉修正、反轉一個條件，確認測試變紅。同義反覆的測試要另外處理：程式碼被弄壞時它照樣會變紅，因為測試裡還留著一份原本的公式；它漏掉的是「公式本身就錯」，只能靠人獨立寫下期望值。變異測試（mutation testing）工具會自動做這件事（Python 有 `mutmut`，JavaScript 等語言有 Stryker）。當寫測試變得很便宜，「確認測試會失敗」才是讓測試保持誠實的那一步。
 
 ---
 

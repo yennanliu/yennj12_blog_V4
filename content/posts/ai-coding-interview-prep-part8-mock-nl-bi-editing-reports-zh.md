@@ -30,7 +30,7 @@ series: ["ai-coding-interview-prep"]
 
 > 面試官：「使用者現在有一份 12 張圖的週報。他們想說『把這張改成按月』『只看北區』『加一條去年同期的線』，或是『把整份週報的營收都換成淨營收』。45 分鐘，你可以用 AI 助手。先做單張圖的修改，有時間再做整份報表。」
 
-候選人先花兩分鐘問問題，而不是直接開始寫：
+候選人先花三分鐘問問題，而不是直接開始寫：
 
 > 候選人：「修改是直接生效，還是使用者確認後才生效？多人會同時編輯同一份報表嗎？需要 undo 嗎？」\
 > 面試官：「你決定，但要說明理由。會有多人同時編輯，一份報表大約 3 到 5 位編輯者。」
@@ -80,7 +80,7 @@ AI 很快寫好了，結構乾淨，prompt 也寫得很有條理：「以下是�
   "metrics": [{"name": "revenue"}],
   "x": {"grain": "month"},
   "filters": [],
-  "sort": {"by": "order_date", "dir": "asc"},
+  "sort": {"by": "x", "dir": "asc"},
   "style": {"color": "#0B6BFF"}
 }
 ```
@@ -145,8 +145,12 @@ class PatchError(ValueError):
     pass
 
 def _index(container, key, *, for_add=False):
-    if not isinstance(container, list):
+    if isinstance(container, dict):
+        if key not in container and not for_add:
+            raise PatchError(f"missing key: {key}")
         return key
+    if not isinstance(container, list):
+        raise PatchError(f"cannot index into a scalar: {key}")
     if key == "-" and for_add:              # "/metrics/-" 代表 append
         return len(container)
     if not key.isdigit():
@@ -173,9 +177,7 @@ def apply_patch(spec, ops):
         elif kind == "add" and isinstance(node, list):
             node.insert(_index(node, last, for_add=True), op["value"])
         else:
-            if kind == "set" and isinstance(node, dict) and last not in node:
-                raise PatchError(f"set on missing key: {op['path']}")
-            node[_index(node, last)] = op["value"]
+            node[_index(node, last, for_add=kind == "add")] = op["value"]
     return doc
 ```
 
@@ -232,7 +234,7 @@ def apply_patch(spec, ops):
 
 ## 五、整份報表一起改：計畫、批次預覽、整批套用
 
-最後 12 分鐘，面試官加上第二個情境：「把整份週報的營收都換成淨營收」。
+最後 14 分鐘，面試官加上第二個情境：「把整份週報的營收都換成淨營收」。
 
 候選人沒有讓模型一次輸出 12 張圖的 patch，而是拆成兩步：
 
@@ -292,21 +294,21 @@ def commit_edit(store, chart_id, base_version, ops):
     # The check above is only a fast path; this append is the real guard.
     if not store.append_if_latest(chart_id, base_version, new):
         raise Conflict(f"{chart_id}: lost the race at v{base_version}")
-    return new                    # 歷史只增不改；undo = 指回舊版本
+    return new                    # 歷史只增不改；undo = 再新增一個內容等於上一版的版本
 ```
 
 開頭那次版本比對只是快速失敗。A 和 B 可能同時讀到 v7、同時通過檢查，所以真正的保護在 `append_if_latest()`：它必須是一個原子的「比對並附加」。放在資料庫裡，就是 `(chart_id, version)` 的 unique constraint：兩個人同時寫入 v8，只有一個 INSERT 成功，另一個拿到 `Conflict`。
 
 > 面試官：「衝突時，為什麼不直接把 A 的 patch 套用到最新版本上？patch 不是只改一個欄位嗎？」\
-> 候選人：「有時候可以，但 patch 的*意義*可能依賴舊狀態。A 說『只看北區』時看到的是沒有篩選的圖；B 已經加了『南區』，A 的 `set /filters/0` 就會蓋掉 B 的修改。安全的做法是拒絕，然後用最新版本重新產生預覽讓 A 確認。重新生成只要 1 秒，成本很低。」
+> 候選人：「有時候可以，但 patch 的*意義*可能依賴舊狀態。A 說『只看北區』時看到的是沒有篩選的圖，所以他的 patch 是 `add /filters/-`；B 已經加了『南區』，直接套用就會得到同時要求南區和北區的兩個條件，圖上一筆資料都沒有，而且一樣能通過驗證。安全的做法是拒絕，然後用最新版本重新產生預覽讓 A 確認。重新生成只要 1 秒，成本很低。」
 
 版本歷史也讓 undo 變得很簡單：每個版本都是一份完整 spec，undo 就是再新增一個內容等於上一版的新版本。不要用「反向 patch」實作 undo；歷史只增不改，稽核時才查得到誰在什麼時候改了什麼。以一張圖 400 個 token、約 1.5 KB 計算，就算每張圖改 1,000 次也只有 1.5 MB，不需要為了省空間存 diff。
 
 ---
 
-## 七、怎麼評估：兩個指標，缺一不可
+## 七、怎麼評估：兩個核心指標，缺一不可
 
-最後 5 分鐘，面試官問：「上線前你怎麼知道它夠好？」
+最後 4 分鐘，面試官問：「上線前你怎麼知道它夠好？」
 
 候選人的 eval set 每一筆都是 `(目前的 spec, 指令) → 預期的 patch 或 clarify`，大約 150 筆，涵蓋：
 
@@ -316,7 +318,7 @@ def commit_edit(store, chart_id, base_version, ops):
 - 應該觸發 clarify 的模糊指令，約佔 20%
 - 有大量無關設定的圖表（多個篩選、自訂顏色、註解），專門用來測「有沒有多改」
 
-指標是兩個，而且要分開看：
+核心指標是前兩個，而且要分開看；第三個另外量「該不該問」：
 
 | 指標 | 怎麼算 | 抓的是什麼 |
 |---|---|---|
@@ -370,7 +372,7 @@ patch 的語意可能依賴使用者當時看到的狀態。自動套用到新�
 - 讓 LLM **輸出 patch**，由確定性程式碼套用、驗證、顯示 diff。輸出 token 從約 400 降到約 40，延遲從數秒降到約 1 秒。
 - 指代解析只傳**選取的 id 與精簡清單**；模糊時，正確的輸出是 **clarify**，不是猜測。
 - 報表層級修改：**計畫 → 逐張 patch → 批次預覽 → 原子套用**。能用確定性搜尋就不要用模型。
-- 多人編輯用 **`base_version` 樂觀鎖**，歷史只增不改，undo 就是指回舊版本。
+- 多人編輯用 **`base_version` 樂觀鎖**，歷史只增不改，undo 就是再新增一個內容等於上一版的版本。
 - 評估要同時看**修改正確率**與**無關欄位保留率**；只看第一個，最危險的 bug 永遠不會出現在分數上。
 
 ---

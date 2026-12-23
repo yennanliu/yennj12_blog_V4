@@ -144,7 +144,9 @@ WHERE updated_at > :last_watermark;
 對於第 4 點，以及面試情境中「30 天內狀態都可能改變」的需求，直接的作法是**重算一個滑動視窗**：
 
 ```sql
--- Rebuild the last 30 daily partitions on every run.
+-- Rebuild run_date and the 30 days before it (31 daily partitions).
+-- Needs partitionOverwriteMode = dynamic (section 2); the static default
+-- would wipe every other partition.
 INSERT OVERWRITE TABLE fact_orders
 SELECT ...
 FROM staging.orders
@@ -152,7 +154,7 @@ WHERE order_date >= :run_date - INTERVAL 30 DAY
   AND order_date <= :run_date;
 ```
 
-20 億列的表，假設涵蓋三年，30 天大約占 2.7%，約 5,500 萬列。每晚處理 5,500 萬列而不是 20 億列，而且寫法仍然是簡單的分區覆寫，不需要 MERGE。超過 30 天才改變的少數例外，交給每週或每月一次的全量校正。
+20 億列的表，假設涵蓋三年，31 天大約占 2.8%，約 5,700 萬列。每晚處理 5,700 萬列而不是 20 億列，而且寫法仍然是簡單的分區覆寫，不需要 MERGE。超過 30 天才改變的少數例外，交給每週或每月一次的全量校正。
 
 **視窗長度由資料決定，不是用猜的。** 量測「事件時間」到「抵達時間」的延遲分佈，選一個涵蓋 99.9% 的長度，剩下的由定期校正補齊。
 
@@ -190,7 +192,7 @@ PostgreSQL 15 起支援 `MERGE`，更早的版本用 `INSERT ... ON CONFLICT (ke
 
 **陷阱 2：亂序的更新蓋掉較新的資料。** 回看視窗會重讀舊資料，回補時也可能載入舊版本。`WHEN MATCHED AND s.updated_at > t.updated_at` 確保只有較新的版本才能覆寫，這也讓整個 MERGE 可以安全重跑。
 
-**陷阱 3：刪除沒有被處理。** 來源刪掉的列，在目標裡會一直存在。來源提供刪除標記時，加一個分支：`WHEN MATCHED AND s.is_deleted THEN DELETE`。沒有標記時，只能定期全量比對。
+**陷阱 3：刪除沒有被處理。** 來源刪掉的列，在目標裡會一直存在。來源提供刪除標記時，在 `UPDATE` 分支前加上 `WHEN MATCHED AND s.is_deleted THEN DELETE`，並把新增改成 `WHEN NOT MATCHED AND NOT s.is_deleted`；少了後者，回看視窗下一次重讀到這列時，會把已刪除的資料插回來。如果可能重放刪除之前的舊版本，就不要真的刪除，改寫成墓碑（見 [DE 系統設計 Part 19](/posts/de-system-design-interview-part19-idempotent-upsert-patterns-zh/)）。沒有標記時，只能定期全量比對。
 
 **陷阱 4：MERGE 掃了整張目標表。** `ON t.customer_id = s.customer_id` 沒有任何可以裁剪的條件，引擎要讀完整張目標表才能找出配對的列。在分區表上，把分區條件加進 `ON`：
 
@@ -217,7 +219,7 @@ Copy-on-write 之下，更新 1 萬列如果散落在 1 萬個 512 MB 的檔案�
 
 ## 五、SCD Type 2 的 SQL 實作
 
-Part 3 定義了 SCD2 表的結構：每個版本一列，帶 `valid_from`、`valid_to`、`is_current`。維護它需要兩個步驟，放在同一個交易中：
+Part 3 定義了 SCD2 表的結構：每個版本一列，帶 `valid_from`、`valid_to`、`is_current`。這裡多加一個 `row_hash` 欄位，並假設 `user_sk` 由資料庫自動產生（identity）。維護它需要兩個步驟，放在同一個交易中：
 
 ```sql
 BEGIN;
