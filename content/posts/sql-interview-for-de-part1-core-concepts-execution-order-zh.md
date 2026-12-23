@@ -38,6 +38,7 @@ events (event_id, user_id, event_type, event_ts)
 > JOIN users u    ON u.user_id = o.user_id
 > JOIN payments p ON p.order_id = o.order_id
 > WHERE o.created_at >= DATE '2026-10-01'
+>   AND o.created_at <  DATE '2026-11-01'
 > GROUP BY u.country;
 > ```
 
@@ -137,7 +138,7 @@ WHERE NOT EXISTS (
 
 **5. `GROUP BY` 把所有 NULL 視為同一組。** 這跟第 1 點的比較規則不一致，但標準就是這樣定的：分組和 `DISTINCT` 把 NULL 當成同一個值。
 
-NULL 的排序位置則因引擎而異：PostgreSQL 與 Snowflake 把 NULL 視為最大，MySQL 與 SQL Server 視為最小。需要固定行為時寫明 `ORDER BY col NULLS LAST`。
+NULL 的排序位置則因引擎而異：PostgreSQL 與 Snowflake 把 NULL 視為最大，MySQL 與 SQL Server 視為最小。需要固定行為時寫明 `ORDER BY col NULLS LAST`；MySQL 與 SQL Server 沒有這個語法，改用 `ORDER BY CASE WHEN col IS NULL THEN 1 ELSE 0 END, col`。
 
 ---
 
@@ -177,7 +178,7 @@ Semi join 與 `INNER JOIN` 的差別就是顆粒度：一個使用者有 5 筆�
  └──────────┴────────┴────────┴──────┘
 ```
 
-JOIN 到一對多的表之後，顆粒度從「一筆訂單」變成「一次付款」，訂單金額被重複加總。這叫 **fan-out**。8% 的差距代表大約有 8% 的訂單金額落在多次付款的訂單上。
+JOIN 到一對多的表之後，顆粒度從「一筆訂單」變成「一次付款」，訂單金額被重複加總。這叫 **fan-out**。如果多次付款的訂單都是分兩次，8% 的差距就代表大約有 8% 的訂單金額落在這些訂單上。
 
 修法有兩種，依需求選：
 
@@ -187,6 +188,7 @@ SELECT u.country, SUM(o.amount) AS revenue
 FROM orders o
 JOIN users u ON u.user_id = o.user_id
 WHERE o.created_at >= DATE '2026-10-01'
+  AND o.created_at <  DATE '2026-11-01'
   AND EXISTS (SELECT 1 FROM payments p WHERE p.order_id = o.order_id)
 GROUP BY u.country;
 
@@ -201,6 +203,7 @@ FROM orders o
 JOIN users u ON u.user_id = o.user_id
 JOIN pay     ON pay.order_id = o.order_id
 WHERE o.created_at >= DATE '2026-10-01'
+  AND o.created_at <  DATE '2026-11-01'
 GROUP BY u.country;
 ```
 
@@ -325,7 +328,7 @@ CTE 會不會被重複計算，取決於引擎。PostgreSQL 12 之前，CTE 一�
 
 **相關子查詢（correlated subquery）** 是指內層查詢引用外層的欄位。語意上它對外層每一列執行一次；最佳化器通常能把它改寫成 JOIN，但不保證。`EXISTS` 形式的相關子查詢幾乎都能被改寫成 semi join，可以放心用；放在 `SELECT` 清單裡的純量子查詢則比較容易真的逐列執行。
 
-**集合運算**有一個重點：`UNION` 會去除重複，需要排序或雜湊整個結果；`UNION ALL` 只是把兩邊接起來。確定兩邊不重複，或本來就要保留重複時，一律用 `UNION ALL`。`EXCEPT` 與 `INTERSECT` 適合拿來對帳——兩張表互相 `EXCEPT` 都是空的，就代表內容相同（它們把 NULL 視為相等，這一點比 JOIN 方便）。
+**集合運算**有一個重點：`UNION` 會去除重複，需要排序或雜湊整個結果；`UNION ALL` 只是把兩邊接起來。確定兩邊不重複，或本來就要保留重複時，一律用 `UNION ALL`。`EXCEPT` 與 `INTERSECT` 適合拿來對帳——兩張表互相 `EXCEPT` 都是空的，就代表相異的列完全相同（它們把 NULL 視為相等，這一點比 JOIN 方便）；重複列的次數差異看不出來，要另外比對 `COUNT(*)`。
 
 ---
 

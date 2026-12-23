@@ -286,7 +286,7 @@ WHEN MATCHED AND s.lsn > t.lsn THEN UPDATE SET *
 WHEN NOT MATCHED THEN INSERT *;
 ```
 
-這與 [Part 2](/posts/de-system-design-interview-part2-batch-pipeline-ingestion-zh/) 第五節「只在來源較新時覆寫」是同一個原則；這裡要補的是它同時解決了亂序與重播：CDC 重新快照送來的舊列，LSN 不大於現有值，自然被忽略。
+這與 [Part 2](/posts/de-system-design-interview-part2-batch-pipeline-ingestion-zh/) 第五節「只在來源較新時覆寫」是同一個原則；這裡要補的是它同時解決了亂序與重播：重播送來的舊變更，LSN 不大於現有值，自然被忽略；重新快照送來的列帶的是快照當時的 LSN 與內容，套用後仍是正確的現況。
 
 App 端的事件沒有 LSN。若需要依使用者排序（例如漏斗：「看了商品 → 加入購物車 → 結帳」），SDK 應在每台裝置上維護遞增的 `seq_no`。它比裝置時鐘可靠：使用者改了手機時間，`seq_no` 仍然單調。但它只在**同一台裝置內**有意義：同一位使用者的手機與平板各自都有 `seq_no = 1`，兩者之間無法用它比較先後。跨裝置的順序只能靠校正後的 `event_time`（6.2 節），精確度就是時鐘校正的精確度；若漏斗的步驟必須嚴格有序，就把分析限制在單一裝置的序列內。
 

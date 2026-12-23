@@ -344,9 +344,11 @@ LEFT JOIN dim_currency c ON c.currency = o.currency
 WHERE o.ingested_at >= current_timestamp - INTERVAL '1' HOUR
   AND o.amt IS NOT NULL
   AND (o.amount IS NULL OR c.minor_unit IS NULL
-       OR CAST(o.amount * power(10, c.minor_unit) AS BIGINT) <> o.amt);
+       OR CAST(round(o.amount * power(10, c.minor_unit)) AS BIGINT) <> o.amt);
 -- expected 0; any row means the producer's conversion is wrong
 ```
+
+`round()` 不能省：`power()` 回傳浮點數，`19.99 * power(10, 2)` 是 1998.9999…，在轉型時截斷的引擎（例如 Spark）會得到 1998，對帳就出現假的不一致。
 
 對帳的範圍用**到達時間**切，而不是 `event_date = current_date`。雙寫出錯的事件如果今天才到、但 `event_date` 是昨天，依事件日期過濾就永遠看不到它，不一致的筆數會一直是 0。
 
@@ -355,7 +357,7 @@ WHERE o.ingested_at >= current_timestamp - INTERVAL '1' HOUR
 ```sql
 CREATE OR REPLACE VIEW gold.order_completed_v1_compat AS
 SELECT o.order_id,
-       CAST(o.amount * power(10, c.minor_unit) AS BIGINT) AS amt, ...
+       CAST(round(o.amount * power(10, c.minor_unit)) AS BIGINT) AS amt, ...
 FROM silver.order_completed o
 JOIN dim_currency c ON c.currency = o.currency;
 ```
@@ -364,7 +366,7 @@ JOIN dim_currency c ON c.currency = o.currency;
 
 **步驟四：Contract。** 血緣與查詢日誌確認 `amt` 連續兩週無人讀取，而且所有消費者部署的 reader schema 都已不含 `amt` 之後，才移除舊欄位，資料集版本升 MAJOR。注意這一步依第一節的表是「刪除無預設值的欄位」，**只有 BACKWARD 相容**：新 schema 讀得了舊資料，但仍以舊 reader schema 解碼的消費者會失敗。所以這次註冊要把 subject 暫時切到 `BACKWARD_TRANSITIVE`，而「消費者先升級」這個前提，正是步驟三已經用血緣驗證過的事。如果是 Protobuf，把編號與名稱加入 `reserved`。
 
-資料湖的歷史分區不必為此重寫：銀層提供 `COALESCE(amount, CAST(amt AS DECIMAL(18,4)) / power(10, minor_unit))` 的欄位（舊事件沒有 `currency`，要先依當時的規則補上，例如當時只有單一幣別），舊分區照樣有 `amount`。只有在要真正刪除 `amt` 實體欄位時，才需要一次性回補舊分區（Iceberg 上的 `UPDATE` 會重寫那些檔案）。
+資料湖的歷史分區不必為此重寫：銀層提供 `COALESCE(amount, CAST(amt / power(10, minor_unit) AS DECIMAL(18,4)))` 的欄位（舊事件沒有 `currency`，要先依當時的規則補上，例如當時只有單一幣別），舊分區照樣有 `amount`。只有在要真正刪除 `amt` 實體欄位時，才需要一次性回補舊分區（Iceberg 上的 `UPDATE` 會重寫那些檔案）。
 
 **回退方案**：步驟一到三的任何一點，生產者都還在寫 `amt`，所以回退只是讓消費者改回讀舊欄位。只有步驟四是單向的，這也是它要等兩週的原因。
 
@@ -382,7 +384,7 @@ JOIN dim_currency c ON c.currency = o.currency;
 | 營收剛好變成 2 倍 | 雙寫期間有消費者同時讀了新舊兩份：以正則訂閱 `orders.*` 讀到 v1 與 v2，或把 `amt/100` 與 `amount` 相加 | 依 `order_id` 計算重複筆數；檢查訂閱清單 | 消費者只讀一份；對 `order_id` 去重（見 Part 7） |
 | CDC 延遲持續上升，connector task 狀態為 FAILED | 上游 `ALTER TABLE` 產生的新 schema 註冊失敗 | Connector 日誌中的 registry 錯誤；DBA 的 migration 紀錄 | 依相容模式調整（例如先加預設值）；把 DB migration 納入契約 CI |
 
-前三列是**大聲的失敗**：作業會報錯或數字明顯歸零，通常當天就被發現。後兩列是**安靜的失敗**：所有檢查都綠燈，數字卻錯了。面試中要主動指出，只有安靜的失敗需要額外的偵測機制——分佈檢查與對帳——而 registry 對它們毫無作用。
+營收變成 100 倍與變成 2 倍這兩列是**安靜的失敗**：所有結構檢查都綠燈，數字卻錯了。其餘各列是**大聲的失敗**：作業報錯、延遲上升，或 null 比例與隔離率明顯跳動，通常當天就被發現。面試中要主動指出，只有安靜的失敗需要額外的偵測機制——分佈檢查與對帳——而 registry 對它們毫無作用。
 
 ---
 

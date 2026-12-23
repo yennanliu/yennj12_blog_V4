@@ -148,7 +148,7 @@ FY2026 稅前淨利（US$ M）
 
 | 來源 | 最多股數 | 條件 | 出處 |
 |---|---|---|---|
-| 客戶認股權證（2026-08-18） | 5,897 萬股 | 履約價 $206.58，依營收里程碑在 FY27 Q3–FY33 既得 | 10-Q Note 15 |
+| 客戶認股權證（2026-08-18） | 5,897 萬股 | 履約價 $206.58；約 136 萬股第一年按季既得，其餘依採購額在 FY27 Q3–FY33 既得 | 10-Q Note 15、2026-08-19 8-K |
 | Celestial 或有對價 | 約 2,240 萬股 | 營收里程碑，到 FY2029 | 10-Q Note 6 |
 | NVIDIA 可轉換特別股 | 約 2,180 萬股 | 轉換價約 $91.84 | 10-Q Note 10 |
 | **合計** | **約 1.03 億股** | | |
@@ -167,7 +167,7 @@ FY2026 稅前淨利（US$ M）
 | 長期債務 | $4,962.9M（12 個月內無到期） |
 | **淨負債** | **$1,030.1M** |
 | 商譽＋無形資產 | $16,220.5M（占總資產 58.9%） |
-| 未動用循環額度 | $1.5B |
+| 未動用循環額度 | $1.5B（2026-10-22 已修訂為 $3.0B，8-K） |
 | 無條件採購承諾 | $8,518.9M（FY2026 年底 $2,665.8M） |
 
 資產負債表本身很健康：淨負債只有約 $10 億，而且 2026-04 已用 $10 億新債（2036 年到期）償還 2026 年到期的 $5 億債券。
@@ -248,6 +248,8 @@ Marvell 的財報說的是一個「真成長、但每股價值被分走」的故
 
 - Marvell FY2026 10-K，2026-03-11 申報，accession 0001835632-26-000011：[SEC EDGAR](https://www.sec.gov/Archives/edgar/data/1835632/000183563226000011/mrvl-20260131.htm)。引用段落：Item 1、Item 7 MD&A、損益表、現金流量表
 - Marvell Q2 FY2027 10-Q，2026-08-28 申報，accession 0001835632-26-000025：[SEC EDGAR](https://www.sec.gov/Archives/edgar/data/1835632/000183563226000025/mrvl-20260801.htm)。引用段落：Note 3（營收、認股權證）、Note 4（併購）、Note 6（或有對價）、Note 9（採購承諾）、Note 10（特別股）、Note 15（期後事項）、MD&A
+- Marvell 8-K，2026-08-19，accession 0001193125-26-356217（Google 商業協議與認股權證條款）：[SEC EDGAR](https://www.sec.gov/Archives/edgar/data/1835632/000119312526356217/d412696d8k.htm)
+- Marvell 8-K，2026-10-23（循環額度修訂為 $30 億），accession 0001193125-26-430424：[SEC EDGAR](https://www.sec.gov/Archives/edgar/data/1835632/000119312526430424/d147430d8k.htm)
 - XBRL companyfacts（FY2021–FY2026）：[SEC](https://data.sec.gov/api/xbrl/companyfacts/CIK0001835632.json)
 - Q3 FY27 財測：[Marvell Q2 FY27 新聞稿（8-K Ex.99.1）](https://investor.marvell.com/sec-filings/all-sec-filings/content/0001835632-26-000022/q227_8kx812026ex-991.htm)
 - 股價：Yahoo Finance chart API 日線收盤，取得於 2026-10-25

@@ -207,7 +207,7 @@ Parquet 檔案不可變，所以「更新一筆資料」有兩種做法：
 |---|---|---|---|
 | 中繼資料 | 快照 + manifest 樹 | 交易日誌（JSON + 定期 checkpoint） | 時間軸（timeline） |
 | 強項 | 引擎中立、分區演進、隱藏分區 | 與 Spark／Databricks 整合最深 | 高頻 upsert 與增量讀取 |
-| AWS 上 | Athena、EMR、Glue、Redshift 皆原生支援 | EMR、Glue 支援 | EMR、Glue 支援 |
+| AWS 上 | Athena、EMR、Glue、Redshift 皆原生支援 | EMR、Glue 可讀寫；Athena 唯讀 | EMR、Glue 可讀寫；Athena 唯讀 |
 
 面試中不需要宣稱哪個最好。合理的說法是：「三者解決同一個問題，我會依團隊主要使用的引擎選擇；在以 Athena 為主的 AWS 環境我選 Iceberg，因為各引擎的支援最一致。」
 

@@ -122,7 +122,7 @@ Amazon Leo   █                                    ~ 396      2026-07 初，Gee
 
 （OneWeb 的最新衛星數本次未取得，不列入。）
 
-以這張表計算，Starlink 的占比約 93%。Amazon Leo 是唯一財力足以挑戰的對手，但進度落後：FCC 要求在 2026 年 7 月前部署約 1,600 顆，Amazon 已經申請展延（Fierce Network）。而且 Amazon Leo 的部分衛星**還得向 SpaceX 買發射服務**。
+10-Q 的 11,100 顆是「寬頻與行動衛星」合計，包含直連手機衛星。以這張表計算，Starlink 的占比約 93%。Amazon Leo 是唯一財力足以挑戰的對手，但進度落後：FCC 要求在 2026 年 7 月前部署約 1,600 顆，Amazon 已經申請展延（Fierce Network）。而且 Amazon Leo 的部分衛星**還得向 SpaceX 買發射服務**。
 
 ### 營收與利潤
 

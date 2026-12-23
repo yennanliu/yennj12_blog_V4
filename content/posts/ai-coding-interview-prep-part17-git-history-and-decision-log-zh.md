@@ -56,7 +56,7 @@ series: ["ai-coding-interview-prep"]
 | `expand mode, test, code` | `runner: add shortest (BFS) and count (DP over run order) modes` |
 | `update` | `test: random graph generator, 12 hand-checked examples, e2e over HTTP` |
 | `update qa code, doc` | `e2e: check answers with code that shares nothing with the app` |
-| `fix bug, refactor` | （應該拆成 5 個，見下一節） |
+| `fix bug, refactor` | （混了五件事，應該拆開，見下一節） |
 | `refactor` | `app: immutable TaskGraph snapshot (saves during runs gave wrong answers)` |
 
 格式是 `<區塊>: <做了什麼> (<為什麼>)`。括號裡的「為什麼」是重點：
@@ -111,12 +111,14 @@ test: every mode from both directions (start->end, end->start)
 
 ```
   commit 1   test: count {"A":["B","C"],"C":["C"]} A→B is 1 (currently false)
-             └─ 只加測試。跑完整套件：1 failed, 2028 passed
+             └─ 只動測試。跑完整套件：新測試是紅的
 
   commit 2   count: only treat cycles between start-reachable and
              end-reaching tasks as infinite (fixes test above)
-             └─ 只改實作。跑完整套件：2029 passed
+             └─ 只改實作。跑完整套件：全綠
 ```
+
+（這個例子改的是合約，所以照舊合約寫的既有測試也要在 commit 1 一起改，commit 2 才能完全不碰 `tests/`。）
 
 這兩個 commit 在 git 歷史裡留下了三個證據：
 

@@ -104,7 +104,7 @@ query cost  ≈  bytes read  =  rows not skipped  ×  columns read  ×  bytes pe
 
 這個結構帶來兩種省法。
 
-**跳過資料。** 引擎先讀 footer，把條件與每個 row group 的最小值、最大值比對，不可能符合的整塊跳過。這只在**資料依該欄位排序**時有效：如果每個 row group 的 `dt` 範圍都是整個月，沒有一塊可以跳過。第六節會回到這一點。
+**跳過資料。** 引擎先讀 footer，把條件與每個 row group 的最小值、最大值比對，不可能符合的整塊跳過。這在**資料依該欄位排序或叢集**時才明顯有效：如果每個 row group 的 `dt` 範圍都是整個月，沒有一塊可以跳過。第六節會回到這一點。
 
 **壓縮資料。** 同一欄的值放在一起，可以先做編碼再壓縮：
 
@@ -298,12 +298,12 @@ GROUP BY d.plan;
 | D. 每日彙總表（`dt`, `country`） | 數 MB 以下 | 低於 $0.001 | 可忽略 |
 
 ```
- bytes read per query (log scale, each step = 10x)
+ bytes read per query (log scale, 4 blocks = 10x)
 
  A  raw JSON          ████████████████████████  73 TB
  B  Parquet + ZSTD    ████████████████          584 GB
- C  + partition (dt)  ██████████                11.2 GB
- D  daily rollup      ██                        ~MBs
+ C  + partition (dt)  █████████                 11.2 GB
+ D  daily rollup      █                         ~MBs
 ```
 
 四個觀察：

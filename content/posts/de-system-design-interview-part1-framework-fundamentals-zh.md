@@ -226,10 +226,10 @@ Parquet 檔案內部分成多個 row group，每個 row group 內每欄一個 co
 ```
 hash(user_id) % 4
 
-P0  ████████                      8%
-P1  ██████████████████████████   62%   <- bot account lands here
-P2  ███████                       7%
-P3  ███████████████████████      23%
+P0  ████                             8%
+P1  ███████████████████████████████ 62%   <- bot account lands here
+P2  ████                             7%
+P3  ████████████                    23%
 
 throughput of the whole job = throughput of P1
 ```

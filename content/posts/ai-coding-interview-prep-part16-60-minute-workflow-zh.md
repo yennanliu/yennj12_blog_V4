@@ -19,7 +19,7 @@ aliases: ["/posts/ai-coding-interview-prep-part13-60-minute-workflow-zh/"]
 
 [Part 11](/posts/ai-coding-interview-prep-part11-project-retro-what-worked-zh/) 和 [Part 12](/posts/ai-coding-interview-prep-part12-project-retro-what-went-wrong-zh/) 覆盤了一個用 Agent 在 2 小時 20 分內做完的專案：寫規格 → 定 contract → 先寫測試再實作 → **最後**才用真實模型整合 → 用 eval 改 prompt。[Part 13](/posts/ai-coding-interview-prep-part13-task-runner-retro-what-worked-zh/) 和 [Part 14](/posts/ai-coding-interview-prep-part14-task-runner-retro-what-went-wrong-zh/) 的 task runner 則是另一種失敗：5 分鐘就有 MVP，之後範圍卻一路長到 93 分鐘。[Part 15](/posts/ai-coding-interview-prep-part15-clarifying-requirements-zh/) 處理了開頭 5 分鐘的需求確認，這一篇接著分配剩下的時間。
 
-面試只有 60 分鐘，不能照搬。這一篇把那個專案的經驗壓成一份可以照著做的流程，原則只有一條：**保留做對的部分，修正做錯的部分。**
+面試只有 60 分鐘，不能照搬。這一篇把兩個專案的經驗壓成一份可以照著做的流程，原則只有一條：**保留做對的部分，修正做錯的部分。**
 
 本篇的論點：**60 分鐘的 AI Coding 面試，關鍵不是做得多，而是把風險往前移：先定義「對」，第 30 分鐘前用真實依賴證明一條最薄的路徑，之後每一步都說出你的判斷。**
 
@@ -39,7 +39,7 @@ aliases: ["/posts/ai-coding-interview-prep-part13-60-minute-workflow-zh/"]
  the project (140 min)
  |<-- spec 31 -->|<--------- build offline 73 --------->|gap 8|<- real 19 ->|demo|
                                                                ^
-                                                               first real call (min 112)
+                                                               first real call (after min 112)
 
  the interview (60 min)
  |SCOPE|READ |<---- SLICE ---->|<------ GROW ------>|PROVE|EXPLAIN|
@@ -48,7 +48,7 @@ aliases: ["/posts/ai-coding-interview-prep-part13-60-minute-workflow-zh/"]
                                first real call, at the latest
 ```
 
-*注意：專案第一次碰到真實依賴是在約 80% 的時間點（140 分鐘裡的第 112 分鐘）；面試要把它移到 50% 之前。後面所有的步驟，都是為了讓這件事做得到。*
+*注意：專案第一次碰到真實依賴，是在過了 80% 的時間點之後（140 分鐘裡的第 112 分鐘以後）；面試要把它移到 50% 之前。後面所有的步驟，都是為了讓這件事做得到。*
 
 ---
 
@@ -61,6 +61,7 @@ aliases: ["/posts/ai-coding-interview-prep-part13-60-minute-workflow-zh/"]
 
 ```text
 目標：一句話
+語意：面試官確認過的最小例子（見 Part 15）
 驗收條件：3 條，之後會變成測試
 不做：例如版本控制、權限、UI 美化
 風險：例如時區、重複計算、LLM 輸出格式
@@ -72,6 +73,7 @@ aliases: ["/posts/ai-coding-interview-prep-part13-60-minute-workflow-zh/"]
 
 ```text
 目標：使用者輸入一句話，回傳一張圖的資料（不做前端）。
+語意：「last 3 months」= 最近 3 個完整的日曆月，不含本月。
 驗收條件：
   1. "revenue by region last 3 months" -> 依 region 分組的營收，3 列
   2. 不存在的指標 -> 400，錯誤訊息列出可用的指標
@@ -319,7 +321,7 @@ mock 快，但它只能驗證你已經知道的事。外部依賴對請求本身
 兩次失敗代表它對問題的理解有誤，再試一次只是在同一個錯誤的理解上換一種寫法。停下來自己讀程式碼、找出根因，再給更精準的指令，通常比第三次、第四次重試快。
 
 **Q4.「第 55 分鐘測試還是紅的，你會怎麼做？」**\
-revert 到上一個綠燈的 commit，然後用剩下的時間說明：做到哪裡、卡在哪裡、如果有更多時間會怎麼修。一個能跑的小版本加上清楚的說明，比一個跑不起來的大版本好。
+先看紅的是什麼。如果是新功能改壞的，revert 到上一個綠燈的 commit；如果是新加的邊界測試抓到早就存在的 bug，就保留紅燈並說明影響。然後用剩下的時間說明：做到哪裡、卡在哪裡、如果有更多時間會怎麼修。一個能跑的小版本加上清楚的說明，比一個跑不起來的大版本好。
 
 **Q5.「這份流程跟你平常工作的方式一樣嗎？」**\
 骨架一樣，比例不同。平常工作可以花更多時間在規格和 review，可以用多個 Agent 並行；面試把每一段都壓縮，並且刻意把「真實整合」移到前面，因為面試沒有「下一個 sprint 再修」。

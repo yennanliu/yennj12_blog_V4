@@ -205,7 +205,7 @@ Schemas contains too many parameters with union types
 |---|---|---|---|
 | mock 遮住 schema 限制 | 930 多個離線測試 | 一次真實 API 呼叫 | 一個 API key、一個請求，幾秒鐘 |
 | 重複的 contract | 7,085 行 | 開工前確認負責人 | `plan.md` 裡的一個欄位 |
-| 空的 review | 約 20 個千行級 PR | 人讀過、能解釋 | 每個 PR 15–30 分鐘 |
+| 空的 review | 約 25 個 PR，其中 9 個在 900 行以上 | 人讀過、能解釋 | 每個 PR 15–30 分鐘 |
 | eval 過擬合 | 100% | 一份沒看過的保留集 | 多寫 20 題 |
 | 範圍太大 | 版本、diff、a11y… | 「這個需要嗎？」 | 一句話 |
 | 計畫偏離 | 不同的整合方式 | 更新文件 | 兩行字 |
