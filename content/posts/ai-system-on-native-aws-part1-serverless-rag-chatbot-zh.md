@@ -245,7 +245,7 @@ export class VectorStore extends Construct {
 }
 ```
 
-> 注意 OpenSearch Serverless 的 data access policy 是**它自己一套**權限系統,跟 IAM 分開。很多人第一次踩的坑就是 IAM 給了權限、KB 卻還是連不進 collection——因為忘了在 aoss data access policy 裡把 KB 角色列為 Principal。
+> 注意 OpenSearch Serverless 的 data access policy 是**它自己一套**權限系統,跟 IAM 分開。很多人第一次踩的坑就是 IAM 給了權限、KB 卻還是連不進 collection——因為忘了在 aoss data access policy 裡把 KB 角色列為 Principal。下一節用 CloudFormation 建索引,所以部署角色(`cdk-*-cfn-exec-role`)也要列進去,並給 `aoss:CreateIndex` 等索引權限。
 
 ### 4.3 Bedrock Knowledge Base 與 Data Source
 
@@ -254,14 +254,15 @@ Knowledge Base 用 L1 construct(`CfnKnowledgeBase`)。它綁定:一個 embedding
 ```typescript
 // lib/constructs/knowledge-base.ts
 import { Construct } from 'constructs';
+import * as aoss from 'aws-cdk-lib/aws-opensearchserverless';
 import * as bedrock from 'aws-cdk-lib/aws-bedrock';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as s3 from 'aws-cdk-lib/aws-s3';
-import { Stack } from 'aws-cdk-lib';
 
 export interface KnowledgeBaseProps {
   docsBucket: s3.Bucket;
   collectionArn: string;
+  collectionEndpoint: string;
   kbRole: iam.Role;
   embeddingModelArn: string;   // Titan Embeddings v2
 }
@@ -271,7 +272,24 @@ export class KnowledgeBase extends Construct {
 
   constructor(scope: Construct, id: string, props: KnowledgeBaseProps) {
     super(scope, id);
-    const region = Stack.of(this).region;
+
+    // Knowledge Base 不會替你建索引;索引不存在時,KB 會建立失敗
+    const index = new aoss.CfnIndex(this, 'SupportIndex', {
+      collectionEndpoint: props.collectionEndpoint,   // collection.attrCollectionEndpoint
+      indexName: 'support-index',
+      settings: { index: { knn: true } },
+      mappings: {
+        properties: {
+          vector: {
+            type: 'knn_vector',
+            dimension: 1024,                          // Titan Embeddings v2 預設維度
+            method: { name: 'hnsw', engine: 'faiss', spaceType: 'l2' },
+          },
+          text: { type: 'text' },
+          metadata: { type: 'text', index: false },
+        },
+      },
+    });
 
     const kb = new bedrock.CfnKnowledgeBase(this, 'KB', {
       name: 'support-knowledge-base',
@@ -295,6 +313,8 @@ export class KnowledgeBase extends Construct {
         },
       },
     });
+
+    kb.addDependency(index);
 
     // Data Source:S3 + 固定大小切塊(300 token,overlap 20%)
     new bedrock.CfnDataSource(this, 'S3DataSource', {

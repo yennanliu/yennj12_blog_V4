@@ -162,6 +162,8 @@ const lineageTable = new dynamodb.Table(this, 'DatasetLineage', {
 // lib/bedrock-customization.ts 片段
 import * as bedrock from 'aws-cdk-lib/aws-bedrock';
 import * as iam from 'aws-cdk-lib/aws-iam';
+import * as sfn from 'aws-cdk-lib/aws-stepfunctions';
+import * as tasks from 'aws-cdk-lib/aws-stepfunctions-tasks';
 
 const customizationRole = new iam.Role(this, 'CustomizationRole', {
   assumedBy: new iam.ServicePrincipal('bedrock.amazonaws.com'),
@@ -169,16 +171,20 @@ const customizationRole = new iam.Role(this, 'CustomizationRole', {
 trainingBucket.grantRead(customizationRole);
 outputBucket.grantWrite(customizationRole);
 
-// Fine-tuning job:產出一個私有的客製模型
-new bedrock.CfnCustomModel /* 或用 CustomModelJob API 觸發 */ (this, 'CustomModel', {
-  modelName: 'support-tone-v3',
-  baseModelIdentifier: 'amazon.nova-lite-v1:0',   // 選一個可 fine-tune 的基礎模型
-  customizationType: 'FINE_TUNING',
-  roleArn: customizationRole.roleArn,
-  trainingDataConfig: { s3Uri: `${trainingBucket.s3UrlForObject('v3/train.jsonl')}` },
-  validationDataConfig: { validators: [{ s3Uri: trainingBucket.s3UrlForObject('v3/val.jsonl') }] },
-  outputDataConfig: { s3Uri: outputBucket.s3UrlForObject('models/support-tone-v3') },
-  hyperParameters: { epochCount: '2', learningRate: '0.00001', batchSize: '8' },
+// 客製化是一次性的 job,不是 CloudFormation 資源,所以放進 Step Functions 管線裡執行
+const fineTune = new tasks.BedrockCreateModelCustomizationJob(this, 'FineTune', {
+  integrationPattern: sfn.IntegrationPattern.RUN_JOB,   // 等 job 跑完才進評估關卡
+  // 可 fine-tune 的模型 ID 常帶 context 後綴,以 Bedrock 文件的清單為準
+  baseModel: bedrock.FoundationModel.fromFoundationModelId(
+    this, 'BaseModel', new bedrock.FoundationModelIdentifier('amazon.nova-lite-v1:0:300k')),
+  customizationType: tasks.CustomizationType.FINE_TUNING,
+  jobName: 'support-tone-v3-job',          // job 與模型名稱不可重複,實務上帶入執行 ID
+  customModelName: 'support-tone-v3',
+  role: customizationRole,
+  trainingData: { bucket: trainingBucket, path: 'v3/train.jsonl' },
+  validationData: [{ bucket: trainingBucket, path: 'v3/val.jsonl' }],
+  outputData: { bucket: outputBucket, path: 'models/support-tone-v3' },
+  hyperParameters: { epochCount: '2', learningRate: '0.00001' },   // 可用參數依基礎模型而異
 });
 ```
 

@@ -60,10 +60,11 @@ Bedrock 可以把**每一次模型呼叫的完整輸入輸出**記到 CloudWatch
 
 ```typescript
 // lib/observability.ts 片段:開啟 Bedrock 呼叫日誌
-import * as bedrock from 'aws-cdk-lib/aws-bedrock';
+import * as cr from 'aws-cdk-lib/custom-resources';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as iam from 'aws-cdk-lib/aws-iam';
+import { Stack } from 'aws-cdk-lib';
 
 const invocationLogGroup = new logs.LogGroup(this, 'BedrockInvocationLogs', {
   retention: logs.RetentionDays.THREE_MONTHS,
@@ -74,13 +75,49 @@ const loggingRole = new iam.Role(this, 'BedrockLoggingRole', {
   assumedBy: new iam.ServicePrincipal('bedrock.amazonaws.com'),
 });
 invocationLogGroup.grantWrite(loggingRole);
-invocationLogBucket.grantWrite(loggingRole);
+// S3 這條路徑不走 role,要用 bucket policy 直接授權 Bedrock 服務
+invocationLogBucket.addToResourcePolicy(new iam.PolicyStatement({
+  principals: [new iam.ServicePrincipal('bedrock.amazonaws.com')],
+  actions: ['s3:PutObject'],
+  resources: [invocationLogBucket.arnForObjects('AWSLogs/*')],
+  conditions: { StringEquals: { 'aws:SourceAccount': Stack.of(this).account } },
+}));
 
-// 帳號層級的 Bedrock logging 設定(每個帳號一份)
-new bedrock.CfnApplicationInferenceProfile; // (示意:實務上用 CfnModelInvocationLoggingConfiguration 或 API)
+// CloudFormation 沒有對應的資源型別,用 custom resource 直接呼叫 API(每個帳號、每個 region 一份)
+const enableLogging: cr.AwsSdkCall = {
+  service: 'Bedrock',
+  action: 'putModelInvocationLoggingConfiguration',
+  parameters: {
+    loggingConfig: {
+      cloudWatchConfig: {
+        logGroupName: invocationLogGroup.logGroupName,
+        roleArn: loggingRole.roleArn,
+      },
+      s3Config: { bucketName: invocationLogBucket.bucketName },
+      textDataDeliveryEnabled: true,
+    },
+  },
+  physicalResourceId: cr.PhysicalResourceId.of('bedrock-invocation-logging'),
+};
+const logging = new cr.AwsCustomResource(this, 'EnableBedrockLogging', {
+  onCreate: enableLogging,
+  onUpdate: enableLogging,
+  onDelete: { service: 'Bedrock', action: 'deleteModelInvocationLoggingConfiguration' },
+  policy: cr.AwsCustomResourcePolicy.fromStatements([
+    new iam.PolicyStatement({
+      actions: [
+        'bedrock:PutModelInvocationLoggingConfiguration',
+        'bedrock:DeleteModelInvocationLoggingConfiguration',
+      ],
+      resources: ['*'],
+    }),
+    new iam.PolicyStatement({ actions: ['iam:PassRole'], resources: [loggingRole.roleArn] }),
+  ]),
+});
+logging.node.addDependency(loggingRole);
 ```
 
-> Bedrock 的呼叫日誌是**帳號層級**設定(`PutModelInvocationLoggingConfiguration`),開一次全帳號生效。務必啟用——它同時滿足「除錯」「成本歸因」「合規審計」三個需求。注意 prompt/completion 可能含 PII,S3 桶要加密並限制存取。
+> Bedrock 的呼叫日誌是**帳號 + region 層級**設定(`PutModelInvocationLoggingConfiguration`),有用到的每個 region 都要各開一次。務必啟用——它同時滿足「除錯」「成本歸因」「合規審計」三個需求。注意 prompt/completion 可能含 PII,S3 桶要加密並限制存取。
 
 ### 2.3 自訂指標與儀表板
 
@@ -119,7 +156,7 @@ new cw.Metric({ namespace: 'AISystems/RAG', metricName: 'AnsweredWithoutCitation
   .addAlarmAction(new actions.SnsAction(alarmTopic));
 
 // 例:Bedrock 限流(429)升高告警
-new cw.Metric({ namespace: 'AWS/Bedrock', metricName: 'InvocationClientErrors', statistic: 'Sum' })
+new cw.Metric({ namespace: 'AWS/Bedrock', metricName: 'InvocationThrottles', statistic: 'Sum' })
   .createAlarm(this, 'ThrottleAlarm', {
     threshold: 50, evaluationPeriods: 1,
     comparisonOperator: cw.ComparisonOperator.GREATER_THAN_THRESHOLD,

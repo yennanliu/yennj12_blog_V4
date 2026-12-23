@@ -281,6 +281,7 @@ const agent = new bedrock.CfnAgent(this, 'SupportAgent', {
   agentName: 'support-ops-agent',
   agentResourceRoleArn: agentRole.roleArn,
   foundationModel: modelId,
+  autoPrepare: true,   // 部署後自動 prepare,alias 才有版本可指
   instruction: `你是客服維運助理。你可以查訂單、查公司政策、提交退款申請、草擬信件。
 規則:
 - 退款、發信等會影響客戶的動作,一律「提交申請」而非直接執行,並告知需人工核准。
@@ -307,6 +308,12 @@ const agent = new bedrock.CfnAgent(this, 'SupportAgent', {
     knowledgeBaseId: policyKnowledgeBaseId,
     description: '公司退款政策、客服 SOP、產品條款',
   }],
+});
+
+// InvokeAgent 要的是 alias,不是 agent 本身;把 attrAgentAliasId 注入 §4.5 的 AGENT_ALIAS_ID
+const agentAlias = new bedrock.CfnAgentAlias(this, 'SupportAgentProd', {
+  agentId: agent.attrAgentId,
+  agentAliasName: 'prod',
 });
 
 // 別忘了讓 Bedrock 有權呼叫這些 Lambda

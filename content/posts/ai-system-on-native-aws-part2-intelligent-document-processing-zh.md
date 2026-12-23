@@ -149,6 +149,13 @@ const docTable = new dynamodb.Table(this, 'DocTable', {
   pointInTimeRecovery: true,
 });
 
+// 暫存 Step Functions 的 task token,讓 Textract callback 能找回對應的執行
+const tokenTable = new dynamodb.Table(this, 'TaskTokenTable', {
+  partitionKey: { name: 'requestKey', type: dynamodb.AttributeType.STRING },
+  billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+  timeToLiveAttribute: 'expiresAt',
+});
+
 // Textract 完成通知用的 SNS topic
 const textractTopic = new sns.Topic(this, 'TextractDoneTopic');
 ```
@@ -157,13 +164,30 @@ const textractTopic = new sns.Topic(this, 'TextractDoneTopic');
 
 ```typescript
 // lib/lambda/start-textract/index.ts
+import { createHash } from 'node:crypto';
+import { DynamoDBClient, PutItemCommand } from '@aws-sdk/client-dynamodb';
 import { TextractClient, StartDocumentAnalysisCommand } from '@aws-sdk/client-textract';
 
 const textract = new TextractClient({});
+const ddb = new DynamoDBClient({});
 
 export const handler = async (event: any) => {
   // Step Functions 用 waitForTaskToken 呼叫時,會把 token 放進 payload
-  const { bucket, key, taskToken } = event;
+  const { bucket, key, etag, taskToken } = event;
+
+  // 同一份內容永遠得到同一個 key(64 個 hex 字元,符合 JobTag 與 ClientRequestToken 的格式限制)
+  const requestKey = createHash('sha256').update(`${bucket}/${key}/${etag}`).digest('hex');
+
+  // task token 太長,塞不進 JobTag,所以存進 DynamoDB。
+  // 一定要先存再啟動 job,否則小檔可能在 token 寫入前就完成。
+  await ddb.send(new PutItemCommand({
+    TableName: process.env.TOKEN_TABLE!,
+    Item: {
+      requestKey: { S: requestKey },
+      taskToken: { S: taskToken },
+      expiresAt: { N: String(Math.floor(Date.now() / 1000) + 86400) },   // TTL:1 天
+    },
+  }));
 
   const res = await textract.send(new StartDocumentAnalysisCommand({
     DocumentLocation: { S3Object: { Bucket: bucket, Name: key } },
@@ -172,31 +196,38 @@ export const handler = async (event: any) => {
       SNSTopicArn: process.env.TEXTRACT_TOPIC_ARN!,
       RoleArn: process.env.TEXTRACT_ROLE_ARN!,
     },
-    // 把 taskToken 藏在 JobTag,callback 時才拿得回來對應到這次執行
-    JobTag: Buffer.from(taskToken).toString('base64').slice(0, 64),
-    ClientRequestToken: key.replace(/[^a-zA-Z0-9-_]/g, '').slice(0, 64), // 冪等
+    JobTag: requestKey,               // 會原樣出現在完成通知裡,callback 用它查回 token
+    ClientRequestToken: requestKey,   // 冪等
   }));
 
   return { jobId: res.JobId };
 };
 ```
 
-> **冪等關鍵**:`ClientRequestToken` 用文件 key 當基礎,同一份文件重送時 Textract 不會重複計費開新 job。事件驅動系統一定會有重送(at-least-once),冪等不是加分項而是必需品。
+> **冪等關鍵**:`ClientRequestToken` 由 bucket、key 與 ETag 算出,同一份內容重送時 Textract 會回傳原本的 job,不會重複計費;檔案內容一改,ETag 不同,就會開新 job。要留意的是:如果重試發生在原 job **已完成之後**,Textract 不會再發一次通知,這次執行會等到逾時。production 應在啟動後查一次 job 狀態,已完成就直接回覆 token。事件驅動系統一定會有重送(at-least-once),冪等不是加分項而是必需品。
 
 Textract 完成後發 SNS,由 callback Lambda 取回完整結果,並通知 Step Functions 繼續:
 
 ```typescript
 // lib/lambda/textract-callback/index.ts
 import { TextractClient, GetDocumentAnalysisCommand } from '@aws-sdk/client-textract';
+import { DynamoDBClient, GetItemCommand } from '@aws-sdk/client-dynamodb';
 import { SFNClient, SendTaskSuccessCommand, SendTaskFailureCommand } from '@aws-sdk/client-sfn';
 
 const textract = new TextractClient({});
+const ddb = new DynamoDBClient({});
 const sfn = new SFNClient({});
 
 export const handler = async (event: any) => {
   const msg = JSON.parse(event.Records[0].Sns.Message);
-  const { JobId, Status } = msg;
-  const taskToken = /* 依 JobTag / 自建映射還原 taskToken */ await resolveToken(JobId);
+  const { JobId, JobTag, Status } = msg;
+  const { Item } = await ddb.send(new GetItemCommand({
+    TableName: process.env.TOKEN_TABLE!,
+    Key: { requestKey: { S: JobTag } },
+    ConsistentRead: true,
+  }));
+  const taskToken = Item?.taskToken?.S;
+  if (!taskToken) throw new Error(`找不到 task token:${JobTag}`);
 
   if (Status !== 'SUCCEEDED') {
     await sfn.send(new SendTaskFailureCommand({ taskToken, error: 'TextractFailed' }));
@@ -278,6 +309,7 @@ const textract = new tasks.LambdaInvoke(this, 'StartTextract', {
   payload: sfn.TaskInput.fromObject({
     bucket: sfn.JsonPath.stringAt('$.bucket'),
     key: sfn.JsonPath.stringAt('$.key'),
+    etag: sfn.JsonPath.stringAt('$.etag'),   // classify 要把 bucket / key / etag 原樣帶出
     taskToken: sfn.JsonPath.taskToken,
   }),
   timeout: Duration.hours(1),
@@ -327,7 +359,14 @@ new events.Rule(this, 'OnUpload', {
     detailType: ['Object Created'],
     detail: { bucket: { name: [rawBucket.bucketName] } },
   },
-  targets: [new targets.SfnStateMachine(stateMachine)],
+  targets: [new targets.SfnStateMachine(stateMachine, {
+    // 原始事件的欄位藏在 $.detail 底下,先攤平成狀態機要的輸入
+    input: events.RuleTargetInput.fromObject({
+      bucket: events.EventField.fromPath('$.detail.bucket.name'),
+      key: events.EventField.fromPath('$.detail.object.key'),
+      etag: events.EventField.fromPath('$.detail.object.etag'),
+    }),
+  })],
 });
 ```
 
