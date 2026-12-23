@@ -86,7 +86,7 @@
 <meta property="og:type" content="{{ if .IsPage }}article{{ else }}website{{ end }}">
 <meta property="og:url" content="{{ .Permalink }}">
 <meta property="og:site_name" content="{{ .Site.Title }}">
-<meta property="og:locale" content="{{ .Site.Params.ogLocale | default "en_US" }}">
+<meta property="og:locale" content="{{ cond (eq (partial "page-lang.html" .) "en") "en_US" "zh_TW" }}">
 <meta property="og:image" content="{{ $imageURL }}">
 <meta property="og:image:secure_url" content="{{ $imageURL }}">
 <meta property="og:image:alt" content="{{ $imageAlt }}">
