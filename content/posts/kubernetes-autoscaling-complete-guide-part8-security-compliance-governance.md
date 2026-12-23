@@ -7,7 +7,7 @@ authors: ["yen"]
 categories: ["all", "engineering", "infrastructure"]
 tags: ["Kubernetes", "Security", "RBAC", "Compliance", "Governance", "Multi-tenancy", "OPA", "DevOps"]
 description: "Keep autoscaling from becoming a cost or security hole: RBAC scopes, OPA Gatekeeper limits on maxReplicas, multi-tenant quotas, compliance and audit logs."
-readTime: "30 min"
+readTime: "24 min"
 series: ["kubernetes-autoscaling-complete-guide"]
 ---
 
@@ -23,41 +23,41 @@ This is **Part 8** (Final) of the Kubernetes Autoscaling Complete Guide series:
 - **[Part 4: Monitoring, Alerting & Threshold Tuning](/posts/kubernetes-autoscaling-complete-guide-part4-monitoring-alerting/)** - Production observability
 - **[Part 5: VPA & Resource Optimization](/posts/kubernetes-autoscaling-complete-guide-part5-vpa-resource-optimization/)** - Right-sizing strategies
 - **[Part 6: Advanced Autoscaling Patterns](/posts/kubernetes-autoscaling-complete-guide-part6-advanced-patterns/)** - Complex architectures
-- **[Part 7: Production Troubleshooting & War Stories](/posts/kubernetes-autoscaling-complete-guide-part7-troubleshooting-war-stories/)** - Real-world incidents
+- **[Part 7: Production Troubleshooting & War Stories](/posts/kubernetes-autoscaling-complete-guide-part7-troubleshooting-war-stories/)** - Composite failure scenarios
 - **Part 8 (This Post)**: Security, Compliance & Governance - Enterprise-grade security
 
 ---
 
-Autoscaling without proper security and governance is a vulnerability multiplier. A misconfigured HPA can scale to thousands of pods, exhausting budgets. Unauthorized VPA modifications can crash production. This final guide establishes enterprise-grade security, compliance frameworks, and governance for Kubernetes autoscaling.
+Autoscaling without proper security and governance is a vulnerability multiplier. A misconfigured HPA can scale to thousands of pods, exhausting budgets. Unauthorized VPA modifications can crash production. This final part covers RBAC, admission policies, tenant isolation, compliance controls and audit queries for the EKS cluster built in Part 3.
 
 ## The Security Challenge
 
 ```
 ┌────────────────────────────────────────────────────────────────┐
-│           AUTOSCALING SECURITY ATTACK SURFACE                  │
-│                                                                 │
+│              AUTOSCALING SECURITY ATTACK SURFACE               │
+│                                                                │
 │  ┌──────────────────────────────────────────────────────────┐  │
-│  │  THREATS                                                  │  │
-│  │                                                            │  │
-│  │  1. Unauthorized Scaling                                  │  │
-│  │     • Developer scales production to 1000 pods           │  │
-│  │     • Cost: $50,000/month unexpected                     │  │
-│  │                                                            │  │
+│  │  THREATS                                                 │  │
+│  │                                                          │  │
+│  │  1. Unauthorized Scaling                                 │  │
+│  │     • Developer raises production maxReplicas to 1000    │  │
+│  │     • The node bill grows with it                        │  │
+│  │                                                          │  │
 │  │  2. Resource Exhaustion Attack                           │  │
 │  │     • Malicious HPA maxReplicas: 10000                   │  │
 │  │     • Cluster overwhelmed, legitimate workloads starve   │  │
-│  │                                                            │  │
-│  │  3. Privilege Escalation via VPA                         │  │
-│  │     • VPA grants excessive CPU/memory                    │  │
-│  │     • Pod escapes resource limits                         │  │
-│  │                                                            │  │
+│  │                                                          │  │
+│  │  3. Resource Limits Changed via VPA                      │  │
+│  │     • VPA raises requests and limits after review        │  │
+│  │     • Without maxAllowed there is no ceiling             │  │
+│  │                                                          │  │
 │  │  4. Compliance Violations                                │  │
-│  │     • PCI workload auto-scales to non-compliant zone     │  │
+│  │     • PCI workload scales onto out-of-scope nodes        │  │
 │  │     • Audit logs missing autoscaling decisions           │  │
-│  │                                                            │  │
-│  │  5. Data Exposure                                         │  │
-│  │     • Autoscaled pod in wrong namespace                  │  │
-│  │     • Sensitive data accessed by unauthorized pod        │  │
+│  │                                                          │  │
+│  │  5. Data Exposure                                        │  │
+│  │     • Every scaled pod carries the same ServiceAccount   │  │
+│  │     • Every new node carries the same instance role      │  │
 │  └──────────────────────────────────────────────────────────┘  │
 └────────────────────────────────────────────────────────────────┘
 ```
@@ -74,7 +74,7 @@ Autoscaling without proper security and governance is a vulnerability multiplier
 │       ↓                                                     │
 │  Platform Team (manage autoscaling infrastructure)         │
 │       ↓                                                     │
-│  SRE Team (view & modify autoscaling in all namespaces)    │
+│  SRE Team (modify HPAs, view VPA/KEDA, all namespaces)     │
 │       ↓                                                     │
 │  Team Lead (modify autoscaling in team namespace)          │
 │       ↓                                                     │
@@ -88,7 +88,7 @@ Autoscaling without proper security and governance is a vulnerability multiplier
 
 #### 1. Cluster Admin (Full Control)
 
-> **Caveat:** the `aggregate-to-admin` label folds this ClusterRole into the built-in `admin` role, so every namespace admin inherits cluster-wide `*` on Karpenter NodePools and NodeClaims. Drop the label and bind the role explicitly to the platform team instead.
+Bind this role explicitly. Do not add an `aggregate-to-admin` label: that would fold cluster-wide `*` on NodePools into the built-in `admin` role that namespace admins hold.
 
 ```yaml
 # Cluster-wide autoscaling admin
@@ -97,8 +97,6 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: autoscaling-admin
-  labels:
-    rbac.authorization.k8s.io/aggregate-to-admin: "true"
 rules:
 # HPA permissions
 - apiGroups: ["autoscaling"]
@@ -151,7 +149,7 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
 ```
 
-#### 2. SRE Team (View + Modify in All Namespaces)
+#### 2. SRE Team (Modify HPAs, View the Rest)
 
 ```yaml
 ---
@@ -301,45 +299,17 @@ roleRef:
 
 ```yaml
 ---
-# Minimal permissions for application pod
+# The application never calls the Kubernetes API, so it gets no token and no Role.
+# Applications should NOT modify their own autoscaling
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: my-app
   namespace: production
-automountServiceAccountToken: true
-
----
-# No autoscaling permissions by default
-# Applications should NOT modify their own autoscaling
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: my-app-role
-  namespace: production
-rules:
-# Only allow reading own pod info
-- apiGroups: [""]
-  resources: ["pods"]
-  verbs: ["get", "list"]
-  # Restrict to own pod
-  resourceNames: [] # Enforced by admission controller
-
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: my-app-binding
-  namespace: production
-subjects:
-- kind: ServiceAccount
-  name: my-app
-  namespace: production
-roleRef:
-  kind: Role
-  name: my-app-role
-  apiGroup: rbac.authorization.k8s.io
+automountServiceAccountToken: false
 ```
+
+If an application does need the API, give it its own Role. RBAC cannot express "only its own pod": a Role that allows `get` and `list` on `pods` covers every pod in the namespace.
 
 ### Special Use Case: CI/CD Pipeline
 
@@ -396,7 +366,7 @@ roleRef:
 
 ```bash
 # Install Gatekeeper
-kubectl apply -f https://raw.githubusercontent.com/open-policy-agent/gatekeeper/release-3.14/deploy/gatekeeper.yaml
+kubectl apply -f https://raw.githubusercontent.com/open-policy-agent/gatekeeper/release-3.20/deploy/gatekeeper.yaml
 
 # Verify installation
 kubectl get pods -n gatekeeper-system
@@ -431,9 +401,6 @@ spec:
             maxReplicas:
               type: integer
               description: "Maximum allowed maxReplicas"
-            maxReplicasPerNamespace:
-              type: integer
-              description: "Maximum total replicas across all HPAs in namespace"
 
   targets:
     - target: admission.k8s.gatekeeper.sh
@@ -462,8 +429,8 @@ spec:
           input.review.kind.kind == "HorizontalPodAutoscaler"
           hpa := input.review.object.spec
 
-          # Check ratio
-          ratio := hpa.maxReplicas / hpa.minReplicas
+          # Check ratio (minReplicas can be 0 with the HPAScaleToZero feature gate)
+          ratio := hpa.maxReplicas / max([hpa.minReplicas, 1])
           ratio > 10
           msg := sprintf("HPA maxReplicas/minReplicas ratio (%v) exceeds 10x", [ratio])
         }
@@ -488,7 +455,6 @@ spec:
   parameters:
     minReplicas: 2      # At least 2 replicas
     maxReplicas: 100    # Max 100 replicas
-    maxReplicasPerNamespace: 500  # Total across all HPAs
 
 ---
 # More permissive for staging
@@ -507,6 +473,8 @@ spec:
     minReplicas: 1
     maxReplicas: 50
 ```
+
+This checks one HPA at a time. The total for a namespace is capped by the `pods` quota in Policy 4.
 
 ### Policy 2: Enforce VPA Resource Boundaries
 
@@ -534,59 +502,36 @@ spec:
       rego: |
         package k8svparesourcelimits
 
-        import future.keywords.in
+        # A VPA without maxAllowed has no ceiling at all
+        violation[{"msg": msg}] {
+          vpa := input.review.object.spec
+          not has_max_allowed(vpa)
+          msg := "VPA must set resourcePolicy.containerPolicies[].maxAllowed"
+        }
 
         violation[{"msg": msg}] {
-          input.review.kind.kind == "VerticalPodAutoscaler"
           vpa := input.review.object.spec
-
-          # Check each container policy
           container := vpa.resourcePolicy.containerPolicies[_]
 
-          # Parse CPU limits
-          maxCpu := parse_cpu(container.maxAllowed.cpu)
-          allowedMaxCpu := parse_cpu(input.parameters.maxCpu)
-
-          maxCpu > allowedMaxCpu
+          to_number_of(container.maxAllowed.cpu) > to_number_of(input.parameters.maxCpu)
           msg := sprintf("VPA maxAllowed CPU (%v) exceeds limit (%v)", [container.maxAllowed.cpu, input.parameters.maxCpu])
         }
 
         violation[{"msg": msg}] {
-          input.review.kind.kind == "VerticalPodAutoscaler"
           vpa := input.review.object.spec
-
           container := vpa.resourcePolicy.containerPolicies[_]
 
-          # Parse memory limits
-          maxMemory := parse_memory(container.maxAllowed.memory)
-          allowedMaxMemory := parse_memory(input.parameters.maxMemory)
-
-          maxMemory > allowedMaxMemory
+          to_number_of(container.maxAllowed.memory) > to_number_of(input.parameters.maxMemory)
           msg := sprintf("VPA maxAllowed memory (%v) exceeds limit (%v)", [container.maxAllowed.memory, input.parameters.maxMemory])
         }
 
-        # Helper functions
-        parse_cpu(cpu) = value {
-          # Convert CPU to millicores
-          endswith(cpu, "m")
-          value := to_number(trim_suffix(cpu, "m"))
+        has_max_allowed(vpa) {
+          vpa.resourcePolicy.containerPolicies[_].maxAllowed
         }
 
-        parse_cpu(cpu) = value {
-          # Cores to millicores
-          not endswith(cpu, "m")
-          value := to_number(cpu) * 1000
-        }
-
-        parse_memory(mem) = value {
-          # Convert memory to bytes
-          endswith(mem, "Gi")
-          value := to_number(trim_suffix(mem, "Gi")) * 1024 * 1024 * 1024
-        }
-
-        parse_memory(mem) = value {
-          endswith(mem, "Mi")
-          value := to_number(trim_suffix(mem, "Mi")) * 1024 * 1024
+        # units.parse understands Kubernetes quantities: "500m", "2", "64Gi", "1G"
+        to_number_of(quantity) = value {
+          value := units.parse(sprintf("%v", [quantity]))
         }
 
 ---
@@ -602,14 +547,31 @@ spec:
         kinds: ["VerticalPodAutoscaler"]
   parameters:
     maxCpu: "16"      # Max 16 cores
-    maxMemory: "64Gi" # Max 64GB
+    maxMemory: "64Gi" # Max 64 GiB
 ```
 
 ### Policy 3: Require Resource Requests for HPA
 
-> **Caveat:** the Rego below is "simplified" to the point of being wrong — it never looks up the target workload, so it denies **every** HPA that uses a CPU metric. A real version needs `data.inventory` (Gatekeeper sync) to read the Deployment's container requests before deciding.
+An admission request contains only the HPA. To see the workload it targets, the policy reads Gatekeeper's inventory, so Deployments and StatefulSets must be synced first. If the HPA is created before its workload, admission lets it through and Gatekeeper's periodic audit reports it.
 
 ```yaml
+# Copy these kinds into data.inventory
+apiVersion: config.gatekeeper.sh/v1alpha1
+kind: Config
+metadata:
+  name: config
+  namespace: gatekeeper-system
+spec:
+  sync:
+    syncOnly:
+      - group: "apps"
+        version: "v1"
+        kind: "Deployment"
+      - group: "apps"
+        version: "v1"
+        kind: "StatefulSet"
+
+---
 apiVersion: templates.gatekeeper.sh/v1
 kind: ConstraintTemplate
 metadata:
@@ -626,20 +588,27 @@ spec:
         package k8shparequiresresourcerequests
 
         violation[{"msg": msg}] {
-          input.review.kind.kind == "HorizontalPodAutoscaler"
           hpa := input.review.object
 
-          # Get target deployment
-          targetRef := hpa.spec.scaleTargetRef
+          # Only CPU utilization targets need a request to divide by
+          metric := hpa.spec.metrics[_]
+          metric.type == "Resource"
+          metric.resource.name == "cpu"
+          metric.resource.target.type == "Utilization"
 
-          # Check if CPU metric is used
-          some i
-          hpa.spec.metrics[i].type == "Resource"
-          hpa.spec.metrics[i].resource.name == "cpu"
+          # Look up the target workload
+          ref := hpa.spec.scaleTargetRef
+          workload := data.inventory.namespace[input.review.namespace][ref.apiVersion][ref.kind][ref.name]
+          container := workload.spec.template.spec.containers[_]
+          not has_cpu(container)
 
-          # Get the target deployment (this is simplified)
-          msg := "HPA using CPU metric requires target workload to have CPU resource requests defined"
+          msg := sprintf("HPA %v scales on CPU utilization, but container %v in %v/%v has no CPU request", [hpa.metadata.name, container.name, ref.kind, ref.name])
         }
+
+        has_cpu(container) { container.resources.requests.cpu }
+
+        # A limit without a request is used as the request
+        has_cpu(container) { container.resources.limits.cpu }
 
 ---
 apiVersion: constraints.gatekeeper.sh/v1beta1
@@ -687,7 +656,13 @@ metadata:
   namespace: team-a
 spec:
   limits:
-  - max:
+  - default:           # Limit for containers that set none. Without it, "max" becomes the default
+      cpu: "1"
+      memory: "1Gi"
+    defaultRequest:
+      cpu: "250m"
+      memory: "256Mi"
+    max:
       cpu: "8"
       memory: "16Gi"
     min:
@@ -716,19 +691,46 @@ metadata:
     tenant: tenant-a
     environment: production
     compliance: pci-dss
+    # Pod Security Standards
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
 
 ---
-# Network Policy: isolate namespace
+# Network Policy: isolate namespace. On EKS, enable network policy support in the
+# VPC CNI add-on first; without it these objects are accepted but do nothing
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: deny-all-ingress
+  name: default-deny-all
   namespace: tenant-a
 spec:
   podSelector: {}
   policyTypes:
   - Ingress
   - Egress
+
+---
+# Denying all egress also blocks DNS, so allow it explicitly
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: tenant-a
+spec:
+  podSelector: {}
+  policyTypes:
+  - Egress
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+    ports:
+    - protocol: UDP
+      port: 53
+    - protocol: TCP
+      port: 53
 
 ---
 # ResourceQuota per tenant
@@ -745,39 +747,12 @@ spec:
     limits.memory: "200Gi"
     pods: "500"
     count/horizontalpodautoscalers.autoscaling: "20"
-
----
-# PodSecurityStandard
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: tenant-a
-  labels:
-    pod-security.kubernetes.io/enforce: restricted
-    pod-security.kubernetes.io/audit: restricted
-    pod-security.kubernetes.io/warn: restricted
 ```
 
 ### Pattern 2: Node Isolation
 
 ```yaml
-# Dedicated node pool for tenant
----
-apiVersion: v1
-kind: Node
-metadata:
-  name: node-tenant-a-1
-  labels:
-    tenant: tenant-a
-    node-pool: tenant-a-dedicated
-  spec:
-    taints:
-    - key: tenant
-      value: tenant-a
-      effect: NoSchedule
-
----
-# Karpenter NodePool for tenant
+# Karpenter NodePool for tenant: its nodes get the label and the taint
 apiVersion: karpenter.sh/v1
 kind: NodePool
 metadata:
@@ -789,9 +764,9 @@ spec:
         tenant: tenant-a
     spec:
       requirements:
-      - key: tenant
+      - key: karpenter.sh/capacity-type
         operator: In
-        values: ["tenant-a"]
+        values: ["on-demand"]
 
       taints:
       - key: tenant
@@ -815,8 +790,15 @@ metadata:
   name: tenant-a-app
   namespace: tenant-a
 spec:
+  selector:
+    matchLabels:
+      app: tenant-a-app
   template:
+    metadata:
+      labels:
+        app: tenant-a-app
     spec:
+      # containers omitted
       # Force scheduling on tenant nodes
       nodeSelector:
         tenant: tenant-a
@@ -838,71 +820,20 @@ spec:
             topologyKey: kubernetes.io/hostname
 ```
 
-### Pattern 3: Hierarchical Namespaces (HNC)
+The toleration only lets tenant-a pods onto these nodes. Nothing here stops another namespace from adding the same toleration, so pair it with an admission policy that restricts who may use it.
 
-```yaml
-# Install Hierarchical Namespace Controller
----
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: organization-a
+### Shared Policy Across a Tenant's Namespaces
 
----
-# Parent namespace with autoscaling policies
-apiVersion: hnc.x-k8s.io/v1alpha2
-kind: HierarchyConfiguration
-metadata:
-  name: hierarchy
-  namespace: organization-a
-spec:
-  parent: ""  # Root namespace
-
----
-# Child namespace inherits policies
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: org-a-team-1
-  labels:
-    organization: organization-a
-
----
-apiVersion: hnc.x-k8s.io/v1alpha2
-kind: HierarchyConfiguration
-metadata:
-  name: hierarchy
-  namespace: org-a-team-1
-spec:
-  parent: organization-a
-
----
-# RoleBinding in parent propagates to children
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: org-a-autoscaling-policy
-  namespace: organization-a
-  labels:
-    hnc.x-k8s.io/propagate: "true"  # Propagate to children
-subjects:
-- kind: Group
-  name: org-a-admins
-  apiGroup: rbac.authorization.k8s.io
-roleRef:
-  kind: Role
-  name: autoscaling-manager
-  apiGroup: rbac.authorization.k8s.io
-```
+The Hierarchical Namespace Controller (HNC) used to propagate RoleBindings from a parent namespace to its children, but the project is archived. Keep the shared RoleBindings, quotas and network policies in a Kustomize base or Helm chart, and let GitOps apply it to each of the tenant's namespaces.
 
 ## Part 4: Compliance Frameworks
 
 ### PCI-DSS Compliance
 
-**Requirements for Autoscaling:**
+These manifests support a few PCI DSS requirements. They do not make a cluster compliant on their own; confirm scope and controls with your assessor.
 
 ```yaml
-# 1. Requirement 2.2: Secure configurations
+# 1. Requirement 2.2: Secure configurations. The replica rule is an internal policy, not a PCI DSS requirement
 ---
 apiVersion: templates.gatekeeper.sh/v1
 kind: ConstraintTemplate
@@ -923,53 +854,37 @@ spec:
           input.review.kind.kind == "HorizontalPodAutoscaler"
           hpa := input.review.object
 
-          # Check if in PCI namespace
-          input.review.namespace == "pci-workloads"
-
-          # Ensure minimum 2 replicas (high availability)
+          # Internal policy: at least 2 replicas
           hpa.spec.minReplicas < 2
-          msg := "PCI-DSS: minReplicas must be at least 2 for high availability"
+          msg := "pci-workloads policy: minReplicas must be at least 2"
         }
 
         violation[{"msg": msg}] {
           input.review.kind.kind == "Deployment"
           deployment := input.review.object
 
-          # PCI workloads must be in specific zones
-          input.review.namespace == "pci-workloads"
-
-          not deployment.spec.template.spec.nodeSelector["compliance-zone"]
-          msg := "PCI-DSS: Workloads must run in compliance-certified zones"
+          # Keep cardholder-data workloads on the nodes that are in PCI scope
+          not deployment.spec.template.spec.nodeSelector["compliance-zone"] == "certified"
+          msg := "PCI-DSS: Workloads must set nodeSelector compliance-zone=certified"
         }
 
 ---
-# 2. Requirement 10: Audit logging
-apiVersion: audit.k8s.io/v1
-kind: Policy
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: PciDssAutoscalingSecurity
 metadata:
-  name: autoscaling-audit-policy
-rules:
-# Log all autoscaling changes
-- level: RequestResponse
-  omitStages:
-  - RequestReceived
-  resources:
-  - group: "autoscaling"
-    resources: ["horizontalpodautoscalers"]
-  - group: "autoscaling.k8s.io"
-    resources: ["verticalpodautoscalers"]
-  - group: "keda.sh"
-    resources: ["scaledobjects", "scaledjobs"]
-
-# Log all scaling events
-- level: Metadata
-  resources:
-  - group: ""
-    resources: ["events"]
-  namespaces: ["pci-workloads"]
+  name: pci-autoscaling-security
+spec:
+  match:
+    kinds:
+      - apiGroups: ["autoscaling"]
+        kinds: ["HorizontalPodAutoscaler"]
+      - apiGroups: ["apps"]
+        kinds: ["Deployment"]
+    namespaces:
+      - pci-workloads
 
 ---
-# 3. Requirement 7: Access control
+# 2. Requirement 7: Access control
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -987,7 +902,7 @@ rules:
   verbs: ["get", "list", "watch"]
 
 ---
-# 4. PCI-compliant namespace
+# 3. Namespace for PCI workloads
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -995,13 +910,14 @@ metadata:
   labels:
     compliance: pci-dss
     security-level: high
-    audit: enabled
 ```
+
+Requirement 10 (logging) is covered by the EKS audit log; see Part 5 below.
 
 ### HIPAA Compliance
 
 ```yaml
-# HIPAA-compliant autoscaling
+# Autoscaling controls for workloads that handle PHI
 ---
 # 1. Encryption in transit and at rest
 apiVersion: v1
@@ -1012,7 +928,7 @@ metadata:
     compliance: hipaa
     encryption: required
   annotations:
-    # Enforce mTLS via service mesh
+    # mTLS between meshed pods. Does nothing unless Linkerd is installed
     linkerd.io/inject: enabled
 
 ---
@@ -1044,6 +960,12 @@ spec:
   amiSelectorTerms:
   - alias: al2023@latest
   role: KarpenterNodeRole-hipaa
+  subnetSelectorTerms:
+  - tags:
+      karpenter.sh/discovery: hpa-demo-cluster
+  securityGroupSelectorTerms:
+  - tags:
+      karpenter.sh/discovery: hpa-demo-cluster
 
   blockDeviceMappings:
   - deviceName: /dev/xvda
@@ -1051,16 +973,12 @@ spec:
       volumeSize: 100Gi
       volumeType: gp3
       encrypted: true      # HIPAA: Encryption at rest
-      kmsKeyID: "arn:aws:kms:us-east-1:123456789:key/abcd-1234"
+      kmsKeyID: "arn:aws:kms:us-west-2:111122223333:key/<key-id>"
       deleteOnTermination: true
 
   metadataOptions:
-    httpTokens: required  # HIPAA: Secure metadata access
-
-  userData: |
-    #!/bin/bash
-    # HIPAA: Audit logging
-    auditctl -w /etc/kubernetes -p wa -k kubernetes_config
+    httpTokens: required  # IMDSv2 only
+    httpPutResponseHopLimit: 1  # Pods cannot reach the node role's credentials
 
 ---
 # 3. HPA policy for HIPAA workloads
@@ -1076,11 +994,11 @@ spec:
     namespaces:
       - hipaa-workloads
   parameters:
-    minReplicas: 3      # HIPAA: High availability
+    minReplicas: 3      # Internal availability policy, not a HIPAA rule
     maxReplicas: 50
 
 ---
-# 4. Data residency constraint
+# 4. Data residency. HIPAA sets no location rule; contracts or state law may
 apiVersion: templates.gatekeeper.sh/v1
 kind: ConstraintTemplate
 metadata:
@@ -1090,6 +1008,14 @@ spec:
     spec:
       names:
         kind: HipaaDataResidency
+      validation:
+        openAPIV3Schema:
+          type: object
+          properties:
+            allowedRegions:
+              type: array
+              items:
+                type: string
 
   targets:
     - target: admission.k8s.gatekeeper.sh
@@ -1097,13 +1023,14 @@ spec:
         package hipaadataresidency
 
         violation[{"msg": msg}] {
-          input.review.kind.kind in ["Deployment", "StatefulSet"]
-          input.review.namespace == "hipaa-workloads"
+          # The namespace and kinds are selected by the constraint below
+          not region_allowed
+          msg := sprintf("Workloads must set nodeSelector topology.kubernetes.io/region to one of %v", [input.parameters.allowedRegions])
+        }
 
-          # Must specify allowed regions
-          not input.review.object.spec.template.spec.nodeSelector["topology.kubernetes.io/region"]
-
-          msg := "HIPAA: Workloads must specify allowed regions for data residency"
+        region_allowed {
+          region := input.review.object.spec.template.spec.nodeSelector["topology.kubernetes.io/region"]
+          region == input.parameters.allowedRegions[_]
         }
 
 ---
@@ -1118,619 +1045,356 @@ spec:
         kinds: ["Deployment", "StatefulSet"]
     namespaces:
       - hipaa-workloads
+  parameters:
+    allowedRegions: ["us-west-2"]
 ```
 
 ### SOC 2 Compliance
 
+SOC 2 asks for evidence that changes are reviewed, logged and monitored. For autoscaling that means:
+
+- **Change management and separation of duties:** autoscaling manifests live in Git, where branch protection enforces peer review and team-lead approval. People get the read-only roles from Part 1; only the `cicd-deployer` ServiceAccount writes. RBAC has no "approve" verb, so approval cannot be modelled inside the cluster.
+- **Audit logging:** the EKS audit log in CloudWatch, plus the alarm on unapproved changes (Part 5 below).
+- **Monitoring:** an alert on unusual scaling activity:
+
 ```yaml
-# SOC 2 compliance for autoscaling
----
-# 1. Change management process
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: autoscaling-change-policy
-  namespace: compliance
-data:
-  policy.yaml: |
-    # All autoscaling changes require:
-    # 1. Peer review (enforced by Git)
-    # 2. Approval from team lead
-    # 3. Testing in staging
-    # 4. Audit log entry
-
----
-# 2. Audit logging to external system
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: audit-webhook-config
-  namespace: kube-system
-data:
-  webhook.yaml: |
-    apiVersion: v1
-    kind: Config
-    clusters:
-    - name: audit-sink
-      cluster:
-        server: https://audit-collector.example.com/k8s-audit
-        certificate-authority: /etc/audit/ca.crt
-    users:
-    - name: audit-sink
-      user:
-        client-certificate: /etc/audit/client.crt
-        client-key: /etc/audit/client.key
-    contexts:
-    - context:
-        cluster: audit-sink
-        user: audit-sink
-      name: default-context
-    current-context: default-context
-
----
-# 3. Monitoring and alerting
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
   name: soc2-autoscaling-compliance
   namespace: monitoring
+  labels:
+    release: prometheus  # Must match Prometheus release name
 spec:
   groups:
   - name: soc2-compliance
     interval: 1m
     rules:
-    # Alert on unauthorized changes
-    - alert: UnauthorizedAutoscalingChange
-      expr: |
-        increase(apiserver_audit_event_total{
-          verb="create|update|delete",
-          objectRef_resource=~"horizontalpodautoscalers|verticalpodautoscalers",
-          user_username!~"system:.*|approved-users"
-        }[5m]) > 0
-      labels:
-        severity: critical
-        compliance: soc2
-      annotations:
-        summary: "Unauthorized autoscaling modification detected"
-        description: "User {{ $labels.user_username }} modified autoscaling without authorization"
-
     # Alert on excessive scaling
     - alert: ExcessiveScaling
       expr: |
-        rate(kube_horizontalpodautoscaler_status_current_replicas[5m]) > 2
-      for: 10m
+        changes(kube_horizontalpodautoscaler_status_current_replicas[15m]) > 6
       labels:
         severity: warning
         compliance: soc2
       annotations:
         summary: "Excessive autoscaling activity detected"
-
----
-# 4. Separation of duties
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: autoscaling-approver
-rules:
-# Approvers can only approve, not create
-- apiGroups: ["autoscaling"]
-  resources: ["horizontalpodautoscalers"]
-  verbs: ["get", "list", "watch"]
-
-- apiGroups: ["autoscaling"]
-  resources: ["horizontalpodautoscalers/status"]
-  verbs: ["update", "patch"]
 ```
 
 ## Part 5: Audit Logging and Forensics
 
-### Comprehensive Audit Policy
+### What EKS Records
 
-> **EKS caveat:** on EKS the control plane is managed — you cannot install an `audit.k8s.io` Policy, there is no `kube-apiserver` pod to `kubectl logs`, and no audit file on worker nodes. Audit logs go to CloudWatch Logs (the `audit` log type Part 3 enabled) and are queried with Logs Insights. The Policy, the Fluentd file tail and the `kubectl logs -l component=kube-apiserver` commands in this part apply to self-managed (kubeadm/kops) clusters only.
+On EKS, AWS runs the control plane. You cannot install an `audit.k8s.io` Policy, there is no `kube-apiserver` pod to read logs from, and nodes hold no audit file. Part 3 enabled the `audit` log type, which sends the audit log to CloudWatch Logs, in the group `/aws/eks/hpa-demo-cluster/cluster` under streams named `kube-apiserver-audit-*`.
 
-```yaml
-apiVersion: audit.k8s.io/v1
-kind: Policy
-metadata:
-  name: comprehensive-audit-policy
-rules:
-# 1. Log all autoscaling object changes
-- level: RequestResponse
-  omitStages:
-  - RequestReceived
-  resources:
-  - group: "autoscaling"
-    resources: ["horizontalpodautoscalers"]
-  - group: "autoscaling.k8s.io"
-    resources: ["verticalpodautoscalers"]
-  - group: "keda.sh"
-    resources: ["scaledobjects", "scaledjobs", "triggerauthentications"]
-  - group: "karpenter.sh"
-    resources: ["nodepools", "nodeclaims"]
+AWS fixes the audit policy. The version published in the EKS best-practices guide records:
 
-# 2. Log scaling events
-- level: Metadata
-  resources:
-  - group: ""
-    resources: ["events"]
-  namespaceSelector:
-    matchNames:
-    - production
-    - staging
+| Objects | Level for writes | What you get |
+|---|---|---|
+| HPAs, Deployments, RBAC (built-in APIs) | `RequestResponse` | Who, when, and the full object |
+| VPAs, KEDA ScaledObjects, Karpenter NodePools (custom resources) | `Metadata` | Who and when, but **not** the new values |
 
-# 3. Log deployment changes (related to autoscaling)
-- level: Request
-  verbs: ["update", "patch"]
-  resources:
-  - group: "apps"
-    resources: ["deployments", "statefulsets"]
-  namespaces: ["production"]
+For the new values of a custom resource, use the Git history or the Gatekeeper audit.
 
-# 4. Log node changes (cluster autoscaling)
-- level: Metadata
-  resources:
-  - group: ""
-    resources: ["nodes"]
+### Retention, Export and Alerting
 
-# 5. Log ConfigMap changes (autoscaler configs)
-- level: RequestResponse
-  resources:
-  - group: ""
-    resources: ["configmaps"]
-  namespaces: ["kube-system"]
-  resourceNames:
-  - cluster-autoscaler-status
-  - karpenter-global-settings
+```bash
+#!/bin/bash
+# audit-setup.sh
+LOG_GROUP=/aws/eks/hpa-demo-cluster/cluster
 
-# 6. Log RBAC changes for autoscaling
-- level: RequestResponse
-  verbs: ["create", "update", "patch", "delete"]
-  resources:
-  - group: "rbac.authorization.k8s.io"
-    resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
-  omitManagedFields: true
+# 1. Retention. PCI DSS 10.5.1 asks for 12 months, with 3 months immediately available.
+#    Other frameworks differ, so agree the period with your auditor
+aws logs put-retention-policy --log-group-name $LOG_GROUP --retention-in-days 400
 
-# 7. Exclude noisy read-only operations
-- level: None
-  verbs: ["get", "list", "watch"]
-  resources:
-  - group: ""
-    resources: ["pods", "services"]
+# 2. Copy audit events to S3 or a SIEM through Firehose (stream and role must exist)
+aws logs put-subscription-filter --log-group-name $LOG_GROUP \
+  --filter-name autoscaling-audit-export \
+  --filter-pattern '{ $.kind = "Event" && $.objectRef.resource = "*" }' \
+  --destination-arn arn:aws:firehose:us-west-2:111122223333:deliverystream/k8s-audit \
+  --role-arn arn:aws:iam::111122223333:role/cwlogs-to-firehose
+
+# 3. Count writes to autoscaling objects by anyone except the CI/CD deployer.
+#    Controllers write to the /status subresource, which has its own objectRef.subresource
+aws logs put-metric-filter --log-group-name $LOG_GROUP \
+  --filter-name unapproved-autoscaling-change \
+  --filter-pattern '{ ($.objectRef.resource = "horizontalpodautoscalers" || $.objectRef.resource = "verticalpodautoscalers" || $.objectRef.resource = "nodepools") && ($.verb = "create" || $.verb = "update" || $.verb = "patch" || $.verb = "delete") && ($.objectRef.subresource NOT EXISTS) && ($.user.username != "system:serviceaccount:production:cicd-deployer") }' \
+  --metric-transformations metricName=UnapprovedAutoscalingChange,metricNamespace=EKS/Audit,metricValue=1,defaultValue=0
+
+# 4. Alarm on the first one
+aws cloudwatch put-metric-alarm --alarm-name UnauthorizedAutoscalingChange \
+  --namespace EKS/Audit --metric-name UnapprovedAutoscalingChange \
+  --statistic Sum --period 300 --evaluation-periods 1 \
+  --threshold 0 --comparison-operator GreaterThanThreshold \
+  --treat-missing-data notBreaching \
+  --alarm-actions arn:aws:sns:us-west-2:111122223333:security-alerts
 ```
 
-### Audit Log Aggregation
-
-> Self-managed clusters only — the file path below does not exist on EKS worker nodes (see the EKS caveat above).
-
-```yaml
-# Fluentd for audit log shipping
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: fluentd-audit-config
-  namespace: kube-system
-data:
-  fluent.conf: |
-    # Read audit logs
-    <source>
-      @type tail
-      path /var/log/kubernetes/kube-apiserver-audit.log
-      pos_file /var/log/fluentd-audit.pos
-      tag k8s-audit
-      <parse>
-        @type json
-        time_key timestamp
-        time_format %Y-%m-%dT%H:%M:%S.%N%z
-      </parse>
-    </source>
-
-    # Filter for autoscaling events
-    <filter k8s-audit>
-      @type grep
-      <regexp>
-        key $.objectRef.resource
-        pattern /horizontalpodautoscalers|verticalpodautoscalers|scaledobjects|nodepools/
-      </regexp>
-    </filter>
-
-    # Enrich with metadata
-    <filter k8s-audit>
-      @type record_transformer
-      enable_ruby true
-      <record>
-        cluster_name "#{ENV['CLUSTER_NAME']}"
-        environment "#{ENV['ENVIRONMENT']}"
-        timestamp_unix ${Time.parse(record['timestamp']).to_i}
-      </record>
-    </filter>
-
-    # Ship to multiple destinations
-    <match k8s-audit>
-      @type copy
-
-      # Elasticsearch for search
-      <store>
-        @type elasticsearch
-        host elasticsearch.logging.svc
-        port 9200
-        index_name k8s-audit-%Y%m%d
-        type_name audit
-      </store>
-
-      # S3 for long-term retention
-      <store>
-        @type s3
-        s3_bucket compliance-audit-logs
-        s3_region us-east-1
-        path k8s-audit/%Y/%m/%d/
-        time_slice_format %Y%m%d%H
-        <buffer>
-          @type file
-          path /var/log/fluentd-s3-buffer/
-          timekey 3600
-          timekey_wait 10m
-        </buffer>
-      </store>
-
-      # Splunk for SOC
-      <store>
-        @type splunk_hec
-        host splunk.example.com
-        port 8088
-        token ${SPLUNK_HEC_TOKEN}
-        source k8s-audit
-        sourcetype _json
-      </store>
-    </match>
-
----
-apiVersion: apps/v1
-kind: DaemonSet
-metadata:
-  name: fluentd-audit
-  namespace: kube-system
-spec:
-  selector:
-    matchLabels:
-      app: fluentd-audit
-  template:
-    metadata:
-      labels:
-        app: fluentd-audit
-    spec:
-      serviceAccountName: fluentd
-      containers:
-      - name: fluentd
-        image: fluent/fluentd-kubernetes-daemonset:v1-debian-elasticsearch
-        env:
-        - name: CLUSTER_NAME
-          value: production-cluster
-        - name: ENVIRONMENT
-          value: production
-        - name: SPLUNK_HEC_TOKEN
-          valueFrom:
-            secretKeyRef:
-              name: splunk-credentials
-              key: hec-token
-        volumeMounts:
-        - name: audit-logs
-          mountPath: /var/log/kubernetes
-          readOnly: true
-        - name: config
-          mountPath: /fluentd/etc
-      volumes:
-      - name: audit-logs
-        hostPath:
-          path: /var/log/kubernetes
-      - name: config
-        configMap:
-          name: fluentd-audit-config
-```
+If KEDA or a cluster add-on also creates HPAs or NodePools, add its ServiceAccount to the exclusions.
 
 ### Forensics Queries
 
 ```bash
 #!/bin/bash
-# forensics-queries.sh - Common audit queries
+# forensics-queries.sh - Audit queries with CloudWatch Logs Insights
+LOG_GROUP=/aws/eks/hpa-demo-cluster/cluster
 
-# 1. Who scaled what and when?
-kubectl logs -n kube-system -l component=kube-apiserver | \
-  jq -r 'select(.objectRef.resource == "horizontalpodautoscalers" and .verb == "update") |
-         "\(.requestReceivedTimestamp) | User: \(.user.username) | Namespace: \(.objectRef.namespace) | HPA: \(.objectRef.name)"'
+# query <hours back> <Logs Insights query>
+query() {
+  local id
+  id=$(aws logs start-query --log-group-name "$LOG_GROUP" \
+    --start-time $(( $(date +%s) - $1 * 3600 )) --end-time "$(date +%s)" \
+    --query-string "filter @logStream like /kube-apiserver-audit/ | $2" \
+    --query queryId --output text)
+  while [ "$(aws logs get-query-results --query-id "$id" --query status --output text)" = "Running" ] ||
+        [ "$(aws logs get-query-results --query-id "$id" --query status --output text)" = "Scheduled" ]; do
+    sleep 2
+  done
+  aws logs get-query-results --query-id "$id" \
+    --query "results[*].join(' | ', [?field!='@ptr'].value)" --output text | tr '\t' '\n'
+}
 
-# 2. Find unauthorized scaling attempts
-kubectl logs -n kube-system -l component=kube-apiserver | \
-  jq -r 'select(.objectRef.resource == "horizontalpodautoscalers" and .responseStatus.code >= 400) |
-         "\(.requestReceivedTimestamp) | User: \(.user.username) | Action: \(.verb) | Status: \(.responseStatus.code) | Reason: \(.responseStatus.reason)"'
+WRITES='verb in ["create","update","patch","delete"] and not ispresent(objectRef.subresource)'
 
-# 3. Track VPA modifications
-kubectl logs -n kube-system -l component=kube-apiserver | \
-  jq -r 'select(.objectRef.resource == "verticalpodautoscalers" and .verb in ["create", "update", "patch", "delete"]) |
-         "\(.requestReceivedTimestamp) | User: \(.user.username) | Verb: \(.verb) | VPA: \(.objectRef.namespace)/\(.objectRef.name)"'
+# 1. Who changed which HPA, and when?
+query 24 "filter objectRef.resource = 'horizontalpodautoscalers' and $WRITES
+  | fields @timestamp, user.username, verb, objectRef.namespace, objectRef.name
+  | sort @timestamp desc"
 
-# 4. Find expensive scaling events
-kubectl logs -n kube-system -l component=kube-apiserver | \
-  jq -r 'select(.objectRef.resource == "horizontalpodautoscalers") |
-         select(.requestObject.spec.maxReplicas > 100) |
-         "\(.requestReceivedTimestamp) | User: \(.user.username) | HPA: \(.objectRef.name) | MaxReplicas: \(.requestObject.spec.maxReplicas)"'
+# 2. Rejected attempts (403 from RBAC, or denied by an admission webhook)
+query 24 "filter objectRef.resource = 'horizontalpodautoscalers' and responseStatus.code >= 400
+  | fields @timestamp, user.username, verb, objectRef.name, responseStatus.code, responseStatus.message
+  | sort @timestamp desc"
 
-# 5. Compliance report: all autoscaling changes in last 24h
-kubectl logs -n kube-system -l component=kube-apiserver --since=24h | \
-  jq -r 'select(.objectRef.resource in ["horizontalpodautoscalers", "verticalpodautoscalers"]) |
-         select(.verb in ["create", "update", "patch", "delete"]) |
-         [.requestReceivedTimestamp, .user.username, .verb, .objectRef.resource, .objectRef.namespace, .objectRef.name, .responseStatus.code] |
-         @csv' > compliance-report.csv
+# 3. VPA changes (who and when; the audit level for custom resources has no body)
+query 24 "filter objectRef.resource = 'verticalpodautoscalers' and $WRITES
+  | fields @timestamp, user.username, verb, objectRef.namespace, objectRef.name
+  | sort @timestamp desc"
+
+# 4. HPAs raised above 100 replicas (responseObject holds the resulting object)
+query 168 "filter objectRef.resource = 'horizontalpodautoscalers' and $WRITES
+  | filter responseObject.spec.maxReplicas > 100
+  | fields @timestamp, user.username, objectRef.name, responseObject.spec.maxReplicas
+  | sort @timestamp desc"
+
+# 5. Report: all autoscaling changes in the last 24 hours
+query 24 "filter objectRef.resource in ['horizontalpodautoscalers','verticalpodautoscalers','nodepools'] and $WRITES
+  | fields @timestamp, user.username, verb, objectRef.resource, objectRef.namespace, objectRef.name, responseStatus.code
+  | sort @timestamp desc | limit 10000" > autoscaling-changes.txt
 ```
 
 ## Part 6: Security Best Practices Checklist
 
 ### Pre-Production Checklist
 
-```yaml
-# security-checklist.yaml
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: autoscaling-security-checklist
-  namespace: compliance
-data:
-  checklist.md: |
-    # Autoscaling Security Checklist
+**RBAC**
 
-    ## RBAC
-    - [ ] Principle of least privilege applied
-    - [ ] ServiceAccounts for applications have minimal permissions
-    - [ ] CI/CD pipelines use dedicated ServiceAccounts
-    - [ ] Regular RBAC audits scheduled
+- [ ] Principle of least privilege applied
+- [ ] ServiceAccounts for applications have minimal permissions
+- [ ] CI/CD pipelines use dedicated ServiceAccounts
+- [ ] Regular RBAC audits scheduled
 
-    ## Policy Enforcement
-    - [ ] Gatekeeper installed and configured
-    - [ ] HPA replica limits enforced
-    - [ ] VPA resource boundaries enforced
-    - [ ] Namespace quotas configured
-    - [ ] PodDisruptionBudgets required
+**Policy Enforcement**
 
-    ## Multi-Tenancy
-    - [ ] Namespace isolation configured
-    - [ ] Network policies implemented
-    - [ ] Node isolation (if required)
-    - [ ] Resource quotas per tenant
+- [ ] Gatekeeper installed and configured
+- [ ] HPA replica limits enforced
+- [ ] VPA resource boundaries enforced
+- [ ] Namespace quotas configured
+- [ ] PodDisruptionBudgets required
 
-    ## Compliance
-    - [ ] Audit logging enabled
-    - [ ] Audit logs shipped to external system
-    - [ ] Retention policy configured (7 years for SOX)
-    - [ ] Compliance-specific policies enforced (PCI/HIPAA/SOC2)
-    - [ ] Regular compliance audits scheduled
+**Multi-Tenancy**
 
-    ## Monitoring
-    - [ ] Autoscaling metrics collected
-    - [ ] Alerts configured for unauthorized changes
-    - [ ] Dashboard for compliance team
-    - [ ] Incident response runbook documented
+- [ ] Namespace isolation configured
+- [ ] Network policies implemented
+- [ ] Node isolation (if required)
+- [ ] Resource quotas per tenant
 
-    ## Cost Control
-    - [ ] Budget alerts configured
-    - [ ] Cost attribution labels required
-    - [ ] FinOps dashboard deployed
-    - [ ] Regular cost reviews scheduled
+**Compliance**
 
-    ## Disaster Recovery
-    - [ ] Autoscaling configs backed up
-    - [ ] Restore procedure tested
-    - [ ] Failover tested
-    - [ ] RTO/RPO documented
-```
+- [ ] Audit logging enabled
+- [ ] Audit logs shipped to external system
+- [ ] Retention period agreed with the auditor and configured
+- [ ] Compliance-specific policies enforced (PCI/HIPAA/SOC2)
+- [ ] Regular compliance audits scheduled
+
+**Monitoring**
+
+- [ ] Autoscaling metrics collected
+- [ ] Alerts configured for unauthorized changes
+- [ ] Dashboard for compliance team
+- [ ] Incident response runbook documented
+
+**Cost Control**
+
+- [ ] Budget alerts configured
+- [ ] Cost attribution labels required
+- [ ] FinOps dashboard deployed
+- [ ] Regular cost reviews scheduled
+
+**Disaster Recovery**
+
+- [ ] Autoscaling configs backed up
+- [ ] Restore procedure tested
+- [ ] Failover tested
+- [ ] RTO/RPO documented
 
 ### Security Scanning
 
-```yaml
-# Kubernetes manifest scanning with Kubesec
----
-apiVersion: batch/v1
-kind: CronJob
-metadata:
-  name: autoscaling-security-scan
-  namespace: compliance
-spec:
-  schedule: "0 2 * * *"  # Daily at 2 AM
-  jobTemplate:
-    spec:
-      template:
-        spec:
-          serviceAccountName: security-scanner
-          containers:
-          - name: scanner
-            image: kubesec/kubesec:latest
-            command:
-            - /bin/sh
-            - -c
-            - |
-              #!/bin/sh
+Gatekeeper checks objects at admission. The `gator` CLI runs the same templates and constraints against manifests in CI, before anything reaches the cluster:
 
-              echo "Scanning autoscaling configurations..."
+```bash
+gator test --filename=policies/ --filename=manifests/
+```
 
-              # Get all HPA configs
-              kubectl get hpa -A -o yaml | kubesec scan -
+For objects that are already running, list the risky combinations directly:
 
-              # Get all VPA configs
-              kubectl get vpa -A -o yaml | kubesec scan -
+```bash
+#!/bin/bash
+# Constraint violations that Gatekeeper's audit has found
+kubectl get constraints
 
-              # Get all Karpenter NodePools
-              kubectl get nodepools -o yaml | kubesec scan -
-
-              # Check for common misconfigurations
-              echo ""
-              echo "=== Common Misconfigurations ==="
-
-              # HPA without resource requests
-              kubectl get hpa -A -o json | jq -r '
-                .items[] |
-                select(.spec.metrics[]? | select(.resource.name == "cpu")) |
-                "\(.metadata.namespace)/\(.metadata.name): Check if target has CPU requests"
-              '
-
-              # VPA in Auto mode without PDB
-              kubectl get vpa -A -o json | jq -r '
-                .items[] |
-                select(.spec.updatePolicy.updateMode == "Auto") |
-                "\(.metadata.namespace)/\(.metadata.name): VPA Auto mode - ensure PDB exists"
-              '
-
-              echo ""
-              echo "Scan complete. Check logs for issues."
-
-          restartPolicy: OnFailure
+# VPAs that evict pods, and the PDBs in the same namespaces to compare against
+kubectl get vpa -A -o json | jq -r '
+  .items[] |
+  select((.spec.updatePolicy.updateMode // "Recreate") as $m | ["Auto", "Recreate"] | index($m)) |
+  "\(.metadata.namespace)/\(.metadata.name) evicts pods of \(.spec.targetRef.kind)/\(.spec.targetRef.name)"'
+kubectl get pdb -A
 ```
 
 ## Part 7: Incident Response
 
 ### Autoscaling Security Incident Runbook
 
-```yaml
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: incident-response-runbook
-  namespace: compliance
-data:
-  autoscaling-incident.md: |
-    # Autoscaling Security Incident Response
+#### Scenario 1: Unauthorized Scaling Detected
 
-    ## Scenario 1: Unauthorized Scaling Detected
+**Detection**
 
-    ### Detection
-    - Alert: "UnauthorizedAutoscalingChange"
-    - Source: Prometheus alert or audit log
+- Alert: "UnauthorizedAutoscalingChange"
+- Source: CloudWatch alarm on the EKS audit log
 
-    ### Immediate Actions
-    1. **Identify the change**
-       ```bash
-       kubectl get events -A | grep HorizontalPodAutoscaler
-       kubectl logs -n kube-system -l component=kube-apiserver | grep horizontalpodautoscalers
-       ```
+**Immediate Actions**
 
-    2. **Identify the user**
-       ```bash
-       # From audit logs
-       kubectl logs -n kube-system -l component=kube-apiserver | \
-         jq -r 'select(.objectRef.resource == "horizontalpodautoscalers" and .verb == "update") |
-                "\(.user.username) at \(.requestReceivedTimestamp)"'
-       ```
+1. **Identify the change and the user**
 
-    3. **Assess impact**
-       - Check current replica count
-       - Check cost impact
-       - Check service availability
+   Run query 1 (HPAs) or query 3 (VPAs) from `forensics-queries.sh`.
 
-    4. **Contain the incident**
-       ```bash
-       # Revert HPA to safe state
-       kubectl patch hpa <name> -n <namespace> -p '{"spec":{"maxReplicas":10}}'
+2. **Compare with Git**
 
-       # Temporarily disable user access
-       kubectl delete rolebinding <user-binding> -n <namespace>
-       ```
+   ```bash
+   # Shows what differs from the reviewed manifests
+   kubectl diff -f manifests/
+   ```
 
-    5. **Notify stakeholders**
-       - Security team
-       - Engineering team lead
-       - Compliance officer (if applicable)
+3. **Assess impact**
+   - Check current replica count
+   - Check cost impact
+   - Check service availability
 
-    ### Investigation
-    1. Review audit logs for full timeline
-    2. Check if credentials were compromised
-    3. Identify any other affected resources
-    4. Determine if malicious or accidental
+4. **Contain the incident**
+   ```bash
+   # Revert HPA to safe state. Set both: maxReplicas below minReplicas is rejected
+   kubectl patch hpa <name> -n <namespace> -p '{"spec":{"minReplicas":2,"maxReplicas":10}}'
 
-    ### Remediation
-    1. Restore proper HPA configuration
-    2. Implement additional controls
-    3. Update RBAC if needed
-    4. Rotate credentials if compromised
+   # Temporarily disable user access
+   kubectl delete rolebinding <user-binding> -n <namespace>
+   ```
 
-    ### Post-Incident
-    1. Document findings
-    2. Update runbook
-    3. Conduct post-mortem
-    4. Implement preventive measures
+5. **Notify stakeholders**
+   - Security team
+   - Engineering team lead
+   - Compliance officer (if applicable)
 
-    ---
+**Investigation**
 
-    ## Scenario 2: Resource Exhaustion Attack
+1. Review audit logs for full timeline
+2. Check if credentials were compromised
+3. Identify any other affected resources
+4. Determine if malicious or accidental
 
-    ### Detection
-    - Alert: "ClusterCPUPressure"
-    - Symptoms: Pods pending, slow scaling
+**Remediation**
 
-    ### Immediate Actions
-    1. **Check cluster capacity**
-       ```bash
-       kubectl top nodes
-       kubectl get pods -A | grep Pending | wc -l
-       ```
+1. Restore proper HPA configuration
+2. Implement additional controls
+3. Update RBAC if needed
+4. Rotate credentials if compromised
 
-    2. **Identify runaway autoscaler**
-       ```bash
-       kubectl get hpa -A --sort-by=.status.currentReplicas
-       ```
+**Post-Incident**
 
-    3. **Emergency scale-down**
-       ```bash
-       kubectl patch hpa <name> -n <namespace> -p '{"spec":{"maxReplicas":5}}'
-       ```
+1. Document findings
+2. Update runbook
+3. Conduct post-mortem
+4. Implement preventive measures
 
-    4. **Add nodes if needed**
-       ```bash
-       # AWS
-       aws autoscaling set-desired-capacity \
-         --auto-scaling-group-name <asg> \
-         --desired-capacity <N>
-       ```
+#### Scenario 2: Resource Exhaustion Attack
 
-    ### Recovery
-    1. Analyze what triggered excessive scaling
-    2. Review HPA configuration
-    3. Implement rate limits
-    4. Update monitoring
+**Detection**
 
-    ---
+- Alert: "ClusterCPUPressure"
+- Symptoms: Pods pending, slow scaling
 
-    ## Scenario 3: Compliance Violation
+**Immediate Actions**
 
-    ### Detection
-    - Alert: "PCI workload scaled to non-compliant zone"
-    - Source: Policy violation
+1. **Check cluster capacity**
+   ```bash
+   kubectl top nodes
+   kubectl get pods -A --field-selector=status.phase=Pending --no-headers | wc -l
+   ```
 
-    ### Immediate Actions
-    1. **Identify affected workloads**
-       ```bash
-       kubectl get pods -n pci-workloads -o wide
-       ```
+2. **Identify runaway autoscaler**
+   ```bash
+   kubectl get hpa -A --sort-by=.status.currentReplicas  # Largest last
+   ```
 
-    2. **Check node compliance status**
-       ```bash
-       kubectl get nodes -l compliance-zone!=certified
-       ```
+3. **Emergency scale-down**
+   ```bash
+   kubectl patch hpa <name> -n <namespace> -p '{"spec":{"minReplicas":2,"maxReplicas":5}}'
+   ```
 
-    3. **Drain non-compliant nodes**
-       ```bash
-       kubectl drain <node> --ignore-daemonsets --delete-emptydir-data
-       ```
+4. **Check that node autoscaling is back under control**
 
-    4. **Force reschedule to compliant nodes**
-       ```bash
-       kubectl delete pods -n pci-workloads --field-selector spec.nodeName=<non-compliant-node>
-       ```
+   Karpenter or Cluster Autoscaler removes the extra nodes once the pods are gone. If legitimate pods are still Pending, check the NodePool `limits` or the node group maximum before raising them.
 
-    ### Reporting
-    1. Document violation for audit
-    2. Report to compliance officer
-    3. Update compliance report
-    4. Implement additional safeguards
-```
+**Recovery**
+
+1. Analyze what triggered excessive scaling
+2. Review HPA configuration
+3. Add `behavior.scaleUp` policies to limit the scaling rate
+4. Update monitoring
+
+#### Scenario 3: Compliance Violation
+
+**Detection**
+
+- Alert: PCI pod found on a node outside the certified pool
+- Source: Gatekeeper audit, or a scheduled check of the two commands below
+
+**Immediate Actions**
+
+1. **Identify affected workloads**
+   ```bash
+   kubectl get pods -n pci-workloads -o wide
+   ```
+
+2. **Check node compliance status**
+   ```bash
+   kubectl get nodes -l 'compliance-zone!=certified'
+   ```
+
+3. **Drain non-compliant nodes**
+   ```bash
+   kubectl drain <node> --ignore-daemonsets --delete-emptydir-data
+   ```
+
+4. **Fix the workload**
+
+   Draining only helps if the pod template has the `compliance-zone: certified` nodeSelector. Add it, or the replacement pods can land on another non-compliant node.
+
+**Reporting**
+
+1. Document violation for audit
+2. Report to compliance officer
+3. Update compliance report
+4. Implement additional safeguards
 
 ## Key Takeaways
 
@@ -1746,17 +1410,16 @@ data:
 
 | Framework | Key Requirements | Implementation |
 |-----------|------------------|----------------|
-| **PCI-DSS** | High availability, audit logging, access control | Min 2 replicas, comprehensive auditing, strict RBAC |
-| **HIPAA** | Encryption, data residency, audit trails | Encrypted volumes, zone constraints, audit shipping |
+| **PCI-DSS** | Secure configuration, audit logging, access control | Gatekeeper policies, EKS audit log in CloudWatch, strict RBAC |
+| **HIPAA** | Encryption, audit controls, access control | Encrypted volumes, mTLS, audit log export |
 | **SOC 2** | Change management, monitoring, access reviews | GitOps, alerts, quarterly RBAC audits |
-| **GDPR** | Data locality, right to deletion | Region constraints, PV cleanup automation |
 
 ### Best Practices
 
 ✅ **RBAC**: Implement least privilege for all users and ServiceAccounts
 ✅ **Policies**: Enforce limits with Gatekeeper/OPA
 ✅ **Multi-Tenancy**: Isolate tenants with namespaces, network policies, and node pools
-✅ **Audit**: Ship logs to external system with 7-year retention
+✅ **Audit**: Export logs from CloudWatch, with a retention period your auditor has agreed
 ✅ **Compliance**: Implement framework-specific controls
 ✅ **Monitoring**: Alert on unauthorized changes and violations
 ✅ **Testing**: Regular security audits and penetration testing
@@ -1779,31 +1442,9 @@ Security and governance are not afterthoughts—they're foundational to producti
 1. **RBAC Framework**: Hierarchical access control for all stakeholders
 2. **Policy Enforcement**: Automated guardrails with Gatekeeper/OPA
 3. **Multi-Tenancy**: Secure isolation patterns for shared clusters
-4. **Compliance**: PCI-DSS, HIPAA, SOC 2, and GDPR requirements
+4. **Compliance**: PCI-DSS, HIPAA and SOC 2 controls
 5. **Audit**: Comprehensive logging and forensics capabilities
 6. **Incident Response**: Runbooks for security incidents
-
-### Implementation Roadmap
-
-**Week 1: Foundation**
-- Implement RBAC roles and bindings
-- Deploy Gatekeeper
-- Configure basic policies
-
-**Week 2: Policies**
-- Enforce HPA/VPA limits
-- Implement namespace quotas
-- Configure network policies
-
-**Week 3: Audit & Compliance**
-- Enable comprehensive audit logging
-- Configure log shipping
-- Implement framework-specific controls
-
-**Week 4: Testing & Hardening**
-- Security scanning
-- Penetration testing
-- Incident response drills
 
 ### The Complete Journey
 
@@ -1817,8 +1458,6 @@ You've now completed the **8-part Kubernetes Autoscaling Complete Guide**:
 6. ✅ **Advanced**: Complex patterns and architectures
 7. ✅ **Operations**: Troubleshooting production issues
 8. ✅ **Governance**: Security and compliance
-
-From basic HPA to enterprise-grade security, you now have the complete toolkit for production Kubernetes autoscaling.
 
 **Stay secure!** 🔒🛡️
 

@@ -100,9 +100,16 @@ The `kube-prometheus-stack` includes Prometheus, Grafana, AlertManager, and expo
 
 #### Step 1: Update CDK Stack
 
-Add Prometheus stack to `lib/eks-hpa-demo-stack.ts`:
+First create the namespace and a Grafana admin secret, so no password ends up in the CDK code or the CloudFormation template:
 
-> **Storage caveat:** the PVCs below ask for `storageClassName: 'gp3'`, but the Part 3 cluster installs neither the `aws-ebs-csi-driver` add-on nor a `gp3` StorageClass, so Prometheus, Grafana and Alertmanager stay `Pending` and `helm --wait` times out. Add the EBS CSI add-on (with IRSA/pod identity) and a `gp3` StorageClass to the stack first, or use `emptyDir` for a throwaway demo.
+```bash
+kubectl create namespace monitoring
+kubectl create secret generic grafana-admin -n monitoring \
+  --from-literal=admin-user=admin \
+  --from-literal=admin-password="$(openssl rand -base64 24)"
+```
+
+Then add the Prometheus stack to `lib/eks-hpa-demo-stack.ts`. The Part 3 cluster has no storage driver, so the EBS CSI add-on and a `gp3` StorageClass come first:
 
 ```typescript
 import * as cdk from 'aws-cdk-lib';
@@ -117,18 +124,40 @@ export class EksHpaDemoStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
     super(scope, id, props);
 
-    // ... existing VPC and cluster code from Part 3 ...
+    // ... existing VPC, cluster and nodeGroup code from Part 3 ...
 
-    // Create namespace for monitoring
-    const monitoringNamespace = this.cluster.addManifest('monitoring-namespace', {
-      apiVersion: 'v1',
-      kind: 'Namespace',
-      metadata: {
-        name: 'monitoring',
-        labels: {
-          name: 'monitoring',
-        },
-      },
+    // EBS CSI driver, with its IAM role supplied through EKS Pod Identity
+    const podIdentityAgent = new eks.CfnAddon(this, 'PodIdentityAgent', {
+      clusterName: this.cluster.clusterName,
+      addonName: 'eks-pod-identity-agent',
+    });
+
+    const ebsCsiRole = new iam.Role(this, 'EbsCsiRole', {
+      assumedBy: new iam.SessionTagsPrincipal(
+        new iam.ServicePrincipal('pods.eks.amazonaws.com'),
+      ),
+      managedPolicies: [
+        iam.ManagedPolicy.fromAwsManagedPolicyName('service-role/AmazonEBSCSIDriverPolicy'),
+      ],
+    });
+
+    const ebsCsiAddon = new eks.CfnAddon(this, 'EbsCsiDriver', {
+      clusterName: this.cluster.clusterName,
+      addonName: 'aws-ebs-csi-driver',
+      podIdentityAssociations: [
+        { serviceAccount: 'ebs-csi-controller-sa', roleArn: ebsCsiRole.roleArn },
+      ],
+    });
+    ebsCsiAddon.node.addDependency(nodeGroup, podIdentityAgent);
+
+    const gp3StorageClass = this.cluster.addManifest('gp3-storage-class', {
+      apiVersion: 'storage.k8s.io/v1',
+      kind: 'StorageClass',
+      metadata: { name: 'gp3' },
+      provisioner: 'ebs.csi.aws.com',
+      parameters: { type: 'gp3', encrypted: 'true' },
+      volumeBindingMode: 'WaitForFirstConsumer', // Create the volume in the pod's AZ
+      allowVolumeExpansion: true,
     });
 
     // Install kube-prometheus-stack using Helm
@@ -137,7 +166,7 @@ export class EksHpaDemoStack extends cdk.Stack {
       repository: 'https://prometheus-community.github.io/helm-charts',
       namespace: 'monitoring',
       release: 'prometheus',
-      version: '54.2.2', // Check for latest version
+      version: '79.12.0', // Check for latest version
       wait: true,
       timeout: cdk.Duration.minutes(15),
 
@@ -147,7 +176,7 @@ export class EksHpaDemoStack extends cdk.Stack {
           prometheusSpec: {
             // Retention period
             retention: '30d',
-            retentionSize: '50GB',
+            retentionSize: '40GB', // Below the 50Gi volume: the WAL needs room too
 
             // Storage
             storageSpec: {
@@ -208,6 +237,16 @@ export class EksHpaDemoStack extends cdk.Stack {
                     replacement: '$1:$2',
                     target_label: '__address__',
                   },
+                  {
+                    source_labels: ['__meta_kubernetes_namespace'],
+                    action: 'replace',
+                    target_label: 'namespace',
+                  },
+                  {
+                    source_labels: ['__meta_kubernetes_pod_name'],
+                    action: 'replace',
+                    target_label: 'pod',
+                  },
                 ],
               },
             ],
@@ -215,18 +254,18 @@ export class EksHpaDemoStack extends cdk.Stack {
 
           // Service configuration
           service: {
-            type: 'LoadBalancer', // Or ClusterIP with ingress
-            annotations: {
-              'service.beta.kubernetes.io/aws-load-balancer-type': 'nlb',
-              'service.beta.kubernetes.io/aws-load-balancer-internal': 'true',
-            },
+            type: 'ClusterIP', // Prometheus has no authentication; use port-forward
           },
         },
 
         // Grafana configuration
         grafana: {
           enabled: true,
-          adminPassword: 'admin123', // Change in production!
+          admin: {
+            existingSecret: 'grafana-admin',
+            userKey: 'admin-user',
+            passwordKey: 'admin-password',
+          },
 
           persistence: {
             enabled: true,
@@ -246,52 +285,15 @@ export class EksHpaDemoStack extends cdk.Stack {
           },
 
           service: {
-            type: 'LoadBalancer',
-            annotations: {
-              'service.beta.kubernetes.io/aws-load-balancer-type': 'nlb',
-              'service.beta.kubernetes.io/aws-load-balancer-internal': 'true',
-            },
+            type: 'ClusterIP', // Expose through an ingress with TLS and SSO if needed
           },
 
-          // Pre-configured data sources
-          datasources: {
-            'datasources.yaml': {
-              apiVersion: 1,
-              datasources: [
-                {
-                  name: 'Prometheus',
-                  type: 'prometheus',
-                  url: 'http://prometheus-kube-prometheus-prometheus.monitoring:9090',
-                  access: 'proxy',
-                  isDefault: true,
-                },
-              ],
-            },
-          },
+          // The chart already provisions the Prometheus data source as the default.
+          // Declaring a second default data source here stops Grafana from starting.
 
           // Default dashboards
           defaultDashboardsEnabled: true,
           defaultDashboardsTimezone: 'UTC',
-
-          // Additional dashboard providers
-          dashboardProviders: {
-            'dashboardproviders.yaml': {
-              apiVersion: 1,
-              providers: [
-                {
-                  name: 'default',
-                  orgId: 1,
-                  folder: '',
-                  type: 'file',
-                  disableDeletion: false,
-                  editable: true,
-                  options: {
-                    path: '/var/lib/grafana/dashboards/default',
-                  },
-                },
-              ],
-            },
-          },
         },
 
         // AlertManager configuration
@@ -332,7 +334,7 @@ export class EksHpaDemoStack extends cdk.Stack {
             route: {
               group_by: ['alertname', 'cluster', 'service'],
               group_wait: '10s',
-              group_interval: '10s',
+              group_interval: '5m',
               repeat_interval: '12h',
               receiver: 'default',
               routes: [
@@ -347,7 +349,6 @@ export class EksHpaDemoStack extends cdk.Stack {
                     severity: 'critical',
                   },
                   receiver: 'critical',
-                  continue: true,
                 },
                 {
                   match: {
@@ -387,6 +388,11 @@ export class EksHpaDemoStack extends cdk.Stack {
           enabled: true,
         },
 
+        // EKS does not expose these control-plane targets; scraping them only creates false alerts
+        kubeControllerManager: { enabled: false },
+        kubeScheduler: { enabled: false },
+        kubeEtcd: { enabled: false },
+
         // Prometheus operator
         prometheusOperator: {
           resources: {
@@ -403,7 +409,7 @@ export class EksHpaDemoStack extends cdk.Stack {
       },
     });
 
-    prometheusStack.node.addDependency(monitoringNamespace);
+    prometheusStack.node.addDependency(ebsCsiAddon, gp3StorageClass);
 
     // Output monitoring URLs
     new cdk.CfnOutput(this, 'PrometheusURL', {
@@ -429,8 +435,8 @@ export class EksHpaDemoStack extends cdk.Stack {
 ```bash
 cd cdk
 
-# Deploy monitoring stack
-cdk deploy
+# Deploy monitoring stack (same context values as in Part 3)
+cdk deploy -c adminArn=$ADMIN_ARN -c adminCidr=$ADMIN_CIDR
 
 # Wait for Helm chart installation (takes 5-10 minutes)
 
@@ -439,32 +445,30 @@ kubectl get pods -n monitoring
 
 # Expected output:
 # NAME                                                     READY   STATUS    RESTARTS   AGE
-# alertmanager-prometheus-kube-prom-alertmanager-0         2/2     Running   0          5m
+# alertmanager-prometheus-kube-prometheus-alertmanager-0   2/2     Running   0          5m
 # prometheus-grafana-xxx                                   3/3     Running   0          5m
-# prometheus-kube-prom-operator-xxx                        1/1     Running   0          5m
+# prometheus-kube-prometheus-operator-xxx                  1/1     Running   0          5m
 # prometheus-kube-state-metrics-xxx                        1/1     Running   0          5m
 # prometheus-prometheus-node-exporter-xxx                  1/1     Running   0          5m
-# prometheus-prometheus-kube-prom-prometheus-0             2/2     Running   0          5m
+# prometheus-prometheus-kube-prometheus-prometheus-0       2/2     Running   0          5m
 ```
 
 ### Option B: Manual Helm Installation
 
-If you prefer manual installation:
+If you prefer manual installation (the cluster still needs a default StorageClass backed by a CSI driver):
 
 ```bash
 # Add Prometheus community Helm repository
 helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
 helm repo update
 
-# Create monitoring namespace
-kubectl create namespace monitoring
-
-# Install kube-prometheus-stack
+# Create the monitoring namespace and the grafana-admin secret as in Option A, then
+# install kube-prometheus-stack
 helm install prometheus prometheus-community/kube-prometheus-stack \
   --namespace monitoring \
   --set prometheus.prometheusSpec.retention=30d \
   --set prometheus.prometheusSpec.storageSpec.volumeClaimTemplate.spec.resources.requests.storage=50Gi \
-  --set grafana.adminPassword=admin123 \
+  --set grafana.admin.existingSecret=grafana-admin \
   --set grafana.persistence.enabled=true \
   --set grafana.persistence.size=10Gi \
   --wait
@@ -484,14 +488,8 @@ kubectl port-forward -n monitoring svc/prometheus-grafana 3000:80
 
 # Access at: http://localhost:3000
 # Username: admin
-# Password: admin123 (or what you set in values)
-
-# Method 2: LoadBalancer (if configured)
-kubectl get svc -n monitoring prometheus-grafana
-
-# Get external IP/DNS
-export GRAFANA_URL=$(kubectl get svc -n monitoring prometheus-grafana -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
-echo "Grafana: http://$GRAFANA_URL"
+# Password:
+kubectl get secret grafana-admin -n monitoring -o jsonpath='{.data.admin-password}' | base64 -d
 ```
 
 ### Access Prometheus
@@ -503,7 +501,7 @@ kubectl port-forward -n monitoring svc/prometheus-kube-prometheus-prometheus 909
 # Access at: http://localhost:9090
 
 # Query examples:
-# - up{job="kubernetes-nodes"}
+# - up{job="kubelet"}
 # - kube_pod_container_resource_requests{resource="cpu"}  (the _cpu_cores metric was removed in kube-state-metrics v2.0)
 # - rate(container_cpu_usage_seconds_total[5m])
 ```
@@ -520,6 +518,8 @@ kubectl port-forward -n monitoring svc/prometheus-kube-prometheus-alertmanager 9
 ## Part 3: HPA-Specific Monitoring
 
 ### Create ServiceMonitor for PHP-Apache
+
+This applies to applications that expose Prometheus metrics. The `hpa-example` image does not, so skip it for the demo: its target would show as down. HPA replicas, CPU and memory come from kube-state-metrics and cAdvisor and need no ServiceMonitor.
 
 Create `k8s/servicemonitor.yaml`:
 
@@ -539,8 +539,7 @@ spec:
   endpoints:
   - port: http
     interval: 15s
-    path: /metrics  # If your app exposes metrics
-    # Or use a sidecar exporter
+    path: /metrics
 
   namespaceSelector:
     matchNames:
@@ -551,7 +550,7 @@ spec:
 
 Create `k8s/prometheus-rules.yaml`:
 
-> **Two caveats on the rules below:** `HPAUnableToScale` keys on `ScalingLimited=true`, which is the normal state whenever an HPA sits at `minReplicas` or `maxReplicas` — alert on `AbleToScale=false` / `ScalingActive=false` instead, and treat `ScalingLimited` + `current == max` as the "maxed out" signal. And `HPAScalingThrashing` applies `rate()` to `status_current_replicas`, a gauge; use `changes(...[15m]) > 6` as the later rule in this post does.
+`ScalingLimited=true` is deliberately not alerted on: it is the normal state whenever an HPA sits at `minReplicas` or `maxReplicas`. `HPAMaxedOut` covers the case that matters.
 
 ```yaml
 apiVersion: monitoring.coreos.com/v1
@@ -569,11 +568,9 @@ spec:
     # Alert when HPA is at maximum replicas
     - alert: HPAMaxedOut
       expr: |
-        (
-          kube_horizontalpodautoscaler_status_current_replicas{namespace="default"}
-          /
-          kube_horizontalpodautoscaler_spec_max_replicas{namespace="default"}
-        ) >= 1
+        kube_horizontalpodautoscaler_status_current_replicas{namespace="default"}
+        >=
+        kube_horizontalpodautoscaler_spec_max_replicas{namespace="default"}
       for: 5m
       labels:
         severity: warning
@@ -581,19 +578,18 @@ spec:
       annotations:
         summary: "HPA {{ $labels.horizontalpodautoscaler }} at maximum capacity"
         description: "HPA {{ $labels.horizontalpodautoscaler }} in namespace {{ $labels.namespace }} has been at maximum replicas ({{ $value }}) for more than 5 minutes. Consider increasing maxReplicas or adding more nodes."
-        dashboard_url: "http://grafana/d/hpa-dashboard"
 
     # Alert when HPA cannot scale
     - alert: HPAUnableToScale
       expr: |
-        kube_horizontalpodautoscaler_status_condition{condition="ScalingLimited",status="true"} == 1
+        kube_horizontalpodautoscaler_status_condition{condition="AbleToScale",status="false"} == 1
       for: 10m
       labels:
         severity: warning
         component: hpa
       annotations:
         summary: "HPA {{ $labels.horizontalpodautoscaler }} unable to scale"
-        description: "HPA {{ $labels.horizontalpodautoscaler }} has been unable to scale for 10 minutes. Check for resource constraints or scaling limits."
+        description: "HPA {{ $labels.horizontalpodautoscaler }} has been unable to scale for 10 minutes. The controller cannot read or update the target's scale; check that scaleTargetRef exists."
 
     # Alert when HPA cannot fetch metrics
     - alert: HPAMetricsUnavailable
@@ -606,25 +602,24 @@ spec:
       annotations:
         summary: "HPA {{ $labels.horizontalpodautoscaler }} metrics unavailable"
         description: "HPA {{ $labels.horizontalpodautoscaler }} cannot fetch metrics. Check Metrics Server status."
-        runbook_url: "https://docs/troubleshooting/hpa-metrics"
 
     # Alert on rapid scaling activity (thrashing)
     - alert: HPAScalingThrashing
       expr: |
-        rate(kube_horizontalpodautoscaler_status_current_replicas[15m]) > 0.5
+        changes(kube_horizontalpodautoscaler_status_current_replicas[15m]) > 6
       for: 30m
       labels:
         severity: warning
         component: hpa
       annotations:
         summary: "HPA {{ $labels.horizontalpodautoscaler }} scaling too frequently"
-        description: "HPA is scaling up/down frequently ({{ $value }} changes/min), indicating possible threshold misconfiguration or unstable load."
+        description: "HPA is scaling up/down frequently ({{ $value }} changes in 15 minutes), indicating possible threshold misconfiguration or unstable load."
 
     # Alert when CPU usage is consistently high
     - alert: HighCPUUsageBeforeScaling
       expr: |
         (
-          sum(rate(container_cpu_usage_seconds_total{namespace="default",pod=~"php-apache.*"}[5m])) by (pod)
+          sum(rate(container_cpu_usage_seconds_total{namespace="default",pod=~"php-apache.*",container!=""}[5m])) by (pod)
           /
           sum(kube_pod_container_resource_requests{namespace="default",pod=~"php-apache.*",resource="cpu"}) by (pod)
         ) > 0.9
@@ -640,7 +635,7 @@ spec:
     - alert: HighMemoryUsage
       expr: |
         (
-          sum(container_memory_working_set_bytes{namespace="default",pod=~"php-apache.*"}) by (pod)
+          sum(container_memory_working_set_bytes{namespace="default",pod=~"php-apache.*",container!=""}) by (pod)
           /
           sum(kube_pod_container_resource_limits{namespace="default",pod=~"php-apache.*",resource="memory"}) by (pod)
         ) > 0.9
@@ -662,7 +657,7 @@ spec:
         component: scheduler
       annotations:
         summary: "{{ $value }} php-apache pods pending scheduling"
-        description: "Pods cannot be scheduled. Check node resources and Cluster Autoscaler status."
+        description: "Pods cannot be scheduled. Check node resources and node autoscaler status."
 
   - name: cluster-resources
     interval: 30s
@@ -670,34 +665,32 @@ spec:
     # Alert when cluster CPU is near capacity
     - alert: ClusterCPUPressure
       expr: |
-        (
-          sum(kube_node_status_allocatable{resource="cpu"})
-          -
-          sum(kube_pod_container_resource_requests{resource="cpu"})
-        ) < 2
+        sum(kube_pod_container_resource_requests{resource="cpu"})
+        /
+        sum(kube_node_status_allocatable{resource="cpu"})
+        > 0.85
       for: 5m
       labels:
         severity: warning
         component: cluster
       annotations:
         summary: "Cluster CPU capacity low"
-        description: "Only {{ $value }} CPU cores available cluster-wide. Consider adding nodes or enabling Cluster Autoscaler."
+        description: "{{ $value | humanizePercentage }} of allocatable CPU is already requested. Consider adding nodes or a node autoscaler."
 
     # Alert when cluster memory is near capacity
     - alert: ClusterMemoryPressure
       expr: |
-        (
-          sum(kube_node_status_allocatable{resource="memory"})
-          -
-          sum(kube_pod_container_resource_requests{resource="memory"})
-        ) / (1024 * 1024 * 1024) < 4
+        sum(kube_pod_container_resource_requests{resource="memory"})
+        /
+        sum(kube_node_status_allocatable{resource="memory"})
+        > 0.85
       for: 5m
       labels:
         severity: warning
         component: cluster
       annotations:
         summary: "Cluster memory capacity low"
-        description: "Only {{ $value }}GB memory available cluster-wide."
+        description: "{{ $value | humanizePercentage }} of allocatable memory is already requested."
 
     # Alert on node not ready
     - alert: NodeNotReady
@@ -715,7 +708,6 @@ spec:
 Apply the monitoring configurations:
 
 ```bash
-kubectl apply -f k8s/servicemonitor.yaml
 kubectl apply -f k8s/prometheus-rules.yaml
 
 # Verify PrometheusRule is loaded
@@ -729,7 +721,7 @@ kubectl get prometheusrule -n monitoring
 
 ### Dashboard 1: HPA Overview
 
-Create `grafana-dashboards/hpa-overview.json`:
+Create `grafana-dashboards/hpa-overview.json`. The outer `dashboard` key is the format of Grafana's HTTP API (`POST /api/dashboards/db`); drop it if you paste the JSON into the import dialog.
 
 ```json
 {
@@ -740,7 +732,7 @@ Create `grafana-dashboards/hpa-overview.json`:
     "panels": [
       {
         "title": "Current vs Desired Replicas",
-        "type": "graph",
+        "type": "timeseries",
         "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
         "targets": [
           {
@@ -773,11 +765,11 @@ Create `grafana-dashboards/hpa-overview.json`:
       },
       {
         "title": "CPU Utilization vs Target",
-        "type": "graph",
+        "type": "timeseries",
         "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
         "targets": [
           {
-            "expr": "sum(rate(container_cpu_usage_seconds_total{namespace=\"default\",pod=~\"php-apache.*\"}[5m])) by (pod) / sum(kube_pod_container_resource_requests{namespace=\"default\",pod=~\"php-apache.*\",resource=\"cpu\"}) by (pod) * 100",
+            "expr": "sum(rate(container_cpu_usage_seconds_total{namespace=\"default\",pod=~\"php-apache.*\",container!=\"\"}[5m])) by (pod) / sum(kube_pod_container_resource_requests{namespace=\"default\",pod=~\"php-apache.*\",resource=\"cpu\"}) by (pod) * 100",
             "legendFormat": "{{ pod }} CPU %",
             "refId": "A"
           },
@@ -790,8 +782,7 @@ Create `grafana-dashboards/hpa-overview.json`:
         "fieldConfig": {
           "defaults": {
             "unit": "percent",
-            "min": 0,
-            "max": 100
+            "min": 0
           }
         }
       },
@@ -830,39 +821,6 @@ Create `grafana-dashboards/hpa-overview.json`:
             }
           }
         }
-      },
-      {
-        "title": "Average Response Time",
-        "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 20},
-        "targets": [
-          {
-            "expr": "histogram_quantile(0.95, rate(http_request_duration_seconds_bucket{namespace=\"default\",pod=~\"php-apache.*\"}[5m]))",
-            "legendFormat": "P95 Latency",
-            "refId": "A"
-          },
-          {
-            "expr": "histogram_quantile(0.99, rate(http_request_duration_seconds_bucket{namespace=\"default\",pod=~\"php-apache.*\"}[5m]))",
-            "legendFormat": "P99 Latency",
-            "refId": "B"
-          }
-        ]
-      },
-      {
-        "title": "Request Rate",
-        "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 20},
-        "targets": [
-          {
-            "expr": "sum(rate(http_requests_total{namespace=\"default\",pod=~\"php-apache.*\"}[5m]))",
-            "legendFormat": "Requests/sec"
-          }
-        ],
-        "fieldConfig": {
-          "defaults": {
-            "unit": "reqps"
-          }
-        }
       }
     ],
     "refresh": "30s",
@@ -880,8 +838,8 @@ Create comprehensive resource monitoring dashboard:
 
 ```bash
 # Download pre-built Kubernetes dashboards
-# Dashboard ID 15661 - Kubernetes Cluster Monitoring
-# Dashboard ID 15760 - Kubernetes Views / Global
+# Dashboard ID 15757 - Kubernetes / Views / Global
+# Dashboard ID 15760 - Kubernetes / Views / Pods
 
 # Import via Grafana UI:
 # 1. Go to Dashboards → Import
@@ -1024,10 +982,8 @@ data:
 Apply dashboard:
 
 ```bash
+# Grafana's sidecar watches for the grafana_dashboard label and loads it; no restart needed
 kubectl apply -f k8s/grafana-dashboards.yaml
-
-# Restart Grafana to pick up new dashboard
-kubectl rollout restart deployment -n monitoring prometheus-grafana
 ```
 
 ## Part 5: AlertManager Configuration
@@ -1036,7 +992,7 @@ kubectl rollout restart deployment -n monitoring prometheus-grafana
 
 #### Slack Integration
 
-Update AlertManager config in Helm values or via ConfigMap:
+Put the whole configuration in a Secret, since it contains credentials. Create `k8s/alertmanager-secret.yaml`:
 
 ```yaml
 apiVersion: v1
@@ -1054,7 +1010,7 @@ stringData:
     route:
       group_by: ['alertname', 'cluster', 'service']
       group_wait: 10s
-      group_interval: 10s
+      group_interval: 5m
       repeat_interval: 12h
       receiver: 'slack-notifications'
       routes:
@@ -1064,7 +1020,6 @@ stringData:
       - match:
           severity: critical
         receiver: 'slack-critical'
-        continue: true
       - match:
           severity: warning
         receiver: 'slack-warnings'
@@ -1076,14 +1031,14 @@ stringData:
       slack_configs:
       - channel: '#kubernetes-alerts'
         title: 'Kubernetes Alert'
-        text: '{{ range .Alerts }}{{ .Annotations.summary }}\n{{ .Annotations.description }}\n{{ end }}'
+        text: "{{ range .Alerts }}{{ .Annotations.summary }}\n{{ .Annotations.description }}\n{{ end }}"
         send_resolved: true
 
     - name: 'slack-critical'
       slack_configs:
       - channel: '#kubernetes-critical'
         title: ':fire: CRITICAL Alert'
-        text: '{{ range .Alerts }}*{{ .Labels.alertname }}*\n{{ .Annotations.summary }}\n{{ .Annotations.description }}\n{{ end }}'
+        text: "{{ range .Alerts }}*{{ .Labels.alertname }}*\n{{ .Annotations.summary }}\n{{ .Annotations.description }}\n{{ end }}"
         send_resolved: true
         color: 'danger'
 
@@ -1091,7 +1046,7 @@ stringData:
       slack_configs:
       - channel: '#kubernetes-warnings'
         title: ':warning: Warning Alert'
-        text: '{{ range .Alerts }}*{{ .Labels.alertname }}*\n{{ .Annotations.summary }}\n{{ end }}'
+        text: "{{ range .Alerts }}*{{ .Labels.alertname }}*\n{{ .Annotations.summary }}\n{{ end }}"
         send_resolved: true
         color: 'warning'
 
@@ -1134,27 +1089,34 @@ receivers:
 receivers:
 - name: 'pagerduty'
   pagerduty_configs:
-  - service_key: 'YOUR_PAGERDUTY_SERVICE_KEY'
-    description: '{{ .GroupLabels.alertname }}: {{ .Annotations.summary }}'
-    severity: '{{ .Labels.severity }}'
+  - routing_key: 'YOUR_EVENTS_API_V2_KEY'
+    description: '{{ .CommonLabels.alertname }}: {{ .CommonAnnotations.summary }}'
+    severity: '{{ .CommonLabels.severity }}'
 ```
+
+The email and PagerDuty snippets are fragments: add each receiver to the same Secret and point a route at it.
 
 ### Apply AlertManager Configuration
 
 ```bash
-# Apply secret
+# Apply the secret
 kubectl apply -f k8s/alertmanager-secret.yaml
-
-# Or update via Helm
-helm upgrade prometheus prometheus-community/kube-prometheus-stack \
-  --namespace monitoring \
-  --reuse-values \
-  --set alertmanager.config.global.slack_api_url='https://hooks.slack.com/...' \
-  --set alertmanager.config.route.receiver='slack-notifications'
-
-# Restart AlertManager
-kubectl rollout restart statefulset -n monitoring alertmanager-prometheus-kube-prom-alertmanager
 ```
+
+The operator reads this Secret only when told to. In the CDK values, replace the `alertmanager.config` block with a reference to it and run `cdk deploy` again. Do not run `helm upgrade` against a release that CDK manages; the next deploy would revert it.
+
+```typescript
+alertmanager: {
+  enabled: true,
+  alertmanagerSpec: {
+    useExistingSecret: true,
+    configSecret: 'alertmanager-config', // must contain the key alertmanager.yaml
+    // ... storage and resources as before ...
+  },
+},
+```
+
+Later edits to the Secret are picked up by the config-reloader sidecar without a restart.
 
 ## Part 6: Threshold Tuning Strategies
 
@@ -1163,7 +1125,7 @@ kubectl rollout restart statefulset -n monitoring alertmanager-prometheus-kube-p
 ```
 desiredReplicas = ceil[currentReplicas * (currentMetricValue / targetMetricValue)]
 
-Target Utilization = (Sum of Pod Resource Usage) / (Sum of Pod Resource Requests)
+currentMetricValue (Utilization) = (Sum of Pod Resource Usage) / (Sum of Pod Resource Requests)
 ```
 
 ### Step 1: Baseline Measurement
@@ -1172,11 +1134,8 @@ Target Utilization = (Sum of Pod Resource Usage) / (Sum of Pod Resource Requests
 # Run application under normal load for 1 hour
 kubectl run baseline-load --image=busybox:1.36 --restart=Never -- /bin/sh -c "while true; do wget -q -O- http://php-apache; sleep 0.1; done"
 
-# Collect metrics
-kubectl top pods -l app=php-apache --watch > baseline-metrics.txt
-
-# Query Prometheus for average CPU usage
-# PromQL: avg(rate(container_cpu_usage_seconds_total{pod=~"php-apache.*"}[1h]))
+# Then query Prometheus for average CPU usage per pod
+# PromQL: avg(sum by (pod) (rate(container_cpu_usage_seconds_total{pod=~"php-apache.*",container!=""}[1h])))
 
 # Example result: 150m (0.15 cores)
 ```
@@ -1195,11 +1154,14 @@ kubectl port-forward svc/php-apache 8080:80 &
 
 # Note: hey's -q is a rate limit PER WORKER, and -c defaults to 50 workers.
 # Total rate = c x q, so pin -c explicitly.
-# Light load: 10 req/s  (1 worker x 10 QPS)
+# Baseline: 10 req/s  (1 worker x 10 QPS)
 hey -z 5m -c 1 -q 10 http://localhost:8080/
 
-# Medium load: 50 req/s  (5 workers x 10 QPS)
+# Light load: 50 req/s  (5 workers x 10 QPS)
 hey -z 5m -c 5 -q 10 http://localhost:8080/
+
+# Medium load: 100 req/s  (10 workers x 10 QPS)
+hey -z 5m -c 10 -q 10 http://localhost:8080/
 
 # Heavy load: 200 req/s  (20 workers x 10 QPS)
 hey -z 5m -c 20 -q 10 http://localhost:8080/
@@ -1210,14 +1172,14 @@ kubectl top pods -l app=php-apache
 
 ### Step 3: Calculate Optimal Thresholds
 
-**Example Data:**
+**Example Data** (illustrative numbers; the replica count is held fixed at each level so the HPA does not move the measurement):
 
 | Load Level | Requests/sec | Avg CPU per Pod | Replicas | CPU % of Request (200m) |
 |------------|--------------|-----------------|----------|-------------------------|
 | Baseline   | 10           | 50m             | 1        | 25%                     |
 | Light      | 50           | 120m            | 1        | 60%                     |
-| Medium     | 100          | 180m            | 2        | 90%                     |
-| Heavy      | 200          | 160m            | 3        | 80%                     |
+| Medium     | 100          | 180m            | 1        | 90%                     |
+| Heavy      | 200          | 180m            | 2        | 90%                     |
 
 **Analysis:**
 
@@ -1226,16 +1188,16 @@ kubectl top pods -l app=php-apache
 
 # At 50 req/s:
 # - CPU usage: 120m (60%)
-# - HPA triggers scale-up to 2 pods
-# - New CPU per pod: 60m (30%)
-# - System stable
+# - HPA triggers scale-up: ceil(1 x 60/50) = 2 pods
+# - New CPU per pod: about 60m (30%) if CPU scales linearly with load
+# - ceil(2 x 30/50) = 2, so the system is stable
 
 # Conclusion: 50% target is appropriate
 
 # If we used 70% target:
 # - At 50 req/s, CPU would be 120m (60% < 70%)
 # - No scale-up
-# - At 100 req/s, CPU hits 180m (90%)
+# - At 100 req/s, the single pod hits 180m (90%) before a second one starts
 # - Late scale-up, potential latency spike
 ```
 
@@ -1361,23 +1323,30 @@ behavior:
 Create a monitoring query dashboard:
 
 ```promql
-# 1. Average CPU utilization over time
-avg(rate(container_cpu_usage_seconds_total{pod=~"php-apache.*"}[5m]))
+# 1. CPU utilization as the HPA sees it
+sum(rate(container_cpu_usage_seconds_total{pod=~"php-apache.*",container!=""}[5m]))
   /
-avg(kube_pod_container_resource_requests{pod=~"php-apache.*",resource="cpu"})
+sum(kube_pod_container_resource_requests{pod=~"php-apache.*",resource="cpu"})
 
 # 2. HPA scaling frequency
 changes(kube_horizontalpodautoscaler_status_current_replicas[1h])
 
-# 3. Time in different replica counts
-count_over_time(kube_horizontalpodautoscaler_status_current_replicas[24h])
+# 3. Fraction of the last 24h spent at maxReplicas
+avg_over_time(
+  (
+    kube_horizontalpodautoscaler_status_current_replicas
+    >= bool
+    kube_horizontalpodautoscaler_spec_max_replicas
+  )[24h:1m]
+)
 
-# 4. Cost per request (estimate)
+# 4. CPU cost per request, assuming $0.04 per core-hour
+# (needs an app that exports http_requests_total; php-apache does not)
 (
-  sum(kube_pod_container_resource_requests{pod=~"php-apache.*",resource="cpu"}) * 0.04
+  sum(kube_pod_container_resource_requests{pod=~"my-app.*",resource="cpu"}) * 0.04 / 3600
 )
 /
-sum(rate(http_requests_total{pod=~"php-apache.*"}[5m]))
+sum(rate(http_requests_total{pod=~"my-app.*"}[5m]))
 ```
 
 ## Part 7: Testing the Complete Setup
@@ -1390,9 +1359,8 @@ kubectl run load-test-normal --image=busybox:1.36 --restart=Never -- /bin/sh -c 
 
 # Monitor in Grafana
 # - HPA dashboard shows gradual scale-up
-# - CPU stays around target (50%)
+# - CPU settles near the target (50%)
 # - No alerts triggered
-# - Replicas: 1 → 2 → 3 (stabilizes)
 
 # Clean up
 kubectl delete pod load-test-normal
@@ -1403,40 +1371,38 @@ kubectl delete pod load-test-normal
 ```bash
 # Generate sudden spike
 for i in {1..10}; do
-  kubectl run load-spike-$i --image=busybox:1.36 --restart=Never -- /bin/sh -c "while true; do wget -q -O- http://php-apache; done" &
+  kubectl run load-spike-$i --image=busybox:1.36 --restart=Never -- /bin/sh -c "while true; do wget -q -O- http://php-apache; done"
 done
 
-# Expected behavior:
-# T+0s:   Spike detected
-# T+30s:  HPA scales to 5 replicas
-# T+60s:  HPA scales to 8 replicas
-# T+90s:  Stable at 8 replicas
+# Expected behavior: replicas climb in steps (at most +100% or +4 pods per 15s, Part 3)
+# until CPU returns to the target or maxReplicas (10) is reached
 
-# Alerts triggered:
-# - HPAMaxedOut (if hits 10 replicas)
-# - HighCPUUsageBeforeScaling
+# Alerts that can fire:
+# - HighCPUUsageBeforeScaling (over 90% for 3 minutes)
+# - HPAMaxedOut (at 10 replicas for 5 minutes)
 
 # Stop spike
-kubectl delete pod -l run=load-spike
+for i in {1..10}; do kubectl delete pod load-spike-$i; done
 ```
 
 ### Scenario 3: Cluster Capacity Test
 
 ```bash
-# Scale up beyond cluster capacity
-kubectl scale deployment php-apache --replicas=20
+# Scale up beyond cluster capacity. Move the HPA bounds: `kubectl scale` alone would be
+# overwritten by the HPA at its next sync
+kubectl patch hpa php-apache-hpa -p '{"spec":{"minReplicas":20,"maxReplicas":20}}'
 
 # Expected:
 # - Pods go to Pending state
-# - PodsPendingScheduling alert fires
-# - ClusterCPUPressure alert fires (if no Cluster Autoscaler)
-# - Cluster Autoscaler adds nodes (if enabled)
+# - PodsPendingScheduling fires after 10 minutes
+# - ClusterCPUPressure fires after 5 minutes
+# - A node autoscaler, if you installed one (Part 2), adds nodes and both alerts clear
 
 # Check pending pods
 kubectl get pods | grep Pending
 
-# Scale back down
-kubectl scale deployment php-apache --replicas=2
+# Restore the original bounds
+kubectl patch hpa php-apache-hpa -p '{"spec":{"minReplicas":1,"maxReplicas":10}}'
 ```
 
 ## Part 8: Cleanup
@@ -1447,15 +1413,14 @@ kubectl scale deployment php-apache --replicas=2
 # Delete PrometheusRules
 kubectl delete prometheusrule -n monitoring hpa-alerts
 
-# Delete ServiceMonitor
-kubectl delete servicemonitor -n default php-apache-monitor
+# Option A (CDK): remove the Helm chart from the stack and redeploy
+cdk deploy -c adminArn=$ADMIN_ARN -c adminCidr=$ADMIN_CIDR
 
-# Uninstall Prometheus stack
+# Option B (manual Helm install) only
 helm uninstall prometheus -n monitoring
 
-# Or via CDK (remove from stack and redeploy)
-# Comment out Prometheus Helm chart in CDK code
-cdk deploy
+# The PVCs, and their EBS volumes, survive the uninstall
+kubectl delete pvc --all -n monitoring
 
 # Delete monitoring namespace
 kubectl delete namespace monitoring
@@ -1472,8 +1437,8 @@ kubectl delete namespace monitoring
 - [ ] Application metrics exposed (if using custom metrics)
 
 ✅ **Storage & Retention**
-- [ ] Prometheus storage configured (50GB recommended)
-- [ ] Retention period set (30 days minimum)
+- [ ] Prometheus storage sized for your series count, with `retentionSize` below the volume size
+- [ ] Retention period set
 - [ ] Grafana dashboards backed up
 
 ✅ **Alerting**
@@ -1498,28 +1463,28 @@ kubectl delete namespace monitoring
 
 | Alert | Threshold | Rationale |
 |-------|-----------|-----------|
-| **HPAMaxedOut** | 95% of maxReplicas for 5 min | Early warning before hitting limit |
+| **HPAMaxedOut** | current replicas = maxReplicas for 5 min | The HPA can no longer react |
 | **HighCPUUsage** | >90% of requests for 3 min | Indicates scaling may be delayed |
 | **HighMemoryUsage** | >90% of limits for 5 min | Prevent OOMKills |
 | **PodsPending** | Any pods pending for 10 min | Capacity issue |
-| **ClusterCPUPressure** | <2 cores available | Proactive capacity planning |
-| **HPAScalingThrashing** | >0.5 changes/min for 30 min | Configuration issue |
+| **ClusterCPUPressure** | >85% of allocatable CPU requested for 5 min | Proactive capacity planning |
+| **HPAScalingThrashing** | >6 changes in 15 min, for 30 min | Configuration issue |
 
 ### Cost Optimization via Monitoring
 
-```bash
+```promql
 # Query to identify over-provisioned resources
 # (Requested but not used)
 
 # CPU waste
 sum(kube_pod_container_resource_requests{resource="cpu"})
 -
-sum(rate(container_cpu_usage_seconds_total[1d]))
+sum(rate(container_cpu_usage_seconds_total{container!=""}[1d]))
 
 # Memory waste
 sum(kube_pod_container_resource_requests{resource="memory"})
 -
-sum(container_memory_working_set_bytes)
+sum(container_memory_working_set_bytes{container!=""})
 
 # Right-sizing recommendation:
 # Set requests to P95 usage + 20% buffer
@@ -1545,28 +1510,6 @@ This guide established production-grade monitoring for Kubernetes autoscaling:
 3. **Alerting**: Configured AlertManager with multi-channel notifications
 4. **Threshold Tuning**: Established data-driven approach to optimization
 5. **Testing**: Validated monitoring under various load scenarios
-
-### Implementation Checklist
-
-**Week 1: Foundation**
-- [ ] Deploy Prometheus stack
-- [ ] Configure basic dashboards
-- [ ] Verify metrics collection
-
-**Week 2: Alerting**
-- [ ] Create PrometheusRules
-- [ ] Configure notification channels
-- [ ] Test alert routing
-
-**Week 3: Optimization**
-- [ ] Collect baseline metrics
-- [ ] Perform load testing
-- [ ] Tune HPA thresholds
-
-**Week 4: Production**
-- [ ] Document runbooks
-- [ ] Train team on dashboards
-- [ ] Establish review cadence
 
 ### Next Steps
 

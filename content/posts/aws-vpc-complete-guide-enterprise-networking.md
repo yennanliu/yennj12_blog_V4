@@ -119,7 +119,7 @@ graph TB
 
 ### 2. Hub and Spoke Architecture
 
-Centralized connectivity model for multiple VPCs:
+Centralized connectivity model for multiple VPCs. The spokes attach to a Transit Gateway, not to the hub through VPC peering: peering is not transitive, so spokes could not reach on-premises or each other through a peered hub. Transit Gateway route tables decide which spokes may talk to each other, and send traffic through the firewall in the hub.
 
 ```mermaid
 graph TB
@@ -136,11 +136,14 @@ graph TB
         TEST[Test VPC<br/>10.3.0.0/16]
     end
 
-    HUB -.->|VPC Peering| PROD
-    HUB -.->|VPC Peering| DEV
-    HUB -.->|VPC Peering| TEST
+    TGW[Transit Gateway]
 
-    OnPrem[On-Premises] -->|VPN/Direct Connect| HUB
+    HUB <--> TGW
+    PROD <--> TGW
+    DEV <--> TGW
+    TEST <--> TGW
+
+    OnPrem[On-Premises] -->|VPN/Direct Connect| TGW
 ```
 
 ### 3. Multi-Account Network Architecture
@@ -183,48 +186,59 @@ graph TB
 
 ## Common Enterprise Network Components
 
+> The Java snippets use AWS SDK for Java 2.x. They leave out imports, constructors, loggers and small helper methods, so read them as excerpts, not as complete classes.
+
 ### 1. Internal Network Segments
 
 ```java
 @Component
 public class NetworkSegmentManager {
 
-    @Value("${aws.vpc.production.cidr}")
-    private String productionCidr;
+    private final Ec2Client ec2Client;
 
-    @Value("${aws.vpc.development.cidr}")
-    private String developmentCidr;
-
+    // Third octets for one 10.0.0.0/16 VPC: each tier gets its own range of /24 subnets
     public enum NetworkTier {
-        PUBLIC("Public", "0.0.0.0/0"),
-        PRIVATE_APP("Private-App", "10.0.0.0/8"),
-        PRIVATE_DATA("Private-Data", "172.16.0.0/12"),
-        MANAGEMENT("Management", "192.168.0.0/16");
+        PUBLIC("Public", 0),          // 10.0.0.0/24, 10.0.1.0/24, ...
+        PRIVATE_APP("Private-App", 16),   // 10.0.16.0/24, ...
+        PRIVATE_DATA("Private-Data", 32), // 10.0.32.0/24, ...
+        MANAGEMENT("Management", 48);     // 10.0.48.0/24, ...
 
         private final String name;
-        private final String defaultCidr;
+        private final int firstThirdOctet;
 
-        NetworkTier(String name, String defaultCidr) {
+        NetworkTier(String name, int firstThirdOctet) {
             this.name = name;
-            this.defaultCidr = defaultCidr;
+            this.firstThirdOctet = firstThirdOctet;
         }
 
         public String getName() { return name; }
-        public String getDefaultCidr() { return defaultCidr; }
+
+        public String cidrFor(int azIndex) {  // azIndex 0-15
+            return "10.0." + (firstThirdOctet + azIndex) + ".0/24";
+        }
     }
 
-    public Subnet createSubnet(NetworkTier tier, String availabilityZone) {
-        return Subnet.builder()
-            .vpcId(getVpcId())
-            .cidrBlock(calculateSubnetCidr(tier))
+    public String createSubnet(String vpcId, NetworkTier tier, String availabilityZone, int azIndex) {
+        String subnetId = ec2Client.createSubnet(CreateSubnetRequest.builder()
+            .vpcId(vpcId)
+            .cidrBlock(tier.cidrFor(azIndex))
             .availabilityZone(availabilityZone)
-            .mapPublicIpOnLaunch(tier == NetworkTier.PUBLIC)
-            .tags(Map.of(
-                "Name", tier.getName() + "-" + availabilityZone,
-                "Tier", tier.getName(),
-                "Environment", getCurrentEnvironment()
-            ))
-            .build();
+            .tagSpecifications(TagSpecification.builder()
+                .resourceType(ResourceType.SUBNET)
+                .tags(
+                    Tag.builder().key("Name").value(tier.getName() + "-" + availabilityZone).build(),
+                    Tag.builder().key("Tier").value(tier.getName()).build())
+                .build())
+            .build()).subnet().subnetId();
+
+        if (tier == NetworkTier.PUBLIC) {
+            // Not a CreateSubnet parameter: it is set in a second call
+            ec2Client.modifySubnetAttribute(ModifySubnetAttributeRequest.builder()
+                .subnetId(subnetId)
+                .mapPublicIpOnLaunch(AttributeBooleanValue.builder().value(true).build())
+                .build());
+        }
+        return subnetId;
     }
 }
 ```
@@ -238,44 +252,39 @@ public class NetworkFirewallService {
     private final Ec2Client ec2Client;
     private final NetworkFirewallClient firewallClient;
 
-    public NetworkFirewallService(Ec2Client ec2Client,
-                                 NetworkFirewallClient firewallClient) {
-        this.ec2Client = ec2Client;
-        this.firewallClient = firewallClient;
-    }
+    // Rule groups (threat intelligence, domain lists, application rules) are created first
+    public String createEnterpriseFirewallPolicy(List<String> statefulRuleGroupArns) {
 
-    public FirewallPolicy createEnterpriseFirewallPolicy() {
+        List<StatefulRuleGroupReference> references = new ArrayList<>();
+        for (int i = 0; i < statefulRuleGroupArns.size(); i++) {
+            references.add(StatefulRuleGroupReference.builder()
+                .resourceArn(statefulRuleGroupArns.get(i))
+                .priority(i + 1)  // Required with strict ordering; lowest number runs first
+                .build());
+        }
 
-        List<StatelessRule> statelessRules = Arrays.asList(
-            createDenyRule("DENY_ALL_FROM_INTERNET", 1, "0.0.0.0/0"),
-            createAllowRule("ALLOW_HTTPS", 2, "443"),
-            createAllowRule("ALLOW_HTTP", 3, "80")
-        );
-
-        List<StatefulRuleGroup> statefulRules = Arrays.asList(
-            createThreatIntelligenceRules(),
-            createDomainBlockingRules(),
-            createApplicationRules()
-        );
-
-        return FirewallPolicy.builder()
+        FirewallPolicy policy = FirewallPolicy.builder()
+            // Hand everything to the stateful engine. Do not add a stateless
+            // "deny 0.0.0.0/0" rule: stateless rules run first and would drop all traffic
             .statelessDefaultActions("aws:forward_to_sfe")
             .statelessFragmentDefaultActions("aws:forward_to_sfe")
-            .statelessRuleGroupReferences(
-                statelessRules.stream()
-                    .map(this::createRuleGroupReference)
-                    .collect(Collectors.toList())
-            )
-            .statefulRuleGroupReferences(
-                statefulRules.stream()
-                    .map(this::createStatefulRuleGroupReference)
-                    .collect(Collectors.toList())
-            )
+            .statefulEngineOptions(StatefulEngineOptions.builder()
+                .ruleOrder(RuleOrder.STRICT_ORDER)
+                .build())
+            // Default deny: only traffic that a stateful rule passes gets through
+            .statefulDefaultActions("aws:drop_established", "aws:alert_established")
+            .statefulRuleGroupReferences(references)
             .build();
+
+        return firewallClient.createFirewallPolicy(CreateFirewallPolicyRequest.builder()
+            .firewallPolicyName("enterprise-policy")
+            .firewallPolicy(policy)
+            .build()).firewallPolicyResponse().firewallPolicyArn();
     }
 
     public void deployFirewallToVPC(String vpcId, String firewallPolicyArn) {
         try {
+            // One dedicated firewall subnet per Availability Zone
             List<SubnetMapping> firewallSubnets = getFirewallSubnets(vpcId);
 
             CreateFirewallRequest request = CreateFirewallRequest.builder()
@@ -283,23 +292,37 @@ public class NetworkFirewallService {
                 .firewallPolicyArn(firewallPolicyArn)
                 .vpcId(vpcId)
                 .subnetMappings(firewallSubnets)
-                .tags(Map.of(
-                    "Environment", "production",
-                    "Purpose", "enterprise-security",
-                    "ManagedBy", "infrastructure-team"
-                ))
+                .tags(
+                    Tag.builder().key("Environment").value("production").build(),
+                    Tag.builder().key("ManagedBy").value("infrastructure-team").build()
+                )
                 .build();
 
-            CreateFirewallResponse response = firewallClient.createFirewall(request);
+            String firewallArn = firewallClient.createFirewall(request).firewall().firewallArn();
+            log.info("Firewall creation started: {}", firewallArn);
 
-            log.info("Firewall deployed successfully: {}", response.firewall().firewallArn());
-
-            updateRouteTablesForFirewall(vpcId, response.firewall().firewallArn());
+            // Creation is asynchronous. Routes point at the firewall endpoint in each AZ, and
+            // those IDs only exist once describeFirewall reports the firewall as READY
+            Map<String, String> endpointIdByAz = waitForFirewallEndpoints(firewallArn);
+            updateRouteTablesForFirewall(vpcId, endpointIdByAz);
 
         } catch (Exception e) {
             log.error("Failed to deploy firewall to VPC {}: {}", vpcId, e.getMessage());
             throw new NetworkFirewallDeploymentException("Firewall deployment failed", e);
         }
+    }
+
+    private Map<String, String> waitForFirewallEndpoints(String firewallArn) throws InterruptedException {
+        for (int attempt = 0; attempt < 60; attempt++) {
+            FirewallStatus status = firewallClient.describeFirewall(r -> r.firewallArn(firewallArn))
+                .firewallStatus();
+            if (status.status() == FirewallStatusValue.READY) {
+                return status.syncStates().entrySet().stream().collect(Collectors.toMap(
+                    Map.Entry::getKey, e -> e.getValue().attachment().endpointId()));
+            }
+            Thread.sleep(15_000);
+        }
+        throw new IllegalStateException("Firewall not READY after 15 minutes: " + firewallArn);
     }
 }
 ```
@@ -322,18 +345,16 @@ VPC peering connection is a networking connection between two VPCs that enables 
 
 ### VPC Peering Configuration
 
-> **Caveat:** `setupPeeringMonitoring` at the end of this block creates an alarm on an `AWS/VPC` namespace metric `VPCPeeringConnectionState` — neither the namespace nor the metric exists. Peering health is checked with `DescribeVpcPeeringConnections` (status code) and traffic across the peering is observed through VPC Flow Logs, not CloudWatch metrics.
+There is no CloudWatch metric for the state of a peering connection. Check the state with `DescribeVpcPeeringConnections`, and look at the traffic that crosses it in VPC Flow Logs.
 
 ```java
 @Service
 public class VPCPeeringService {
 
     private final Ec2Client ec2Client;
-    private final CloudWatchClient cloudWatchClient;
 
-    public VPCPeeringService(Ec2Client ec2Client, CloudWatchClient cloudWatchClient) {
+    public VPCPeeringService(Ec2Client ec2Client) {
         this.ec2Client = ec2Client;
-        this.cloudWatchClient = cloudWatchClient;
     }
 
     public VPCPeeringConnection createVPCPeering(VPCPeeringRequest peeringRequest) {
@@ -371,11 +392,11 @@ public class VPCPeeringService {
                 .status(response.vpcPeeringConnection().status().code().toString())
                 .build();
 
+            // The peer side must accept. This client can only do that when both VPCs are in the
+            // same account and Region; otherwise accept with a client for the peer account/Region
             if (peeringRequest.isAutoAccept()) {
                 acceptVPCPeering(connection.getPeeringConnectionId());
             }
-
-            setupPeeringMonitoring(connection);
 
             log.info("VPC Peering connection created: {}",
                     connection.getPeeringConnectionId());
@@ -395,8 +416,7 @@ public class VPCPeeringService {
                     .vpcPeeringConnectionId(peeringConnectionId)
                     .build();
 
-            AcceptVpcPeeringConnectionResponse response =
-                ec2Client.acceptVpcPeeringConnection(request);
+            ec2Client.acceptVpcPeeringConnection(request);
 
             log.info("VPC Peering connection accepted: {}", peeringConnectionId);
 
@@ -443,37 +463,15 @@ public class VPCPeeringService {
         }
     }
 
-    private void setupPeeringMonitoring(VPCPeeringConnection connection) {
-        try {
-            // Create CloudWatch alarms for peering connection health
-            PutMetricAlarmRequest alarmRequest = PutMetricAlarmRequest.builder()
-                .alarmName("vpc-peering-" + connection.getPeeringConnectionId() + "-state")
-                .alarmDescription("Monitor VPC Peering Connection State")
-                .metricName("VPCPeeringConnectionState")
-                .namespace("AWS/VPC")
-                .statistic(Statistic.MAXIMUM)
-                .dimensions(
-                    Dimension.builder()
-                        .name("VPCPeeringConnectionId")
-                        .value(connection.getPeeringConnectionId())
-                        .build()
-                )
-                .period(300)
-                .evaluationPeriods(2)
-                .threshold(1.0)
-                .comparisonOperator(ComparisonOperator.LESS_THAN_THRESHOLD)
-                .treatMissingData("breaching")
-                .build();
-
-            cloudWatchClient.putMetricAlarm(alarmRequest);
-
-        } catch (Exception e) {
-            log.warn("Failed to setup monitoring for peering connection {}: {}",
-                    connection.getPeeringConnectionId(), e.getMessage());
-        }
+    // "active", "pending-acceptance", "failed", "expired", ...
+    public String getPeeringState(String peeringConnectionId) {
+        return ec2Client.describeVpcPeeringConnections(r -> r.vpcPeeringConnectionIds(peeringConnectionId))
+            .vpcPeeringConnections().get(0).status().codeAsString();
     }
 }
 ```
+
+Routes alone do not open traffic: the security groups on both sides must also allow the peer VPC's CIDR.
 
 ### VPC Peering Limitations and Considerations
 
@@ -481,21 +479,21 @@ public class VPCPeeringService {
 |------------|-------------|------------|
 | **Transitive Routing** | No transitive routing between peered VPCs | Use Transit Gateway |
 | **Overlapping CIDRs** | Cannot peer VPCs with overlapping IP ranges | Plan CIDR blocks carefully |
-| **Single Point of Failure** | One-to-one relationship | Multiple peering connections |
-| **Regional Limitations** | Cross-region peering has bandwidth limits | Consider data transfer costs |
+| **One Pair Per Connection** | Each connection joins exactly two VPCs, so a full mesh grows as n(n-1)/2 | Use Transit Gateway beyond a handful of VPCs |
+| **Cross-Region Differences** | Traffic is billed at inter-Region data transfer rates, and a security group cannot reference a group in the peer VPC | Budget for the transfer; use CIDR rules in security groups |
 
 ## Enterprise VPC Management
 
 ### 1. VPC Lifecycle Management
 
-> **Caveat:** the Flow Log format in `enableFlowLogs` uses `${windowstart} ${windowend} ${flowlogstatus}`, which are not Flow Log fields — the real names are `${start} ${end} ${log-status}`. A CloudWatch Logs destination also requires `deliverLogsPermissionArn` (an IAM role Flow Logs can assume), which the request omits.
+Sending Flow Logs to CloudWatch Logs needs an IAM role that `vpc-flow-logs.amazonaws.com` can assume, with permission to write to the log group. The code passes its ARN as `deliverLogsPermissionArn`.
 
 ```java
 @Service
 public class VPCLifecycleManager {
 
     private final Ec2Client ec2Client;
-    private final CloudFormationClient cfnClient;
+    private final String flowLogsRoleArn;
 
     public VPCCreationResult createEnterpriseVPC(EnterpriseVPCRequest request) {
 
@@ -519,11 +517,12 @@ public class VPCLifecycleManager {
             // Create Internet Gateway
             String igwId = createInternetGateway(vpcId);
 
-            // Create NAT Gateway
-            String natGatewayId = createNATGateway(publicSubnetIds.get(0));
+            // One NAT Gateway per AZ, so losing an AZ does not cut off the others.
+            // Each one is billed per hour and per GB
+            List<String> natGatewayIds = createNATGateways(publicSubnetIds);
 
             // Configure route tables
-            configureRouteTables(vpcId, igwId, natGatewayId,
+            configureRouteTables(vpcId, igwId, natGatewayIds,
                                publicSubnetIds, privateSubnetIds);
 
             // Setup security groups
@@ -537,7 +536,7 @@ public class VPCLifecycleManager {
                 .publicSubnetIds(publicSubnetIds)
                 .privateSubnetIds(privateSubnetIds)
                 .internetGatewayId(igwId)
-                .natGatewayId(natGatewayId)
+                .natGatewayIds(natGatewayIds)
                 .securityGroupIds(securityGroupIds)
                 .status("CREATED")
                 .build();
@@ -557,16 +556,22 @@ public class VPCLifecycleManager {
                 .logDestination("arn:aws:logs:" + getCurrentRegion() + ":" +
                                getCurrentAccountId() + ":log-group:/aws/vpc/flowlogs")
                 .logDestinationType(LogDestinationType.CLOUD_WATCH_LOGS)
+                .deliverLogsPermissionArn(flowLogsRoleArn)
                 .logFormat("${version} ${account-id} ${interface-id} ${srcaddr} ${dstaddr} " +
                           "${srcport} ${dstport} ${protocol} ${packets} ${bytes} " +
-                          "${windowstart} ${windowend} ${action} ${flowlogstatus}")
-                .tags(Map.of(
-                    "Name", "vpc-flowlogs-" + vpcId,
-                    "Purpose", "security-monitoring"
-                ))
+                          "${start} ${end} ${action} ${log-status}")
+                .tagSpecifications(TagSpecification.builder()
+                    .resourceType(ResourceType.VPC_FLOW_LOG)
+                    .tags(Tag.builder().key("Name").value("vpc-flowlogs-" + vpcId).build())
+                    .build())
                 .build();
 
             CreateFlowLogsResponse response = ec2Client.createFlowLogs(request);
+
+            // A bad role or log group is reported here, not as an exception
+            if (!response.unsuccessful().isEmpty()) {
+                throw new IllegalStateException(response.unsuccessful().toString());
+            }
 
             log.info("VPC Flow Logs enabled for VPC {}: {}",
                     vpcId, response.flowLogIds());
@@ -586,47 +591,48 @@ public class VPCLifecycleManager {
 @Component
 public class NetworkSecurityManager {
 
-    public SecurityGroup createTieredSecurityGroups(String vpcId, NetworkTier tier) {
+    private final Ec2Client ec2Client;
 
-        Map<NetworkTier, List<SecurityGroupRule>> tierRules = Map.of(
-            NetworkTier.PUBLIC, Arrays.asList(
-                SecurityGroupRule.inbound("443", "0.0.0.0/0", "HTTPS Traffic"),
-                SecurityGroupRule.inbound("80", "0.0.0.0/0", "HTTP Traffic")
-            ),
-            NetworkTier.PRIVATE_APP, Arrays.asList(
-                SecurityGroupRule.inbound("8080", "10.0.0.0/16", "App Traffic"),
-                SecurityGroupRule.inbound("443", "10.0.0.0/16", "Internal HTTPS")
-            ),
-            NetworkTier.PRIVATE_DATA, Arrays.asList(
-                SecurityGroupRule.inbound("3306", "10.0.1.0/24", "MySQL Traffic"),
-                SecurityGroupRule.inbound("6379", "10.0.1.0/24", "Redis Traffic")
-            )
-        );
+    // NetworkTier is the enum from section 1.
+    // Each tier only accepts traffic from the security group of the tier in front of it.
+    // Unlike CIDR rules, this keeps working when subnets are added or renumbered
+    public Map<NetworkTier, String> createTieredSecurityGroups(String vpcId) {
+        String web = createSecurityGroup(vpcId, NetworkTier.PUBLIC);
+        String app = createSecurityGroup(vpcId, NetworkTier.PRIVATE_APP);
+        String data = createSecurityGroup(vpcId, NetworkTier.PRIVATE_DATA);
 
-        CreateSecurityGroupRequest request = CreateSecurityGroupRequest.builder()
+        allowFromInternet(web, 443);  // HTTPS
+        allowFromInternet(web, 80);   // HTTP, only to redirect to HTTPS
+        allowFromGroup(app, 8080, web);
+        allowFromGroup(data, 3306, app);  // MySQL
+        allowFromGroup(data, 6379, app);  // Redis
+
+        return Map.of(NetworkTier.PUBLIC, web, NetworkTier.PRIVATE_APP, app, NetworkTier.PRIVATE_DATA, data);
+    }
+
+    private String createSecurityGroup(String vpcId, NetworkTier tier) {
+        return ec2Client.createSecurityGroup(CreateSecurityGroupRequest.builder()
             .groupName(tier.getName() + "-sg")
             .description("Security Group for " + tier.getName() + " tier")
             .vpcId(vpcId)
-            .tags(
-                Tag.builder().key("Name").value(tier.getName() + "-sg").build(),
-                Tag.builder().key("Tier").value(tier.getName()).build()
-            )
-            .build();
+            .build()).groupId();
+    }
 
-        CreateSecurityGroupResponse response = ec2Client.createSecurityGroup(request);
-        String securityGroupId = response.groupId();
+    private void allowFromInternet(String groupId, int port) {
+        ingress(groupId, IpPermission.builder().ipProtocol("tcp").fromPort(port).toPort(port)
+            .ipRanges(IpRange.builder().cidrIp("0.0.0.0/0").build()).build());
+    }
 
-        // Add rules for the tier
-        for (SecurityGroupRule rule : tierRules.get(tier)) {
-            addSecurityGroupRule(securityGroupId, rule);
-        }
+    private void allowFromGroup(String groupId, int port, String sourceGroupId) {
+        ingress(groupId, IpPermission.builder().ipProtocol("tcp").fromPort(port).toPort(port)
+            .userIdGroupPairs(UserIdGroupPair.builder().groupId(sourceGroupId).build()).build());
+    }
 
-        return SecurityGroup.builder()
-            .groupId(securityGroupId)
-            .groupName(tier.getName() + "-sg")
-            .tier(tier)
-            .rules(tierRules.get(tier))
-            .build();
+    private void ingress(String groupId, IpPermission permission) {
+        ec2Client.authorizeSecurityGroupIngress(AuthorizeSecurityGroupIngressRequest.builder()
+            .groupId(groupId)
+            .ipPermissions(permission)
+            .build());
     }
 }
 ```
@@ -635,46 +641,56 @@ public class NetworkSecurityManager {
 
 ### VPC Monitoring Dashboard
 
-> **Caveat:** there is no `AWS/VPC` namespace and no `NetworkPacketsIn{VpcId}` metric. Per-instance traffic lives in `AWS/EC2` (`NetworkPacketsIn` by `InstanceId`), NAT Gateway and Transit Gateway have their own namespaces, and VPC-wide traffic is derived from Flow Logs with CloudWatch Logs Insights. Treat the dashboard JSON as a layout sketch.
+CloudWatch has no VPC-wide traffic metric. EC2 instances (`AWS/EC2`), NAT Gateways (`AWS/NATGateway`) and Transit Gateways (`AWS/TransitGateway`) each publish their own. For the whole VPC, query the Flow Logs. The dashboard below combines both: a NAT Gateway metric, and a Logs Insights query over the log group that `enableVPCFlowLogs` writes to.
 
 ```java
 @Service
 public class VPCMonitoringService {
 
-    public void createVPCDashboard(String vpcId) {
+    private final CloudWatchClient cloudWatchClient;
 
-        String dashboardBody = createDashboardDefinition(vpcId);
+    public void createVPCDashboard(String vpcId, String natGatewayId, String region) {
 
         PutDashboardRequest request = PutDashboardRequest.builder()
             .dashboardName("VPC-Dashboard-" + vpcId)
-            .dashboardBody(dashboardBody)
+            .dashboardBody(createDashboardDefinition(natGatewayId, region))
             .build();
 
         cloudWatchClient.putDashboard(request);
     }
 
-    private String createDashboardDefinition(String vpcId) {
+    private String createDashboardDefinition(String natGatewayId, String region) {
         return """
         {
             "widgets": [
                 {
                     "type": "metric",
+                    "width": 12, "height": 6,
                     "properties": {
                         "metrics": [
-                            ["AWS/VPC", "NetworkPacketsIn", "VpcId", "%s"],
-                            [".", "NetworkPacketsOut", ".", "."],
-                            [".", "NetworkBytesIn", ".", "."],
-                            [".", "NetworkBytesOut", ".", "."]
+                            ["AWS/NATGateway", "BytesOutToDestination", "NatGatewayId", "%s"],
+                            [".", "BytesInFromDestination", ".", "."],
+                            [".", "ErrorPortAllocation", ".", "."]
                         ],
                         "period": 300,
                         "stat": "Sum",
                         "region": "%s",
-                        "title": "VPC Network Traffic"
+                        "title": "NAT Gateway traffic and port exhaustion"
+                    }
+                },
+                {
+                    "type": "log",
+                    "width": 12, "height": 6,
+                    "properties": {
+                        "query": "SOURCE '/aws/vpc/flowlogs' | filter action = 'REJECT' | stats count(*) as rejected by srcAddr, dstPort | sort rejected desc | limit 20",
+                        "region": "%s",
+                        "view": "table",
+                        "title": "Top rejected flows"
                     }
                 }
             ]
         }
-        """.formatted(vpcId, getCurrentRegion());
+        """.formatted(natGatewayId, region, region);
     }
 }
 ```

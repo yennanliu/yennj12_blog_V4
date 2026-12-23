@@ -7,7 +7,7 @@ authors: ["yen"]
 categories: ["all", "engineering", "architecture", "infrastructure"]
 tags: ["Kubernetes", "Autoscaling", "Cost Optimization", "FinOps", "DevOps"]
 description: "Autoscale the hard cases: StatefulSets with persistent volumes, multi-cluster and multi-region, Spot-based cost cutting and queue-driven batch jobs."
-readTime: "33 min"
+readTime: "24 min"
 series: ["kubernetes-autoscaling-complete-guide"]
 ---
 
@@ -26,7 +26,7 @@ This is **Part 6** of the Kubernetes Autoscaling Complete Guide series:
 
 ---
 
-Beyond basic HPA and cluster autoscaling, production Kubernetes deployments require sophisticated patterns for stateful workloads, multi-cluster architectures, aggressive cost optimization, and specialized workload types. This guide explores advanced autoscaling strategies used by leading organizations.
+Beyond basic HPA and cluster autoscaling, production Kubernetes deployments require sophisticated patterns for stateful workloads, multi-cluster architectures, aggressive cost optimization, and specialized workload types. This guide covers those patterns and where each one stops working.
 
 ## Pattern 1: Stateful Application Autoscaling
 
@@ -62,10 +62,15 @@ Traditional HPA with StatefulSets:
 
 **Scenario:** PostgreSQL cluster with read replicas that scale based on read query load.
 
-> **Warning:** An HPA changing `replicas` on a database StatefulSet does not configure replication, rebalance data or promote/demote anything. Also note that the second metric in the HPA below, `pg_replication_lag_seconds`, is the wrong scaling signal: adding replicas does not reduce lag — it adds WAL senders to the primary. Scale read replicas on connections or CPU only; alert on lag separately. Each new pod must bootstrap itself as a streaming replica (e.g. via an operator such as CloudNativePG, Zalando postgres-operator or Crunchy PGO), and a scale-down can delete a replica that clients are still reading from. Only scale **read replicas** this way, only behind an operator that handles replica bootstrap, and never let an HPA touch the primary.
+An HPA only changes a replica count. It does not set up replication, promote a standby or move connections. The pattern below therefore covers **read replicas only**: the primary is a separate workload the HPA never touches, and each new pod clones itself from that primary before it serves reads.
+
+Replication lag is not in the HPA on purpose. Extra replicas do not reduce lag; each one adds a WAL sender to the primary. Scale on connections and CPU, and alert on lag.
+
+In production, prefer an operator (CloudNativePG, Zalando postgres-operator, Crunchy PGO) for the primary, failover and backups.
 
 ```yaml
-# PostgreSQL StatefulSet
+# PostgreSQL read replicas. The primary (Service: postgres-primary) is a separate
+# StatefulSet with a `replication` user and a pg_hba.conf entry for it.
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -73,7 +78,13 @@ metadata:
   namespace: databases
 spec:
   serviceName: postgres-replicas
-  replicas: 2  # Initial: 1 primary + 1 replica
+  replicas: 2
+
+  # Delete the PVC of a replica that is scaled away: its data is a copy, and a
+  # stale volume would need WAL the primary no longer has
+  persistentVolumeClaimRetentionPolicy:
+    whenScaled: Delete
+    whenDeleted: Retain
 
   selector:
     matchLabels:
@@ -89,43 +100,54 @@ spec:
         prometheus.io/scrape: "true"
         prometheus.io/port: "9187"  # postgres_exporter
     spec:
+      securityContext:
+        runAsUser: 999    # postgres user in the Debian image
+        runAsGroup: 999
+        fsGroup: 999
+
       initContainers:
-      # Initialize replica from primary
+      # Clone the primary on first start
       - name: init-replica
         image: postgres:15
         command:
         - bash
         - -c
         - |
-          if [ ! -f /var/lib/postgresql/data/PG_VERSION ]; then
-            # Clone from primary
-            pg_basebackup -h postgres-primary -D /var/lib/postgresql/data -U replication -v -P
-            # Create recovery signal
-            touch /var/lib/postgresql/data/standby.signal
+          set -euo pipefail
+          if [ ! -s "$PGDATA/PG_VERSION" ]; then
+            rm -rf "$PGDATA.tmp"
+            # -R writes standby.signal and primary_conninfo, which make this a standby
+            pg_basebackup -h postgres-primary -U replication -D "$PGDATA.tmp" -X stream -R -v
+            chmod 0700 "$PGDATA.tmp"
+            mv "$PGDATA.tmp" "$PGDATA"
           fi
+        env:
+        - name: PGDATA
+          value: /var/lib/postgresql/data/pgdata
+        - name: PGPASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: postgres-secret
+              key: replication-password
         volumeMounts:
         - name: data
           mountPath: /var/lib/postgresql/data
 
       containers:
-      # PostgreSQL replica
+      # PostgreSQL replica (starts as a standby because PGDATA is already populated)
       - name: postgres
         image: postgres:15
         env:
-        - name: POSTGRES_USER
-          value: postgres
-        - name: POSTGRES_PASSWORD
-          valueFrom:
-            secretKeyRef:
-              name: postgres-secret
-              key: password
         - name: PGDATA
           value: /var/lib/postgresql/data/pgdata
-
         ports:
         - containerPort: 5432
           name: postgres
-
+        # Not ready, so not in the read Service, until recovery accepts connections
+        readinessProbe:
+          exec:
+            command: ["pg_isready", "-U", "postgres"]
+          periodSeconds: 5
         resources:
           requests:
             cpu: 1
@@ -133,20 +155,23 @@ spec:
           limits:
             cpu: 4
             memory: 8Gi
-
         volumeMounts:
         - name: data
           mountPath: /var/lib/postgresql/data
-        - name: config
-          mountPath: /etc/postgresql/postgresql.conf
-          subPath: postgresql.conf
 
       # Postgres Exporter for metrics
       - name: postgres-exporter
-        image: prometheuscommunity/postgres-exporter:latest
+        image: quay.io/prometheuscommunity/postgres-exporter:v0.17.1
         env:
-        - name: DATA_SOURCE_NAME
-          value: "postgresql://postgres:$(POSTGRES_PASSWORD)@localhost:5432/postgres?sslmode=disable"
+        - name: DATA_SOURCE_URI
+          value: "localhost:5432/postgres?sslmode=disable"  # Same pod, loopback only
+        - name: DATA_SOURCE_USER
+          value: postgres
+        - name: DATA_SOURCE_PASS
+          valueFrom:
+            secretKeyRef:
+              name: postgres-secret
+              key: password
         ports:
         - containerPort: 9187
           name: metrics
@@ -155,17 +180,12 @@ spec:
             cpu: 100m
             memory: 128Mi
 
-      volumes:
-      - name: config
-        configMap:
-          name: postgres-config
-
   volumeClaimTemplates:
   - metadata:
       name: data
     spec:
       accessModes: ["ReadWriteOnce"]
-      storageClassName: gp3-encrypted
+      storageClassName: gp3
       resources:
         requests:
           storage: 100Gi
@@ -187,15 +207,12 @@ spec:
     name: postgres
 
 ---
-# Regular service for read traffic (load balanced)
+# Regular service for read traffic (load balanced per connection)
 apiVersion: v1
 kind: Service
 metadata:
   name: postgres-read
   namespace: databases
-  annotations:
-    prometheus.io/scrape: "true"
-    prometheus.io/port: "9187"
 spec:
   type: ClusterIP
   selector:
@@ -206,7 +223,7 @@ spec:
     name: postgres
 
 ---
-# HPA for read replicas based on custom metrics
+# HPA for read replicas
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
@@ -218,27 +235,27 @@ spec:
     kind: StatefulSet
     name: postgres-replicas
 
-  minReplicas: 2   # Always have at least 1 replica + 1 primary
-  maxReplicas: 10  # Max read replicas
+  minReplicas: 2   # Read replicas only; the primary is not counted
+  maxReplicas: 10
 
   metrics:
-  # Scale based on active connections
+  # CPU of the database container, ignoring the exporter sidecar
+  - type: ContainerResource
+    containerResource:
+      name: cpu
+      container: postgres
+      target:
+        type: Utilization
+        averageUtilization: 70
+
+  # Client connections per replica (adapter rule below)
   - type: Pods
     pods:
       metric:
-        name: pg_stat_database_numbackends
+        name: postgres_connections
       target:
         type: AverageValue
         averageValue: "50"  # 50 connections per replica
-
-  # Scale based on replication lag
-  - type: Pods
-    pods:
-      metric:
-        name: pg_replication_lag_seconds
-      target:
-        type: AverageValue
-        averageValue: "5"  # Keep lag under 5 seconds
 
   behavior:
     scaleUp:
@@ -247,7 +264,6 @@ spec:
       - type: Pods
         value: 1                       # Add 1 replica at a time
         periodSeconds: 60
-      selectPolicy: Min
 
     scaleDown:
       stabilizationWindowSeconds: 600  # Wait 10 min before scale-down
@@ -255,7 +271,6 @@ spec:
       - type: Pods
         value: 1                        # Remove 1 replica at a time
         periodSeconds: 300              # Every 5 minutes
-      selectPolicy: Min
 
 ---
 # PrometheusRule for PostgreSQL monitoring
@@ -264,36 +279,23 @@ kind: PrometheusRule
 metadata:
   name: postgres-autoscaling-rules
   namespace: monitoring
+  labels:
+    release: prometheus  # Must match Prometheus release name
 spec:
   groups:
-  - name: postgres-custom-metrics
-    interval: 15s
-    rules:
-    # Active connections per pod
-    - record: pg_stat_database_numbackends
-      expr: |
-        sum(pg_stat_database_numbackends{datname="postgres"}) by (pod, namespace)
-
-    # Replication lag in seconds
-    - record: pg_replication_lag_seconds
-      expr: |
-        pg_replication_lag
-
   - name: postgres-alerts
     rules:
     # Alert when replicas are at max
     - alert: PostgresReplicasMaxedOut
       expr: |
-        (
-          kube_statefulset_status_replicas{statefulset="postgres-replicas"}
-          /
-          kube_statefulset_spec_replicas{statefulset="postgres-replicas"}
-        ) >= 0.9
+        kube_horizontalpodautoscaler_status_current_replicas{horizontalpodautoscaler="postgres-replicas-hpa"}
+        >=
+        kube_horizontalpodautoscaler_spec_max_replicas{horizontalpodautoscaler="postgres-replicas-hpa"}
       for: 10m
       labels:
         severity: warning
       annotations:
-        summary: "PostgreSQL replicas near maximum capacity"
+        summary: "PostgreSQL read replicas at maximum"
         description: "Consider increasing maxReplicas or optimizing queries"
 
     # Alert on high replication lag
@@ -307,71 +309,78 @@ spec:
         description: "Replication lag is {{ $value }}s, may impact read consistency"
 ```
 
-### Pattern 1B: Redis Cache Cluster Autoscaling
-
-> **Warning:** the same caveat applies here. An HPA on a Redis Cluster StatefulSet adds pods that own no hash slots and removes pods without migrating theirs — nothing below reshards (`CLUSTER ADDSLOTS` / rebalance). Use an operator that handles resharding, or Sentinel-style replicas for read scaling; treat the YAML as an illustration of the metrics wiring only.
+The connection metric needs a Prometheus Adapter rule (values file from Part 1):
 
 ```yaml
-# Redis Cluster with dynamic scaling
+rules:
+  custom:
+  - seriesQuery: 'pg_stat_database_numbackends{namespace!="",pod!=""}'
+    resources:
+      overrides:
+        namespace: {resource: "namespace"}
+        pod: {resource: "pod"}
+    name:
+      as: "postgres_connections"
+    metricsQuery: 'sum(<<.Series>>{<<.LabelMatchers>>,datname!~"template.*"}) by (<<.GroupBy>>)'
+```
+
+Two limits remain. A new replica attracts only *new* connections, so clients with long-lived pools must recycle them before the load spreads. And the clone time grows with the database, so this handles slow shifts in read load, not spikes.
+
+### Pattern 1B: Redis Read Replicas
+
+Do not attach an HPA to a **Redis Cluster** StatefulSet. A pod added to a cluster owns no hash slots until something reshards, and a pod removed takes its slots with it. Changing the number of shards is a job for an operator or a managed service.
+
+What an HPA can scale safely is **read replicas of one primary**. Every replica holds the full dataset, so this adds read throughput, not memory; memory usage is the wrong signal here.
+
+```yaml
+# Redis read replicas; the primary (Service: redis-primary) is a separate workload
 apiVersion: apps/v1
-kind: StatefulSet
+kind: Deployment
 metadata:
-  name: redis-cluster
+  name: redis-read
   namespace: caching
 spec:
-  serviceName: redis-cluster
-  replicas: 6  # 3 master + 3 replica
-
+  replicas: 2
   selector:
     matchLabels:
-      app: redis-cluster
-
+      app: redis-read
   template:
     metadata:
       labels:
-        app: redis-cluster
+        app: redis-read
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9121"  # redis_exporter
     spec:
       containers:
       - name: redis
         image: redis:7-alpine
-        command:
-        - redis-server
         args:
-        - /conf/redis.conf
-        - --cluster-enabled
-        - "yes"
-        - --cluster-config-file
-        - /data/nodes.conf
-        - --cluster-node-timeout
-        - "5000"
-        - --maxmemory
-        - "2gb"
-        - --maxmemory-policy
-        - "allkeys-lru"
-
+        - redis-server
+        - --replicaof
+        - redis-primary
+        - "6379"
         ports:
         - containerPort: 6379
           name: client
-        - containerPort: 16379
-          name: gossip
-
+        # Take reads only after the initial sync with the primary has finished
+        readinessProbe:
+          exec:
+            command:
+            - sh
+            - -c
+            - redis-cli info replication | grep -q master_link_status:up
+          periodSeconds: 5
         resources:
           requests:
             cpu: 500m
-            memory: 2Gi
+            memory: 3Gi    # Dataset size plus replication buffers
           limits:
-            cpu: 2
             memory: 4Gi
-
-        volumeMounts:
-        - name: data
-          mountPath: /data
-        - name: conf
-          mountPath: /conf
 
       # Redis Exporter sidecar
       - name: redis-exporter
-        image: oliver006/redis_exporter:latest
+        image: oliver006/redis_exporter:v1.62.0
         ports:
         - containerPort: 9121
           name: metrics
@@ -380,114 +389,80 @@ spec:
             cpu: 100m
             memory: 128Mi
 
-  volumeClaimTemplates:
-  - metadata:
-      name: data
-    spec:
-      accessModes: ["ReadWriteOnce"]
-      resources:
-        requests:
-          storage: 50Gi
-
 ---
-# Custom Metrics based on Redis metrics
 apiVersion: v1
-kind: ConfigMap
+kind: Service
 metadata:
-  name: prometheus-adapter-redis
-  namespace: monitoring
-data:
-  config.yaml: |
-    rules:
-    # Redis memory usage percentage
-    - seriesQuery: 'redis_memory_used_bytes'
-      resources:
-        overrides:
-          namespace: {resource: "namespace"}
-          pod: {resource: "pod"}
-      name:
-        as: "redis_memory_usage_percentage"
-      metricsQuery: |
-        (redis_memory_used_bytes / redis_memory_max_bytes) * 100
-
-    # Redis connected clients
-    - seriesQuery: 'redis_connected_clients'
-      resources:
-        overrides:
-          namespace: {resource: "namespace"}
-          pod: {resource: "pod"}
-      name:
-        as: "redis_clients_per_pod"
-      metricsQuery: |
-        sum(redis_connected_clients) by (pod, namespace)
-
-    # Redis operations per second
-    - seriesQuery: 'redis_instantaneous_ops_per_sec'
-      resources:
-        overrides:
-          namespace: {resource: "namespace"}
-          pod: {resource: "pod"}
-      name:
-        as: "redis_ops_per_second"
-      metricsQuery: |
-        sum(rate(redis_commands_total[2m])) by (pod, namespace)
+  name: redis-read
+  namespace: caching
+spec:
+  selector:
+    app: redis-read
+  ports:
+  - port: 6379
+    name: client
 
 ---
-# HPA for Redis based on memory and ops
+# HPA on commands per second
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
-  name: redis-cluster-hpa
+  name: redis-read-hpa
   namespace: caching
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
-    kind: StatefulSet
-    name: redis-cluster
+    kind: Deployment
+    name: redis-read
 
-  minReplicas: 6   # Minimum cluster size (3 master + 3 replica)
-  maxReplicas: 18  # Max 9 master + 9 replica
+  minReplicas: 2
+  maxReplicas: 8
 
   metrics:
-  # Memory usage
-  - type: Pods
-    pods:
-      metric:
-        name: redis_memory_usage_percentage
-      target:
-        type: AverageValue
-        averageValue: "75"  # Scale when memory > 75%
-
-  # Operations per second
   - type: Pods
     pods:
       metric:
         name: redis_ops_per_second
       target:
         type: AverageValue
-        averageValue: "10000"  # Scale at 10k ops/sec per pod
+        averageValue: "10000"  # Illustrative; measure what one replica sustains
 
   behavior:
     scaleUp:
       stabilizationWindowSeconds: 120
       policies:
       - type: Pods
-        value: 2  # Add 2 pods at a time (1 master + 1 replica)
+        value: 1  # Each new replica triggers a full sync on the primary
         periodSeconds: 120
 
     scaleDown:
       stabilizationWindowSeconds: 600
       policies:
       - type: Pods
-        value: 2  # Remove 2 pods at a time
+        value: 1
         periodSeconds: 300
+```
+
+The matching Prometheus Adapter rule:
+
+```yaml
+rules:
+  custom:
+  - seriesQuery: 'redis_commands_processed_total{namespace!="",pod!=""}'
+    resources:
+      overrides:
+        namespace: {resource: "namespace"}
+        pod: {resource: "pod"}
+    name:
+      as: "redis_ops_per_second"
+    metricsQuery: 'sum(rate(<<.Series>>{<<.LabelMatchers>>}[2m])) by (<<.GroupBy>>)'
 ```
 
 ### Key Considerations for Stateful Autoscaling
 
 1. **Data Synchronization Time**: Account for data replication delays
 2. **Ordered Scaling**: StatefulSets scale sequentially, slower than Deployments
-3. **Storage Management**: Implement PVC cleanup policies
+3. **Storage Management**: Set `persistentVolumeClaimRetentionPolicy`; by default PVCs outlive the pods that used them
 4. **State Warmup**: Consider warm-up time for caches/databases
 5. **Split Read/Write**: Scale read replicas independently from write nodes
 
@@ -531,399 +506,110 @@ spec:
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
-### Pattern 2A: Federated HPA with Cluster API
+### Pattern 2A: Federated HPA with Karmada
 
-> **Note:** the KubeFed resource below is illustrative — KubeFed is archived, and its placement API used `ReplicaSchedulingPreference` rather than per-cluster `weight` fields. Treat it as a sketch of the intent, not a manifest to apply.
+KubeFed, the project older guides use for this, is archived. [Karmada](https://karmada.io/) offers the same idea with a maintained API: a `FederatedHPA` decides the total replica count from metrics merged across member clusters, and a `PropagationPolicy` divides that total between them. It needs `karmada-metrics-adapter` installed on the Karmada control plane.
 
 ```yaml
-# Install Cluster API
----
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: cluster-api-system
-
----
-# Management cluster setup
-apiVersion: cluster.x-k8s.io/v1beta1
-kind: Cluster
-metadata:
-  name: workload-cluster-us-east
-  namespace: default
-spec:
-  clusterNetwork:
-    pods:
-      cidrBlocks: ["192.168.0.0/16"]
-  infrastructureRef:
-    apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
-    kind: AWSCluster
-    name: workload-cluster-us-east
-  controlPlaneRef:
-    kind: KubeadmControlPlane
-    apiVersion: controlplane.cluster.x-k8s.io/v1beta1
-    name: workload-cluster-us-east-control-plane
-
----
-# Multi-cluster autoscaling with KubeFed
-apiVersion: types.kubefed.io/v1beta1
-kind: FederatedHorizontalPodAutoscaler
-metadata:
-  name: federated-app-hpa
-  namespace: default
-spec:
-  # Target deployment across clusters
-  placement:
-    clusters:
-    - name: us-east-1-cluster
-      weight: 40
-    - name: eu-west-1-cluster
-      weight: 30
-    - name: ap-south-1-cluster
-      weight: 30
-
-  template:
-    spec:
-      scaleTargetRef:
-        apiVersion: apps/v1
-        kind: Deployment
-        name: my-app
-
-      minReplicas: 3  # Per cluster minimum
-      maxReplicas: 20 # Per cluster maximum
-
-      metrics:
-      - type: Resource
-        resource:
-          name: cpu
-          target:
-            type: Utilization
-            averageUtilization: 70
-
-  # Override for specific clusters
-  overrides:
-  - clusterName: us-east-1-cluster
-    clusterOverrides:
-    - path: "/spec/minReplicas"
-      value: 5  # Higher baseline in primary region
-    - path: "/spec/maxReplicas"
-      value: 50
-
----
-# Federated deployment
-apiVersion: types.kubefed.io/v1beta1
-kind: FederatedDeployment
+# Applied to the Karmada API server, next to an ordinary Deployment named my-app
+apiVersion: policy.karmada.io/v1alpha1
+kind: PropagationPolicy
 metadata:
   name: my-app
-  namespace: default
+  namespace: production
 spec:
+  resourceSelectors:
+  - apiVersion: apps/v1
+    kind: Deployment
+    name: my-app
   placement:
-    clusters:
-    - name: us-east-1-cluster
-    - name: eu-west-1-cluster
-    - name: ap-south-1-cluster
+    clusterAffinity:
+      clusterNames:
+      - us-east-1-cluster
+      - eu-west-1-cluster
+      - ap-south-1-cluster
+    replicaScheduling:
+      replicaSchedulingType: Divided
+      replicaDivisionPreference: Weighted
+      weightPreference:
+        staticWeightList:
+        - targetCluster:
+            clusterNames: ["us-east-1-cluster"]
+          weight: 4
+        - targetCluster:
+            clusterNames: ["eu-west-1-cluster"]
+          weight: 3
+        - targetCluster:
+            clusterNames: ["ap-south-1-cluster"]
+          weight: 3
 
-  template:
-    spec:
-      replicas: 5
-      selector:
-        matchLabels:
-          app: my-app
-      template:
-        metadata:
-          labels:
-            app: my-app
-        spec:
-          containers:
-          - name: app
-            image: myapp:v1.0
-            resources:
-              requests:
-                cpu: 500m
-                memory: 512Mi
+---
+apiVersion: autoscaling.karmada.io/v1alpha1
+kind: FederatedHPA
+metadata:
+  name: my-app
+  namespace: production
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: my-app
+
+  minReplicas: 10   # Totals across all clusters, not per cluster
+  maxReplicas: 100
+
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70
 ```
 
-### Pattern 2B: Custom Multi-Cluster Autoscaler
+### Pattern 2B: Independent HPAs per Cluster
 
-```go
-// Custom multi-cluster autoscaling controller
-package main
+Most multi-region setups do not need a federation layer. Give each cluster its own HPA on its own local traffic, and let the global load balancer decide where that traffic goes. Clusters then keep scaling when the control plane of another region is down. Bounds that differ by region belong in a Kustomize or Helm overlay:
 
-import (
-    "context"
-    "fmt"
-    "time"
-
-    metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-    "k8s.io/client-go/kubernetes"
-    "k8s.io/client-go/tools/clientcmd"
-)
-
-type ClusterConfig struct {
-    Name           string
-    KubeConfig     string
-    Region         string
-    CostPerCPUHour float64
-    Latency        time.Duration
-}
-
-type MultiClusterAutoscaler struct {
-    clusters map[string]*kubernetes.Clientset
-    configs  []ClusterConfig
-}
-
-func NewMultiClusterAutoscaler(configs []ClusterConfig) (*MultiClusterAutoscaler, error) {
-    mca := &MultiClusterAutoscaler{
-        clusters: make(map[string]*kubernetes.Clientset),
-        configs:  configs,
-    }
-
-    // Initialize clients for each cluster
-    for _, config := range configs {
-        clientConfig, err := clientcmd.BuildConfigFromFlags("", config.KubeConfig)
-        if err != nil {
-            return nil, err
-        }
-
-        clientset, err := kubernetes.NewForConfig(clientConfig)
-        if err != nil {
-            return nil, err
-        }
-
-        mca.clusters[config.Name] = clientset
-    }
-
-    return mca, nil
-}
-
-// Decision algorithm: cost-aware + latency-aware scaling
-func (mca *MultiClusterAutoscaler) ScaleDecision(
-    ctx context.Context,
-    totalReplicas int,
-    userRegion string,
-) (map[string]int, error) {
-
-    allocation := make(map[string]int)
-
-    // Step 1: Get current capacity in each cluster
-    capacities := make(map[string]int)
-    for name, client := range mca.clusters {
-        nodes, err := client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
-        if err != nil {
-            return nil, err
-        }
-
-        // Calculate available capacity
-        var availableCPU int64
-        for _, node := range nodes.Items {
-            availableCPU += node.Status.Allocatable.Cpu().MilliValue()
-        }
-        capacities[name] = int(availableCPU / 500) // Assume 500m per pod
-    }
-
-    // Step 2: Cost-aware allocation
-    // Prioritize cheapest region first
-    sortedConfigs := sortByCost(mca.configs)
-
-    remaining := totalReplicas
-    for _, config := range sortedConfigs {
-        available := capacities[config.Name]
-
-        // Allocate up to available capacity
-        allocated := min(remaining, available)
-        allocation[config.Name] = allocated
-        remaining -= allocated
-
-        if remaining == 0 {
-            break
-        }
-    }
-
-    // Step 3: Latency-aware adjustment
-    // If user is in specific region, ensure minimum local replicas
-    if userRegion != "" {
-        minLocal := max(3, totalReplicas/10) // At least 10% or 3 replicas
-        if allocation[userRegion] < minLocal {
-            allocation[userRegion] = minLocal
-        }
-    }
-
-    return allocation, nil
-}
-
-// Apply scaling decisions to clusters
-func (mca *MultiClusterAutoscaler) ApplyScaling(
-    ctx context.Context,
-    allocation map[string]int,
-    deployment string,
-    namespace string,
-) error {
-
-    for clusterName, replicas := range allocation {
-        client := mca.clusters[clusterName]
-
-        // Update deployment replica count
-        scale, err := client.AppsV1().Deployments(namespace).
-            GetScale(ctx, deployment, metav1.GetOptions{})
-        if err != nil {
-            return fmt.Errorf("failed to get scale for %s in %s: %v",
-                deployment, clusterName, err)
-        }
-
-        scale.Spec.Replicas = int32(replicas)
-
-        _, err = client.AppsV1().Deployments(namespace).
-            UpdateScale(ctx, deployment, scale, metav1.UpdateOptions{})
-        if err != nil {
-            return fmt.Errorf("failed to update scale for %s in %s: %v",
-                deployment, clusterName, err)
-        }
-
-        fmt.Printf("Scaled %s in %s to %d replicas\n",
-            deployment, clusterName, replicas)
-    }
-
-    return nil
-}
-
-func main() {
-    configs := []ClusterConfig{
-        {
-            Name:           "us-east-1",
-            KubeConfig:     "/home/user/.kube/us-east-1",
-            Region:         "us-east-1",
-            CostPerCPUHour: 0.04,
-            Latency:        50 * time.Millisecond,
-        },
-        {
-            Name:           "eu-west-1",
-            KubeConfig:     "/home/user/.kube/eu-west-1",
-            Region:         "eu-west-1",
-            CostPerCPUHour: 0.045,
-            Latency:        100 * time.Millisecond,
-        },
-        {
-            Name:           "ap-south-1",
-            KubeConfig:     "/home/user/.kube/ap-south-1",
-            Region:         "ap-south-1",
-            CostPerCPUHour: 0.038, // Cheapest
-            Latency:        150 * time.Millisecond,
-        },
-    }
-
-    autoscaler, err := NewMultiClusterAutoscaler(configs)
-    if err != nil {
-        panic(err)
-    }
-
-    ctx := context.Background()
-
-    // Main reconciliation loop
-    ticker := time.NewTicker(30 * time.Second)
-    defer ticker.Stop()
-
-    for range ticker.C {
-        // Get total desired replicas from global metrics
-        totalReplicas := calculateGlobalReplicas()
-
-        // Determine optimal allocation
-        allocation, err := autoscaler.ScaleDecision(
-            ctx,
-            totalReplicas,
-            "us-east-1", // Primary user region
-        )
-        if err != nil {
-            fmt.Printf("Error in scale decision: %v\n", err)
-            continue
-        }
-
-        // Apply scaling
-        err = autoscaler.ApplyScaling(
-            ctx,
-            allocation,
-            "my-app",
-            "production",
-        )
-        if err != nil {
-            fmt.Printf("Error applying scaling: %v\n", err)
-        }
-    }
-}
-
-func calculateGlobalReplicas() int {
-    // Aggregate metrics from all clusters
-    // Calculate desired total replicas
-    // This would query Prometheus/Thanos for global metrics
-    return 50 // Placeholder
-}
-
-func sortByCost(configs []ClusterConfig) []ClusterConfig {
-    // Sort by cost (cheapest first)
-    sorted := make([]ClusterConfig, len(configs))
-    copy(sorted, configs)
-    // ... sorting logic
-    return sorted
-}
-
-func min(a, b int) int {
-    if a < b {
-        return a
-    }
-    return b
-}
-
-func max(a, b int) int {
-    if a > b {
-        return a
-    }
-    return b
-}
+```yaml
+# overlays/us-east-1/kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../../base        # Deployment + HPA with minReplicas 3, maxReplicas 20
+patches:
+- target:
+    kind: HorizontalPodAutoscaler
+    name: my-app
+  patch: |-
+    - op: replace
+      path: /spec/minReplicas
+      value: 5      # Higher baseline in the primary region
+    - op: replace
+      path: /spec/maxReplicas
+      value: 50     # Room to absorb another region's failover traffic
 ```
 
 ### Pattern 2C: Global Metrics Aggregation with Thanos
 
+With the Part 4 stack, the operator runs the Thanos sidecar for you. Give every cluster a distinct external label, or Thanos cannot tell their series apart:
+
 ```yaml
-# Thanos setup for multi-cluster metrics
----
-# Thanos Sidecar on each cluster's Prometheus
-apiVersion: apps/v1
-kind: StatefulSet
-metadata:
-  name: prometheus
-  namespace: monitoring
-spec:
-  template:
-    spec:
-      containers:
-      # Prometheus
-      - name: prometheus
-        image: prom/prometheus:latest
-        args:
-        - --storage.tsdb.path=/prometheus
-        - --storage.tsdb.min-block-duration=2h
-        - --storage.tsdb.max-block-duration=2h
-        volumeMounts:
-        - name: storage
-          mountPath: /prometheus
+# kube-prometheus-stack values, one variant per cluster
+prometheus:
+  thanosService:
+    enabled: true
+  prometheusSpec:
+    externalLabels:
+      cluster: us-east-1
+    thanos:
+      objectStorageConfig:
+        existingSecret:
+          name: thanos-objstore
+          key: objstore.yaml
+```
 
-      # Thanos Sidecar
-      - name: thanos-sidecar
-        image: thanosio/thanos:latest
-        args:
-        - sidecar
-        - --prometheus.url=http://localhost:9090
-        - --tsdb.path=/prometheus
-        - --objstore.config-file=/etc/thanos/objstore.yaml
-        - --grpc-address=0.0.0.0:10901
-        volumeMounts:
-        - name: storage
-          mountPath: /prometheus
-        - name: objstore-config
-          mountPath: /etc/thanos
-        ports:
-        - containerPort: 10901
-          name: grpc
-
----
+```yaml
 # Thanos Query (global query layer)
 apiVersion: apps/v1
 kind: Deployment
@@ -932,61 +618,41 @@ metadata:
   namespace: monitoring
 spec:
   replicas: 2
+  selector:
+    matchLabels:
+      app: thanos-query
   template:
+    metadata:
+      labels:
+        app: thanos-query
     spec:
       containers:
       - name: thanos-query
-        image: thanosio/thanos:latest
+        image: quay.io/thanos/thanos:v0.37.2
         args:
         - query
         - --http-address=0.0.0.0:9090
         - --grpc-address=0.0.0.0:10901
-        # Connect to all cluster Prometheus instances
-        - --store=prometheus-us-east-1.monitoring.svc.cluster.local:10901
-        - --store=prometheus-eu-west-1.monitoring.svc.cluster.local:10901
-        - --store=prometheus-ap-south-1.monitoring.svc.cluster.local:10901
-        - --query.replica-label=replica
+        # One endpoint per cluster. These are private DNS names of internal load balancers:
+        # another cluster's *.svc.cluster.local names do not resolve here.
+        - --endpoint=thanos-us-east-1.internal.example.com:10901
+        - --endpoint=thanos-eu-west-1.internal.example.com:10901
+        - --endpoint=thanos-ap-south-1.internal.example.com:10901
+        - --query.replica-label=prometheus_replica
         ports:
         - containerPort: 9090
           name: http
         - containerPort: 10901
           name: grpc
-
----
-# Global HPA using Thanos metrics
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: prometheus-adapter-thanos
-  namespace: monitoring
-data:
-  config.yaml: |
-    rules:
-    # Global request rate across all clusters
-    - seriesQuery: 'http_requests_total{job="my-app"}'
-      resources:
-        template: <<.Resource>>
-      name:
-        as: "global_requests_per_second"
-      metricsQuery: |
-        sum(rate(http_requests_total{job="my-app"}[2m]))
-
-    # Global CPU usage
-    - seriesQuery: 'container_cpu_usage_seconds_total{pod=~"my-app.*"}'
-      resources:
-        overrides:
-          namespace: {resource: "namespace"}
-      name:
-        as: "global_cpu_usage"
-      metricsQuery: |
-        sum(rate(container_cpu_usage_seconds_total{pod=~"my-app.*"}[5m]))
 ```
+
+Use the global view for dashboards and capacity planning. Do not feed a global request rate to each cluster's HPA: every cluster would then provision for the traffic of all three.
 
 ## Pattern 3: Aggressive Cost Optimization
 
 ### Spot Instance Strategy with Multiple Fallbacks
 
-> **Caveat:** the Deployment at the end of this block tolerates `karpenter.sh/disruption`. Do **not** add that toleration — it is the pre-v1 name of the taint Karpenter uses to drain nodes (`karpenter.sh/disrupted` in v1), and tolerating it keeps your pods on nodes that are being removed, which is exactly what Part 2 warns against. Spot interruptions are handled by Karpenter's interruption queue, not by a toleration.
+Karpenter tries the highest-weight NodePool that can satisfy a pod, so the spot pool gets the higher weight and the on-demand pool is the fallback. Interruptions are handled by Karpenter's SQS queue (Part 2). The workload needs no toleration for them; tolerating Karpenter's `karpenter.sh/disrupted` taint would schedule pods onto nodes that are being drained.
 
 ```yaml
 # Karpenter NodePool with spot + on-demand mix
@@ -1011,7 +677,7 @@ spec:
       # Allow wide range of instance types
       - key: karpenter.k8s.aws/instance-category
         operator: In
-        values: ["c", "m", "r", "t"]  # Compute, general, memory, burstable
+        values: ["c", "m", "r"]  # Compute, general, memory
 
       - key: karpenter.k8s.aws/instance-generation
         operator: Gt
@@ -1074,7 +740,7 @@ spec:
     cpu: "200"
 
 ---
-# Application deployment with spot tolerance
+# Application deployment that prefers spot
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -1082,9 +748,15 @@ metadata:
   namespace: production
 spec:
   replicas: 10
+  selector:
+    matchLabels:
+      app: cost-sensitive-app
   template:
+    metadata:
+      labels:
+        app: cost-sensitive-app
     spec:
-      # Prefer spot nodes
+      # Prefer spot nodes; on-demand is used only when no spot node can be launched
       affinity:
         nodeAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
@@ -1094,20 +766,6 @@ spec:
               - key: karpenter.sh/capacity-type
                 operator: In
                 values: ["spot"]
-
-          # Fallback to on-demand if needed
-          - weight: 50
-            preference:
-              matchExpressions:
-              - key: workload-type
-                operator: In
-                values: ["on-demand-fallback"]
-
-      # Tolerate spot interruptions
-      tolerations:
-      - key: karpenter.sh/disruption
-        operator: Exists
-        effect: NoSchedule
 
       # Topology spread for availability
       topologySpreadConstraints:
@@ -1127,124 +785,30 @@ spec:
             memory: 512Mi
 
 ---
-# PDB to handle spot interruptions gracefully
+# PDB: limits consolidation and drift, and paces a spot drain. It cannot stop an
+# interruption: the instance is reclaimed two minutes after the notice either way.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
   name: cost-sensitive-app-pdb
   namespace: production
 spec:
-  minAvailable: 70%  # Keep 70% pods running during spot interruptions
+  minAvailable: 70%
   selector:
     matchLabels:
       app: cost-sensitive-app
 ```
 
-### Cost-Aware Scheduling with Custom Scheduler
+### Where Cost Decisions Are Made
 
-```go
-// Custom scheduler plugin for cost-aware pod placement
-package main
+The scheduler places pods on nodes you already pay for, so scoring nodes by price there saves nothing. Two other places matter:
 
-import (
-    "context"
-    "fmt"
-
-    v1 "k8s.io/api/core/v1"
-    "k8s.io/apimachinery/pkg/runtime"
-    "k8s.io/kubernetes/pkg/scheduler/framework"
-)
-
-type CostAwarePlugin struct {
-    handle framework.Handle
-}
-
-var _ framework.ScorePlugin = &CostAwarePlugin{}
-
-// Pricing data (could be fetched from external API)
-var instancePricing = map[string]float64{
-    "t3.large":     0.0832,
-    "m5.large":     0.096,
-    "c5.large":     0.085,
-    "m5.xlarge":    0.192,
-    "c5.xlarge":    0.17,
-    "r5.large":     0.126,
-    "spot-t3.large": 0.0250,  // ~70% savings
-    "spot-m5.large": 0.0288,
-    "spot-c5.large": 0.0255,
-}
-
-func (c *CostAwarePlugin) Name() string {
-    return "CostAwarePlugin"
-}
-
-// Score nodes based on cost
-func (c *CostAwarePlugin) Score(
-    ctx context.Context,
-    state *framework.CycleState,
-    pod *v1.Pod,
-    nodeName string,
-) (int64, *framework.Status) {
-
-    nodeInfo, err := c.handle.SnapshotSharedLister().NodeInfos().Get(nodeName)
-    if err != nil {
-        return 0, framework.NewStatus(framework.Error, fmt.Sprintf("getting node %q: %v", nodeName, err))
-    }
-
-    node := nodeInfo.Node()
-
-    // Get instance type from node labels
-    instanceType := node.Labels["node.kubernetes.io/instance-type"]
-    capacityType := node.Labels["karpenter.sh/capacity-type"]
-
-    // Determine pricing key
-    pricingKey := instanceType
-    if capacityType == "spot" {
-        pricingKey = "spot-" + instanceType
-    }
-
-    // Get cost
-    cost, exists := instancePricing[pricingKey]
-    if !exists {
-        cost = 0.1 // Default cost if unknown
-    }
-
-    // Convert to score (lower cost = higher score)
-    // Normalize: max price 0.2, min price 0.02
-    // Score range: 0-100
-    normalizedCost := (cost - 0.02) / (0.2 - 0.02)
-    score := int64((1 - normalizedCost) * 100)
-
-    // Bonus for spot instances
-    if capacityType == "spot" {
-        score += 20
-    }
-
-    return score, framework.NewStatus(framework.Success)
-}
-
-// ScoreExtensions of the Score plugin
-func (c *CostAwarePlugin) ScoreExtensions() framework.ScoreExtensions {
-    return c
-}
-
-// NormalizeScore is called after scoring all nodes
-func (c *CostAwarePlugin) NormalizeScore(
-    ctx context.Context,
-    state *framework.CycleState,
-    pod *v1.Pod,
-    scores framework.NodeScoreList,
-) *framework.Status {
-    // Scores are already normalized in Score()
-    return framework.NewStatus(framework.Success)
-}
-
-func New(_ runtime.Object, h framework.Handle) (framework.Plugin, error) {
-    return &CostAwarePlugin{handle: h}, nil
-}
-```
+- **Provisioning:** Karpenter launches from the cheapest instance types that satisfy the pending pods, and consolidation later replaces or removes nodes that became too expensive for what runs on them.
+- **Bin packing:** the `NodeResourcesFit` plugin with the `MostAllocated` scoring strategy fills nodes before spreading, which leaves empty ones to remove. EKS does not let you reconfigure the default scheduler, so this means running a second scheduler; try consolidation first.
 
 ### FinOps Dashboard and Automation
+
+`kube_node_labels` carries the capacity type only if kube-state-metrics may export that label. In the Part 4 Helm values, set `kube-state-metrics.metricLabelsAllowlist` to `["nodes=[karpenter.sh/capacity-type]"]`. The $0.04 per core-hour, $0.005 per GB-hour and $1,000 daily budget below are placeholders.
 
 ```yaml
 # CronJob for daily cost optimization report
@@ -1263,10 +827,10 @@ spec:
           serviceAccountName: finops-reporter
           containers:
           - name: reporter
-            image: finops-reporter:latest
+            image: finops-reporter:v1.0  # Your image: bash, curl, jq and awk
             env:
             - name: PROMETHEUS_URL
-              value: "http://prometheus.monitoring:9090"
+              value: "http://prometheus-kube-prometheus-prometheus.monitoring:9090"
             - name: SLACK_WEBHOOK
               valueFrom:
                 secretKeyRef:
@@ -1276,38 +840,41 @@ spec:
             - /bin/bash
             - -c
             - |
-              #!/bin/bash
+              set -euo pipefail
+
+              # Assumed unit prices; replace with your own blended rates
+              CPU_HOUR=0.04
+              GB_HOUR=0.005
+
+              # First value of an instant query, or 0 when the result is empty
+              query() {
+                curl -sfG "$PROMETHEUS_URL/api/v1/query" --data-urlencode "query=$1"
+              }
+              value() {
+                query "$1" | jq -r '.data.result[0].value[1] // "0"'
+              }
+
+              TOTAL_CPU=$(value 'sum(kube_pod_container_resource_requests{resource="cpu"})')
+              TOTAL_MEM=$(value 'sum(kube_pod_container_resource_requests{resource="memory"})')
+              DAILY_COST=$(awk -v c="$TOTAL_CPU" -v m="$TOTAL_MEM" -v pc="$CPU_HOUR" -v pm="$GB_HOUR" \
+                'BEGIN { printf "%.2f", (c * pc + m / 1073741824 * pm) * 24 }')
 
               echo "=== Daily Cost Optimization Report ==="
+              echo "Daily cost of requested resources: \$${DAILY_COST}"
+
               echo ""
+              echo "=== Containers requesting more than 2x their VPA target ==="
+              # Recording rule from Part 5, Strategy 3
+              query 'namespace_workload_pod_container:vpa_cpu_request_ratio > 2' \
+                | jq -r '.data.result[] | "\(.metric.namespace)/\(.metric.pod)/\(.metric.container): \(.value[1])x"'
 
-              # Calculate total cluster cost
-              TOTAL_CPU=$(curl -s "$PROMETHEUS_URL/api/v1/query?query=sum(kube_pod_container_resource_requests{resource='cpu'})" | jq -r '.data.result[0].value[1]')
-              TOTAL_MEM=$(curl -s "$PROMETHEUS_URL/api/v1/query?query=sum(kube_pod_container_resource_requests{resource='memory'})" | jq -r '.data.result[0].value[1]')
-
-              CPU_COST=$(echo "$TOTAL_CPU * 0.04 * 24" | bc)
-              MEM_COST=$(echo "$TOTAL_MEM / 1073741824 * 0.005 * 24" | bc)
-              DAILY_COST=$(echo "$CPU_COST + $MEM_COST" | bc)
-
-              echo "Daily Cost: \$${DAILY_COST}"
+              ONDEMAND_COUNT=$(value 'count(kube_node_labels{label_karpenter_sh_capacity_type="on-demand"})')
               echo ""
-
-              # Identify optimization opportunities
-              echo "=== Optimization Opportunities ==="
-
-              # Over-provisioned workloads (VPA recommendations)
-              curl -s "$PROMETHEUS_URL/api/v1/query?query=(kube_pod_container_resource_requests{resource='cpu'} - on(pod) kube_verticalpodautoscaler_status_recommendation_containerrecommendations_target{resource='cpu'}) / kube_pod_container_resource_requests{resource='cpu'} > 0.5" \
-                | jq -r '.data.result[] | "\(.metric.namespace)/\(.metric.pod): \(.value[1] * 100)% over-provisioned"'
-
-              # Spot instance opportunities
-              ONDEMAND_COUNT=$(curl -s "$PROMETHEUS_URL/api/v1/query?query=count(kube_node_labels{label_karpenter_sh_capacity_type='on-demand'})" | jq -r '.data.result[0].value[1]')
-              echo ""
-              echo "On-demand nodes: $ONDEMAND_COUNT (Consider spot instances for 70% savings)"
+              echo "On-demand nodes: $ONDEMAND_COUNT (check which workloads could run on spot)"
 
               # Send to Slack
-              curl -X POST $SLACK_WEBHOOK \
-                -H 'Content-Type: application/json' \
-                -d "{\"text\": \"Daily Cost Report: \\\$${DAILY_COST}\"}"
+              jq -n --arg text "Daily cost of requested resources: \$${DAILY_COST}" '{text: $text}' \
+                | curl -sf -X POST "$SLACK_WEBHOOK" -H 'Content-Type: application/json' -d @-
 
           restartPolicy: OnFailure
 
@@ -1318,10 +885,12 @@ kind: PrometheusRule
 metadata:
   name: cost-alerts
   namespace: monitoring
+  labels:
+    release: prometheus  # Must match Prometheus release name
 spec:
   groups:
   - name: cost-optimization
-    interval: 1h
+    interval: 5m
     rules:
     # Alert when daily cost exceeds budget
     - alert: DailyCostExceedsBudget
@@ -1365,7 +934,7 @@ spec:
         team: finops
       annotations:
         summary: ">30% on-demand nodes detected"
-        description: "Evaluate workloads for spot instance eligibility (70% potential savings)"
+        description: "Evaluate workloads for spot instance eligibility"
 ```
 
 ## Pattern 4: Batch Job & Queue-Based Autoscaling
@@ -1375,30 +944,16 @@ spec:
 ```yaml
 # KEDA ScaledJob for queue-driven batch processing
 ---
-apiVersion: v1
-kind: Secret
-metadata:
-  name: aws-sqs-credentials
-  namespace: batch-processing
-type: Opaque
-stringData:
-  AWS_ACCESS_KEY_ID: "AKIAIOSFODNN7EXAMPLE"
-  AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-
----
+# No static keys: KEDA uses the IAM role of its operator ServiceAccount, which needs
+# sqs:GetQueueAttributes on the queue
 apiVersion: keda.sh/v1alpha1
 kind: TriggerAuthentication
 metadata:
   name: aws-sqs-auth
   namespace: batch-processing
 spec:
-  secretTargetRef:
-  - parameter: awsAccessKeyID
-    name: aws-sqs-credentials
-    key: AWS_ACCESS_KEY_ID
-  - parameter: awsSecretAccessKey
-    name: aws-sqs-credentials
-    key: AWS_SECRET_ACCESS_KEY
+  podIdentity:
+    provider: aws
 
 ---
 # ScaledJob (not Deployment) for batch processing
@@ -1412,12 +967,13 @@ spec:
   jobTargetRef:
     template:
       spec:
+        serviceAccountName: image-processor  # IAM role: receive and delete messages
         containers:
         - name: processor
           image: image-processor:v1.0
           env:
           - name: SQS_QUEUE_URL
-            value: "https://sqs.us-west-2.amazonaws.com/123456789/image-queue"
+            value: "https://sqs.us-west-2.amazonaws.com/<ACCOUNT_ID>/image-queue"
           - name: AWS_REGION
             value: "us-west-2"
           resources:
@@ -1432,10 +988,7 @@ spec:
   # Polling interval
   pollingInterval: 10  # Check queue every 10 seconds
 
-  # Cooldown period
-  cooldownPeriod: 60   # Wait 60s after last trigger before scaling down
-
-  # Max replicas
+  # Max parallel jobs. There is no cooldownPeriod: jobs end on their own.
   maxReplicaCount: 100
 
   # Successful job retention
@@ -1444,20 +997,21 @@ spec:
 
   # Scaling strategy
   scalingStrategy:
-    strategy: "accurate"  # Create jobs based on queue length
-    # "default" = one job per event
-    # "custom" = custom logic
-    # "accurate" = jobs = queue length / messages per job
+    strategy: "accurate"
+    # "default"  = wanted jobs minus RUNNING jobs; use it when the queue length
+    #              still counts messages that are being processed
+    # "accurate" = wanted jobs minus PENDING jobs; use it when the queue length
+    #              excludes them (see scaleOnInFlight below)
 
   triggers:
   - type: aws-sqs-queue
     authenticationRef:
       name: aws-sqs-auth
     metadata:
-      queueURL: "https://sqs.us-west-2.amazonaws.com/123456789/image-queue"
-      queueLength: "5"     # Process 5 messages per job
+      queueURL: "https://sqs.us-west-2.amazonaws.com/<ACCOUNT_ID>/image-queue"
+      queueLength: "5"     # Wanted jobs = messages / 5
+      scaleOnInFlight: "false"  # Count only messages no job has received yet
       awsRegion: "us-west-2"
-      identityOwner: "operator"
 
 ---
 # Alternative: Kafka-based job scaling
@@ -1491,24 +1045,16 @@ spec:
       bootstrapServers: "kafka:9092"
       consumerGroup: "batch-processors"
       topic: "events"
-      lagThreshold: "100"  # Create job when lag > 100 messages
+      lagThreshold: "100"  # One job per 100 messages of lag
       offsetResetPolicy: "latest"
 ```
 
-### Pattern 4B: ML Training Job Autoscaling with Volcano
+### Pattern 4B: Elastic ML Training Jobs with Volcano
+
+Distributed training needs gang scheduling: either enough pods start together or none do. An HPA cannot help here, because a Volcano `Job` has no `/scale` subresource. Elasticity comes from the job itself: it starts once `minAvailable` pods fit and grows towards `replicas` as Karpenter or Cluster Autoscaler adds GPU nodes. The training code must support workers joining and leaving.
 
 ```yaml
-# Install Volcano scheduler
----
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: volcano-system
-
----
-# Volcano scheduler deployment
-# (Use official Volcano installation)
-
+# Requires the Volcano scheduler and controllers (see volcano.sh for installation)
 ---
 # ML Training job with gang scheduling
 apiVersion: batch.volcano.sh/v1alpha1
@@ -1518,7 +1064,7 @@ metadata:
   namespace: ml-training
 spec:
   # Minimum pods required to start job
-  minAvailable: 4  # 1 master + 3 workers minimum
+  minAvailable: 6  # 1 master + 3 workers + 2 parameter servers
 
   schedulerName: volcano
 
@@ -1543,6 +1089,7 @@ spec:
   # Master task
   - name: master
     replicas: 1
+    minAvailable: 1
     template:
       spec:
         containers:
@@ -1562,10 +1109,10 @@ spec:
               memory: 32Gi
               nvidia.com/gpu: 1
 
-  # Worker tasks (auto-scalable)
+  # Worker tasks (elastic: 3 to start, up to 8 when capacity allows)
   - name: worker
-    replicas: 3
-    minAvailable: 1  # At least 1 worker
+    replicas: 8
+    minAvailable: 3
     template:
       spec:
         containers:
@@ -1588,6 +1135,7 @@ spec:
   # Parameter server tasks
   - name: ps
     replicas: 2
+    minAvailable: 2
     template:
       spec:
         containers:
@@ -1617,47 +1165,14 @@ spec:
     cpu: "100"
     memory: "500Gi"
     nvidia.com/gpu: "20"
-
----
-# HPA for worker pods (scale workers based on GPU utilization)
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
-metadata:
-  name: training-workers-hpa
-  namespace: ml-training
-spec:
-  scaleTargetRef:
-    apiVersion: batch.volcano.sh/v1alpha1
-    kind: Job
-    name: distributed-training
-
-  minReplicas: 3
-  maxReplicas: 20
-
-  metrics:
-  # GPU utilization
-  - type: Pods
-    pods:
-      metric:
-        name: DCGM_FI_DEV_GPU_UTIL
-      target:
-        type: AverageValue
-        averageValue: "80"  # Target 80% GPU utilization
-
-  # Training throughput
-  - type: Pods
-    pods:
-      metric:
-        name: training_samples_per_second
-      target:
-        type: AverageValue
-        averageValue: "1000"
 ```
 
 ### Pattern 4C: Scheduled Autoscaling (Predictive)
 
+Point the schedule at the HPA's floor, not at the Deployment. If an HPA also manages the Deployment, it overwrites a scheduled `replicas` value at its next sync. (KEDA's `cron` trigger from Part 1 does the same job without an extra controller.)
+
 ```yaml
-# CronHPA for scheduled scaling
+# kubernetes-cronhpa-controller: schedules have SIX fields, starting with seconds
 ---
 apiVersion: autoscaling.alibabacloud.com/v1beta1
 kind: CronHorizontalPodAutoscaler
@@ -1666,39 +1181,39 @@ metadata:
   namespace: production
 spec:
   scaleTargetRef:
-    apiVersion: apps/v1
-    kind: Deployment
-    name: api-server
+    apiVersion: autoscaling/v2
+    kind: HorizontalPodAutoscaler
+    name: api-server-hpa
 
   # Business hours scaling schedule
   jobs:
   # Scale up for morning traffic (8 AM)
   - name: morning-scale-up
-    schedule: "0 8 * * 1-5"  # Weekdays at 8 AM
+    schedule: "0 0 8 * * 1-5"  # Weekdays at 8 AM
     targetSize: 20
 
   # Scale up for lunch traffic (12 PM)
   - name: lunch-scale-up
-    schedule: "0 12 * * 1-5"
+    schedule: "0 0 12 * * 1-5"
     targetSize: 30
 
   # Scale down for evening (6 PM)
   - name: evening-scale-down
-    schedule: "0 18 * * 1-5"
+    schedule: "0 0 18 * * 1-5"
     targetSize: 15
 
   # Scale down for night (10 PM)
   - name: night-scale-down
-    schedule: "0 22 * * *"
+    schedule: "0 0 22 * * *"
     targetSize: 5
 
   # Weekend minimal scaling
   - name: weekend-minimal
-    schedule: "0 0 * * 0,6"  # Midnight on Sat/Sun
+    schedule: "0 0 0 * * 0,6"  # Midnight on Sat/Sun
     targetSize: 3
 
 ---
-# Alternative: Using native CronJob + kubectl scale
+# Alternative: native CronJob that raises the HPA floor
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -1706,6 +1221,7 @@ metadata:
   namespace: production
 spec:
   schedule: "0 8 * * 1-5"
+  timeZone: "America/New_York"  # Default is the controller's time zone, UTC on EKS
   jobTemplate:
     spec:
       template:
@@ -1713,14 +1229,14 @@ spec:
           serviceAccountName: autoscaler
           containers:
           - name: kubectl
-            image: bitnami/kubectl:latest
+            image: registry.k8s.io/kubectl:v1.33.4
             command:
             - kubectl
-            - scale
-            - deployment/api-server
-            - --replicas=20
+            - patch
+            - hpa/api-server-hpa
             - -n
             - production
+            - --patch={"spec":{"minReplicas":20}}
           restartPolicy: OnFailure
 ```
 
@@ -1728,127 +1244,13 @@ spec:
 
 ### Pattern 5A: Predictive Autoscaling with Machine Learning
 
-```python
-# ML-based predictive autoscaling model
-import pandas as pd
-import numpy as np
-from sklearn.ensemble import RandomForestRegressor
-from kubernetes import client, config
-import datetime
+A model that forecasts load from hour, weekday and recent traffic can be as simple as a regression on Prometheus history. How its output is applied matters more than which model you pick:
 
-class PredictiveAutoscaler:
-    def __init__(self):
-        config.load_kube_config()
-        self.apps_v1 = client.AppsV1Api()
-        self.model = RandomForestRegressor(n_estimators=100)
-        self.is_trained = False
+- **Write the forecast to `minReplicas`, never to the Deployment's `replicas`.** The HPA owns `replicas` and would revert it. Raising the floor pre-warms capacity and leaves the reactive path in charge of whatever the model missed.
+- **Bound it.** Clamp the forecast between a safe minimum and a budgeted maximum, so a bad prediction costs money rather than an outage.
+- **Fail to the static floor.** If the forecast job errors or its data is stale, restore the default `minReplicas`.
 
-    def collect_training_data(self, days=30):
-        """Collect historical data for training"""
-        # Query Prometheus for historical metrics
-        # Features: hour, day_of_week, month, previous_load, etc.
-        # Target: actual_replicas_needed
-
-        data = {
-            'hour': [],
-            'day_of_week': [],
-            'month': [],
-            'previous_load': [],
-            'previous_replicas': [],
-            'actual_replicas': []
-        }
-
-        # Fetch from Prometheus
-        # ... (implementation details)
-
-        return pd.DataFrame(data)
-
-    def train(self):
-        """Train the prediction model"""
-        df = self.collect_training_data()
-
-        X = df[['hour', 'day_of_week', 'month', 'previous_load', 'previous_replicas']]
-        y = df['actual_replicas']
-
-        self.model.fit(X, y)
-        self.is_trained = True
-
-        print(f"Model trained with {len(df)} samples")
-        print(f"Feature importances: {self.model.feature_importances_}")
-
-    def predict_replicas(self, deployment, namespace):
-        """Predict required replicas for next hour"""
-        if not self.is_trained:
-            raise Exception("Model not trained")
-
-        now = datetime.datetime.now()
-
-        # Current state
-        deployment_obj = self.apps_v1.read_namespaced_deployment(
-            deployment, namespace
-        )
-        current_replicas = deployment_obj.spec.replicas
-
-        # Get current load from Prometheus
-        current_load = self.get_current_load(deployment, namespace)
-
-        # Prepare features
-        features = np.array([[
-            now.hour,
-            now.weekday(),
-            now.month,
-            current_load,
-            current_replicas
-        ]])
-
-        # Predict
-        predicted_replicas = int(self.model.predict(features)[0])
-
-        # Apply safety bounds
-        min_replicas = 2
-        max_replicas = 100
-        predicted_replicas = max(min_replicas, min(predicted_replicas, max_replicas))
-
-        return predicted_replicas
-
-    def apply_scaling(self, deployment, namespace, replicas):
-        """Apply predicted scaling"""
-        body = {
-            'spec': {
-                'replicas': replicas
-            }
-        }
-
-        self.apps_v1.patch_namespaced_deployment_scale(
-            deployment,
-            namespace,
-            body
-        )
-
-        print(f"Scaled {deployment} to {replicas} replicas")
-
-    def run(self, deployment, namespace, interval=300):
-        """Main loop"""
-        import time
-
-        while True:
-            try:
-                predicted = self.predict_replicas(deployment, namespace)
-                self.apply_scaling(deployment, namespace, predicted)
-
-                print(f"[{datetime.datetime.now()}] Scaled to {predicted} replicas")
-
-            except Exception as e:
-                print(f"Error: {e}")
-
-            time.sleep(interval)  # Every 5 minutes
-
-# Usage
-if __name__ == "__main__":
-    autoscaler = PredictiveAutoscaler()
-    autoscaler.train()
-    autoscaler.run("api-server", "production")
-```
+The CronJob in Pattern 4C is already this design with a fixed schedule as the "model". Replace the constant with a prediction only once a backtest on your own history beats the schedule.
 
 ### Pattern 5B: Serverless Kubernetes with Knative
 
@@ -1868,9 +1270,9 @@ spec:
         autoscaling.knative.dev/class: "kpa.autoscaling.knative.dev"
         autoscaling.knative.dev/metric: "concurrency"
         autoscaling.knative.dev/target: "10"  # Target 10 concurrent requests
-        autoscaling.knative.dev/minScale: "0"  # Scale to zero
-        autoscaling.knative.dev/maxScale: "100"
-        autoscaling.knative.dev/scaleDownDelay: "30s"
+        autoscaling.knative.dev/min-scale: "0"  # Scale to zero
+        autoscaling.knative.dev/max-scale: "100"
+        autoscaling.knative.dev/scale-down-delay: "30s"
         autoscaling.knative.dev/window: "60s"  # Evaluation window
 
     spec:
@@ -1899,7 +1301,7 @@ spec:
       annotations:
         autoscaling.knative.dev/metric: "rps"  # Requests per second
         autoscaling.knative.dev/target: "100"   # Target 100 RPS per pod
-        autoscaling.knative.dev/targetUtilizationPercentage: "70"
+        autoscaling.knative.dev/target-utilization-percentage: "70"
     spec:
       containers:
       - image: myapp:v1.0
@@ -1930,13 +1332,16 @@ spec:
     route:
     - destination:
         host: my-app
-        subset: canary
-      weight: 10  # 10% traffic to canary
+        subset: canary   # Requests with the header always go to the canary
   - route:
     - destination:
         host: my-app
         subset: stable
       weight: 90
+    - destination:
+        host: my-app
+        subset: canary
+      weight: 10  # 10% of all other traffic
 
 ---
 # DestinationRule
@@ -1985,10 +1390,10 @@ spec:
   - type: Pods
     pods:
       metric:
-        name: istio_request_duration_p99
+        name: istio_request_duration_p99_seconds
       target:
         type: AverageValue
-        averageValue: "200m"  # 200ms
+        averageValue: "200m"  # 0.2 seconds = 200ms
 
 ---
 # Prometheus rules for Istio metrics
@@ -1997,6 +1402,8 @@ kind: PrometheusRule
 metadata:
   name: istio-custom-metrics
   namespace: monitoring
+  labels:
+    release: prometheus  # Must match Prometheus release name
 spec:
   groups:
   - name: istio-autoscaling
@@ -2004,14 +1411,17 @@ spec:
     rules:
     - record: istio_requests_per_second
       expr: |
-        sum(rate(istio_requests_total{destination_workload="my-app"}[2m])) by (pod)
+        sum(rate(istio_requests_total{reporter="destination",destination_workload="my-app"}[2m])) by (namespace, pod)
 
-    - record: istio_request_duration_p99
+    # Istio reports milliseconds; the HPA target is in seconds
+    - record: istio_request_duration_p99_seconds
       expr: |
         histogram_quantile(0.99,
-          sum(rate(istio_request_duration_milliseconds_bucket{destination_workload="my-app"}[2m])) by (pod, le)
-        )
+          sum(rate(istio_request_duration_milliseconds_bucket{reporter="destination",destination_workload="my-app"}[2m])) by (namespace, pod, le)
+        ) / 1000
 ```
+
+Both recorded series keep `namespace` and `pod`, which Prometheus Adapter's default rules need to map them to pods. `reporter="destination"` stops each request from being counted twice, once by the client's proxy and once by the server's.
 
 ## Best Practices Summary
 
@@ -2025,12 +1435,12 @@ spec:
 ### Multi-Cluster
 ✅ Centralize metrics with Thanos or Prometheus federation
 ✅ Implement intelligent routing with global load balancers
-✅ Use cost-aware scheduling
+✅ Scale each cluster on its own local traffic
 ✅ Plan for cross-cluster failover
 ✅ Monitor inter-cluster latency
 
 ### Cost Optimization
-✅ Maximize spot instance usage (70-90% savings)
+✅ Maximize spot usage for workloads that tolerate interruption
 ✅ Implement aggressive consolidation
 ✅ Use FinOps dashboards for visibility
 ✅ Set up cost alerts and budgets
@@ -2047,7 +1457,7 @@ spec:
 
 1. **Stateful Scaling**: Requires careful planning, slower policies, and split read/write architectures
 2. **Multi-Cluster**: Centralized metrics and intelligent distribution critical for success
-3. **Cost Optimization**: Spot instances + right-sizing + consolidation — commonly cited 60-80% savings (unsourced; depends on your on-demand baseline)
+3. **Cost Optimization**: Right-sizing first, then consolidation, then spot; each step multiplies the previous one
 4. **Batch Processing**: Queue-based autoscaling with KEDA scales jobs efficiently
 5. **Future**: ML-based prediction, serverless K8s, and service mesh integration emerging
 
@@ -2064,9 +1474,9 @@ spec:
 
 Advanced autoscaling patterns unlock significant value:
 
-- **Stateful applications** can scale safely with proper planning
+- **Stateful applications** can scale their read replicas; primaries and shards need an operator
 - **Multi-cluster deployments** enable global scale and resilience
-- **Cost optimization** can deliver large (commonly cited 60-80%, unsourced) infrastructure savings
+- **Cost optimization** depends on right-sized requests before anything else
 - **Batch processing** scales efficiently with queue-based triggers
 - **Emerging technologies** push boundaries of what's possible
 

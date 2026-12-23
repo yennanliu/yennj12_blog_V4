@@ -6,7 +6,7 @@ weight: 7
 authors: ["yen"]
 categories: ["all", "engineering", "infrastructure"]
 tags: ["Kubernetes", "Troubleshooting", "Debugging", "Production", "Performance", "Autoscaling", "SRE", "DevOps"]
-description: "Three autoscaling incidents replayed minute by minute: HPA thrashing on Black Friday, a VPA OOMKill loop and a Spot cascade, with a debugging runbook."
+description: "Three autoscaling incidents replayed minute by minute: a Black Friday scale-up that came too late, a VPA OOMKill loop and a Spot cascade, with a debugging runbook."
 readTime: "26 min"
 series: ["kubernetes-autoscaling-complete-guide"]
 ---
@@ -23,11 +23,11 @@ This is **Part 7** of the Kubernetes Autoscaling Complete Guide series:
 - **[Part 4: Monitoring, Alerting & Threshold Tuning](/posts/kubernetes-autoscaling-complete-guide-part4-monitoring-alerting/)** - Production observability
 - **[Part 5: VPA & Resource Optimization](/posts/kubernetes-autoscaling-complete-guide-part5-vpa-resource-optimization/)** - Right-sizing strategies
 - **[Part 6: Advanced Autoscaling Patterns](/posts/kubernetes-autoscaling-complete-guide-part6-advanced-patterns/)** - Complex architectures
-- **Part 7 (This Post)**: Production Troubleshooting & War Stories - Real-world incidents
+- **Part 7 (This Post)**: Production Troubleshooting & War Stories - Composite failure scenarios
 
 ---
 
-Theory is important, but production teaches the hardest lessons. This guide documents real-world autoscaling failures, debugging methodologies, and hard-won insights from managing Kubernetes autoscaling at scale. These are the stories rarely told in documentation—the 2 AM incidents, cascading failures, and subtle bugs that cost millions.
+Theory is important, but production teaches the hardest lessons. This guide walks through three autoscaling failures, how to debug them, and what to change so they do not repeat.
 
 > **Note:** The three war stories below are **composite, illustrative scenarios** assembled from common autoscaling failure modes. They are not reports of specific incidents at a named company, and the dates, dollar figures and percentages are illustrative, not measured. The failure mechanics and fixes are the part to take away.
 
@@ -38,7 +38,7 @@ Theory is important, but production teaches the hardest lessons. This guide docu
 **Scenario date (illustrative):** Black Friday
 **Duration:** ~2.5 hours
 **Impact (illustrative):** major revenue loss, most requests degraded
-**Root Cause:** HPA thrashing during traffic spike
+**Root Cause:** Purely reactive scaling against a 15x step in traffic, with no spare nodes and no readiness probe
 
 ### Timeline
 
@@ -46,8 +46,8 @@ Theory is important, but production teaches the hardest lessons. This guide docu
 08:45 UTC - Black Friday sale begins
 08:46 UTC - Traffic increases from 10k to 150k req/min
 08:47 UTC - HPA scales from 50 to 100 pods
-08:48 UTC - New pods start, but not ready (app startup: 2 min)
-08:49 UTC - Existing pods overloaded, CPU hits 95%
+08:48 UTC - New pods receive traffic but cannot serve yet (app startup: 2 min, no readiness probe)
+08:49 UTC - Existing pods overloaded, CPU far above the 70% target
 08:50 UTC - HPA sees high CPU, scales to 200 pods
 08:51 UTC - Kubernetes scheduler cannot place pods (insufficient nodes)
 08:52 UTC - Cluster Autoscaler adds nodes (provision time: 3 min)
@@ -65,28 +65,28 @@ Theory is important, but production teaches the hardest lessons. This guide docu
 
 ```
 ┌────────────────────────────────────────────────────────────────┐
-│                    FAILURE CASCADE                             │
-│                                                                 │
+│                        FAILURE CASCADE                         │
+│                                                                │
 │  Traffic Spike                                                 │
-│       ↓                                                         │
-│  Slow App Startup (2 min)                                      │
-│       ↓                                                         │
+│       ↓                                                        │
+│  Slow App Startup (2 min), No Readiness Probe                  │
+│       ↓                                                        │
 │  Existing Pods Overloaded                                      │
-│       ↓                                                         │
-│  HPA Aggressive Scale-Up                                       │
-│       ↓                                                         │
+│       ↓                                                        │
+│  HPA Asks for 200 Pods                                         │
+│       ↓                                                        │
 │  No Node Capacity                                              │
-│       ↓                                                         │
-│  Cluster Autoscaler Delay (3 min)                             │
-│       ↓                                                         │
-│  Pods Pending                                                   │
-│       ↓                                                         │
-│  metrics-server Overload (stale metrics)                      │
-│       ↓                                                         │
-│  HPA Timeouts                                                   │
-│       ↓                                                         │
-│  OOMKills Begin                                                 │
-│       ↓                                                         │
+│       ↓                                                        │
+│  Cluster Autoscaler Delay (3 min)                              │
+│       ↓                                                        │
+│  Pods Pending                                                  │
+│       ↓                                                        │
+│  metrics-server Overload (stale metrics)                       │
+│       ↓                                                        │
+│  HPA Metric Fetches Fail                                       │
+│       ↓                                                        │
+│  OOMKills Begin                                                │
+│       ↓                                                        │
 │  TOTAL SYSTEM FAILURE                                          │
 └────────────────────────────────────────────────────────────────┘
 ```
@@ -106,8 +106,8 @@ spec:
     kind: Deployment
     name: api-server
 
-  minReplicas: 50
-  maxReplicas: 500   # ❌ Too aggressive
+  minReplicas: 50    # ❌ Same floor as a normal day, on a known peak
+  maxReplicas: 500
 
   metrics:
   - type: Resource
@@ -115,14 +115,14 @@ spec:
       name: cpu
       target:
         type: Utilization
-        averageUtilization: 70  # ❌ Too sensitive
+        averageUtilization: 70  # ❌ Little headroom, and CPU is the only signal
 
-  behavior:  # ❌ No behavior control
+  behavior:  # Reacts fast, but new pods need nodes that do not exist yet
     scaleUp:
-      stabilizationWindowSeconds: 0  # ❌ Immediate
+      stabilizationWindowSeconds: 0
       policies:
       - type: Percent
-        value: 100                    # ❌ Doubles every 15s
+        value: 100                    # Doubles every 15s
         periodSeconds: 15
 ```
 
@@ -134,6 +134,7 @@ kind: Deployment
 metadata:
   name: api-server
 spec:
+  # selector and pod labels omitted
   template:
     spec:
       containers:
@@ -148,8 +149,8 @@ spec:
             cpu: 500m
             memory: 512Mi
           limits:
-            cpu: 2          # ❌ 4x request - causes throttling
-            memory: 1Gi     # 2x request — fine; the CPU limit above is the problem
+            cpu: 2          # ❌ 4x request: nodes are packed on 500m, then pods fight for CPU
+            memory: 1Gi     # 2x request: fine
 ```
 
 **Cluster Autoscaler Configuration:**
@@ -193,19 +194,15 @@ spec:
         name: http_requests_per_second
       target:
         type: AverageValue
-        averageValue: "100"
+        averageValue: "20"  # From a load test; 150k req/min = 2,500 req/s ÷ 20 = 125 pods
 
   behavior:
     scaleUp:
-      stabilizationWindowSeconds: 30  # ✅ 30s buffer
+      stabilizationWindowSeconds: 0    # ✅ Never delay scale-up: pending pods are what trigger new nodes
       policies:
-      - type: Pods
-        value: 20                      # ✅ Max 20 pods per 30s
-        periodSeconds: 30
       - type: Percent
-        value: 50                      # ✅ Max 50% increase
-        periodSeconds: 30
-      selectPolicy: Min                # ✅ Conservative
+        value: 100
+        periodSeconds: 15
 
     scaleDown:
       stabilizationWindowSeconds: 300  # ✅ 5 min cooldown
@@ -223,8 +220,10 @@ kind: Deployment
 metadata:
   name: api-server
 spec:
+  # selector and pod labels omitted
   template:
     spec:
+      priorityClassName: production-high  # ✅ Can evict the placeholder pods in step 3
       containers:
       - name: api
         image: api-server:v2.0
@@ -281,12 +280,19 @@ metadata:
   namespace: kube-system
 spec:
   replicas: 10  # Reserve capacity for 10 pods
+  selector:
+    matchLabels:
+      app: cluster-overprovisioner
   template:
+    metadata:
+      labels:
+        app: cluster-overprovisioner
     spec:
       priorityClassName: overprovisioning  # Low priority
+      terminationGracePeriodSeconds: 0     # Make room immediately
       containers:
       - name: pause
-        image: k8s.gcr.io/pause
+        image: registry.k8s.io/pause:3.10
         resources:
           requests:
             cpu: 500m
@@ -323,36 +329,28 @@ metadata:
   name: blackfriday-prescale
   namespace: production
 spec:
-  # 30 minutes before sale
-  schedule: "15 8 25 11 *"  # Nov 25, 08:15 UTC
+  # 30 minutes before the 08:45 sale. The date moves: Nov 28 is Black Friday 2025
+  schedule: "15 8 28 11 *"
+  timeZone: "Etc/UTC"
   jobTemplate:
     spec:
       template:
         spec:
-          serviceAccountName: autoscaler
+          serviceAccountName: autoscaler  # Needs get and patch on this HPA, nothing else
           containers:
           - name: prescale
-            image: bitnami/kubectl:latest
+            image: registry.k8s.io/kubectl:v1.33.4
             command:
-            - /bin/bash
-            - -c
-            - |
-              echo "Pre-scaling for Black Friday"
-
-              # Scale up deployment
-              kubectl scale deployment api-server --replicas=150 -n production
-
-              # Update HPA minReplicas
-              kubectl patch hpa api-server-hpa -n production -p '{"spec":{"minReplicas":150}}'
-
-              # Add extra nodes
-              aws autoscaling set-desired-capacity \
-                --auto-scaling-group-name eks-node-group \
-                --desired-capacity 50
-
-              echo "Pre-scaling complete"
+            - kubectl
+            - patch
+            - hpa/api-server-hpa
+            - -n
+            - production
+            - --patch={"spec":{"minReplicas":150}}
           restartPolicy: OnFailure
 ```
+
+Raising `minReplicas` is enough. `kubectl scale` would be undone by the HPA at its next sync, and the extra pods go Pending, which makes the node autoscaler add nodes. Lower `minReplicas` again after the sale.
 
 ### Lessons Learned
 
@@ -371,6 +369,8 @@ kind: PrometheusRule
 metadata:
   name: autoscaling-sla-alerts
   namespace: monitoring
+  labels:
+    release: prometheus  # Must match Prometheus release name
 spec:
   groups:
   - name: autoscaling-sla
@@ -379,27 +379,27 @@ spec:
     - alert: SlowAutoscaling
       expr: |
         (
-          kube_horizontalpodautoscaler_status_desired_replicas
-          - kube_horizontalpodautoscaler_status_current_replicas
+          kube_deployment_spec_replicas
+          - kube_deployment_status_replicas_available
         ) > 5
-      for: 2m
+      for: 5m
       labels:
         severity: warning
       annotations:
-        summary: "HPA scaling lag detected"
-        description: "Desired replicas not reached for 2 minutes"
+        summary: "{{ $labels.namespace }}/{{ $labels.deployment }} is scaling slowly"
+        description: "{{ $value }} requested replicas have been unavailable for 5 minutes"
 
     # Alert on pod startup time
     - alert: SlowPodStartup
       expr: |
         (time() - kube_pod_start_time) > 120
-        and kube_pod_status_phase{phase="Running"} == 1
-        and kube_pod_status_ready{condition="true"} == 0
+        and on (namespace, pod) kube_pod_status_phase{phase="Running"} == 1
+        and on (namespace, pod) kube_pod_status_ready{condition="true"} == 0
       for: 1m
       labels:
         severity: warning
       annotations:
-        summary: "Pod {{ $labels.pod }} taking >2 min to start"
+        summary: "Pod {{ $labels.pod }} is >2 min old and still not ready"
 
     # Alert on pending pods
     - alert: PodsPendingTooLong
@@ -418,22 +418,22 @@ spec:
 ### The Incident
 
 **Duration (illustrative):** ~6 hours
-**Impact (illustrative):** severely reduced availability, database corruption risk
-**Root Cause:** VPA recommendations too aggressive, causing OOM loop
+**Impact (illustrative):** severely reduced cache availability
+**Root Cause:** VPA moved the memory limit together with the request, leaving no headroom
 
 ### The Problem
 
 ```
-VPA Recommendation: 4GB memory
-Actual Pod Usage: 3.8GB memory (95% utilization)
+VPA target: 4.0GB, applied to both request and limit
+Normal Redis usage: 3.5GB (about 88% of the limit)
 
-Pod starts with 4GB limit
+Pod starts with 4.0GB limit
 ↓
-App loads data into memory
+Redis loads its dataset into memory
 ↓
-Memory usage: 3.9GB
+Memory usage: 3.5GB
 ↓
-Java GC overhead increases
+Background save forks; copy-on-write duplicates changed pages
 ↓
 Memory peaks at 4.1GB
 ↓
@@ -441,7 +441,7 @@ OOMKilled by kernel
 ↓
 Pod restarts
 ↓
-REPEAT INFINITELY
+REPEAT (CrashLoopBackOff)
 ```
 
 ### Root Cause Analysis
@@ -460,7 +460,7 @@ spec:
     name: cache-service
 
   updatePolicy:
-    updateMode: "Auto"  # ❌ Aggressive mode
+    updateMode: "Recreate"  # ❌ Evicts cache pods to apply each change
 
   resourcePolicy:
     containerPolicies:
@@ -470,8 +470,8 @@ spec:
       maxAllowed:
         memory: 8Gi
       # ❌ controlledValues left at its default (RequestsAndLimits):
-      #    the limit is scaled 1:1 with the request, so no headroom above it
-      # ❌ mode: Auto sets both requests AND limits
+      #    the limit keeps its ratio to the request. That ratio was 1:1 here,
+      #    so there was no headroom above the request
 ```
 
 **What VPA Did** (the recommender targets the P90 and adds a 15% margin by default — `--recommendation-margin-fraction=0.15` — so the request itself was reasonable; the failure was that the limit followed the request 1:1):
@@ -487,6 +487,8 @@ Time 00:42 - OOMKilled again
 Time 00:43 - Pod restart #2
 ... (crash loop continues)
 ```
+
+The recommender does react to an OOM: it records a sample 20% higher (`--oom-bump-up-ratio`, default 1.2). That is one sample in a decaying multi-day histogram, so the target can climb too slowly to end the loop.
 
 ### The Fix
 
@@ -504,7 +506,7 @@ spec:
     name: cache-service
 
   updatePolicy:
-    updateMode: "Initial"  # ✅ Less aggressive
+    updateMode: "Initial"  # ✅ Applied only when a pod is created anyway
 
   resourcePolicy:
     containerPolicies:
@@ -512,7 +514,7 @@ spec:
       minAllowed:
         memory: 2Gi    # ✅ Higher minimum
       maxAllowed:
-        memory: 16Gi   # ✅ Higher maximum
+        memory: 8Gi    # ✅ Equal to the container limit below, never above it
 
       # ✅ Only control requests, not limits
       controlledValues: RequestsOnly
@@ -528,6 +530,7 @@ kind: StatefulSet
 metadata:
   name: cache-service
 spec:
+  # serviceName, selector and pod labels omitted
   template:
     spec:
       containers:
@@ -548,6 +551,7 @@ kind: StatefulSet
 metadata:
   name: cache-service
 spec:
+  # serviceName, selector and pod labels omitted
   template:
     spec:
       containers:
@@ -568,80 +572,32 @@ spec:
             memory: 8Gi
 ```
 
-**4. OOMKill Detection and Auto-remediation:**
+**4. OOMKill Loop Detection:**
+
+Alert on the loop and let a person raise the limit. A job that patches limits on its own needs write access to every workload, and it hides memory leaks.
 
 ```yaml
-# CronJob to detect and fix OOM loops
-apiVersion: batch/v1
-kind: CronJob
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
 metadata:
-  name: oomkill-detector
-  namespace: kube-system
+  name: oomkill-loop-alerts
+  namespace: monitoring
+  labels:
+    release: prometheus
 spec:
-  schedule: "*/5 * * * *"  # Every 5 minutes
-  jobTemplate:
-    spec:
-      template:
-        spec:
-          serviceAccountName: oomkill-detector
-          containers:
-          - name: detector
-            image: bitnami/kubectl:latest
-            command:
-            - /bin/bash
-            - -c
-            - |
-              #!/bin/bash
-
-              echo "Checking for OOMKill loops..."
-
-              # Find pods with multiple OOMKills in last 10 minutes
-              OOMKILLED_PODS=$(kubectl get events -A \
-                --field-selector reason=OOMKilling \
-                -o json | jq -r '
-                  .items[] |
-                  select(.lastTimestamp > (now - 600 | strftime("%Y-%m-%dT%H:%M:%SZ"))) |
-                  "\(.involvedObject.namespace)/\(.involvedObject.name)"
-                ' | sort | uniq -c | awk '$1 > 2 {print $2}')
-
-              if [ -z "$OOMKILLED_PODS" ]; then
-                echo "No OOMKill loops detected"
-                exit 0
-              fi
-
-              echo "OOMKill loops detected:"
-              echo "$OOMKILLED_PODS"
-
-              # Increase memory limits
-              for POD in $OOMKILLED_PODS; do
-                NAMESPACE=$(echo $POD | cut -d/ -f1)
-                POD_NAME=$(echo $POD | cut -d/ -f2)
-
-                # Get deployment name
-                DEPLOYMENT=$(kubectl get pod $POD_NAME -n $NAMESPACE \
-                  -o jsonpath='{.metadata.labels.app}')
-
-                echo "Increasing memory for $DEPLOYMENT in $NAMESPACE"
-
-                # Patch to increase memory by 50%
-                kubectl patch deployment $DEPLOYMENT -n $NAMESPACE --type=json -p='[
-                  {
-                    "op": "replace",
-                    "path": "/spec/template/spec/containers/0/resources/limits/memory",
-                    "value": "12Gi"
-                  }
-                ]'
-
-                # Disable VPA temporarily
-                kubectl patch vpa ${DEPLOYMENT}-vpa -n $NAMESPACE -p '
-                  {"spec":{"updatePolicy":{"updateMode":"Off"}}}'
-
-                # Alert on Slack
-                curl -X POST $SLACK_WEBHOOK \
-                  -H 'Content-Type: application/json' \
-                  -d "{\"text\": \"⚠️ OOMKill loop detected for $DEPLOYMENT. Auto-increased memory to 12Gi and disabled VPA.\"}"
-              done
-          restartPolicy: OnFailure
+  groups:
+  - name: oomkill-loops
+    rules:
+    - alert: OOMKillLoop
+      expr: |
+        increase(kube_pod_container_status_restarts_total[30m]) > 2
+        and on (namespace, pod, container)
+          kube_pod_container_status_last_terminated_reason{reason="OOMKilled"} == 1
+      labels:
+        severity: critical
+      annotations:
+        summary: "{{ $labels.namespace }}/{{ $labels.pod }} ({{ $labels.container }}) is in an OOMKill loop"
+        description: "Set its VPA to updateMode Off, then raise the memory limit"
 ```
 
 ### Lessons Learned
@@ -649,8 +605,8 @@ spec:
 1. **VPA's margin covers the request, not the peak** - Keep the limit above the request instead of letting VPA scale both together
 2. **Requests ≠ Limits** - Use `controlledValues: RequestsOnly`
 3. **Application-level limits** - Don't rely solely on Kubernetes limits
-4. **Monitor OOMKills** - Set up automated detection and remediation
-5. **Test VPA changes** - Don't enable `Auto` mode without thorough testing
+4. **Monitor OOMKills** - Alert on repeated OOMKills, then raise the limit deliberately
+5. **Test VPA changes** - Start with `Off`, compare the recommendations, and only then let VPA evict pods
 
 ## War Story #3: The Spot Instance Cascade
 
@@ -658,20 +614,20 @@ spec:
 
 **Duration (illustrative):** ~1.5 hours
 **Impact (illustrative):** most pods evicted, service disruption
-**Root Cause:** AWS spot instance interruptions not handled gracefully
+**Root Cause:** A spot-only NodePool limited to two instance families, with no on-demand fallback
 
 ### The Timeline
 
 ```
-14:00 UTC - AWS spot price spike in us-east-1a
+14:00 UTC - AWS starts reclaiming m5/c5 spot capacity in us-east-1a
 14:01 UTC - 30% of spot instances interrupted (2-minute warning)
 14:03 UTC - 50 pods evicted
 14:04 UTC - Karpenter provisions new spot instances
 14:05 UTC - New spot instances also interrupted (different AZ)
 14:07 UTC - 100 more pods evicted
 14:08 UTC - Service degradation begins
-14:10 UTC - Karpenter tries on-demand fallback
-14:12 UTC - On-demand capacity exhausted
+14:10 UTC - No spot capacity left in m5/c5, and no on-demand pool to fall back to
+14:12 UTC - Evicted pods stay Pending; the remaining pods are overloaded
 14:15 UTC - Cascading failure across all AZs
 14:30 UTC - Manual intervention: forced on-demand scaling
 15:23 UTC - Full recovery
@@ -696,7 +652,7 @@ spec:
         values: ["spot"]
 
       # ❌ Limited to 2 instance families
-      - key: karpenter.k8s.aws/instance-category
+      - key: karpenter.k8s.aws/instance-family
         operator: In
         values: ["m5", "c5"]
 
@@ -704,13 +660,18 @@ spec:
       - key: karpenter.k8s.aws/instance-generation
         operator: In
         values: ["5"]
+
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: default
 ```
 
 **No PodDisruptionBudgets:**
 
 ```yaml
 # ❌ No PDB configured
-# All pods can be evicted simultaneously
+# Karpenter can drain every replica of a service at the same time
 ```
 
 **Inadequate Fallback Strategy:**
@@ -737,10 +698,15 @@ spec:
         operator: In
         values: ["spot"]
 
-      # ✅ Multiple instance families
+      # Without this, arm64 (Graviton) nodes are also allowed; add arm64 if your images support it
+      - key: kubernetes.io/arch
+        operator: In
+        values: ["amd64"]
+
+      # ✅ Three instance categories, which covers many families
       - key: karpenter.k8s.aws/instance-category
         operator: In
-        values: ["c", "m", "r", "t", "i", "d"]
+        values: ["c", "m", "r"]
 
       # ✅ Multiple generations
       - key: karpenter.k8s.aws/instance-generation
@@ -762,8 +728,8 @@ spec:
         kind: EC2NodeClass
         name: diversified
 
-      # ✅ Short expiration to refresh instances frequently (v1: under template.spec)
-      expireAfter: 12h
+      # Default lifetime. A short one does not avoid interruptions, it adds more
+      expireAfter: 720h
 
   # ✅ Higher weight = preferred; Karpenter tries higher-weight pools first
   weight: 50
@@ -791,6 +757,10 @@ spec:
         operator: In
         values: ["on-demand"]
 
+      - key: kubernetes.io/arch
+        operator: In
+        values: ["amd64"]
+
       - key: karpenter.k8s.aws/instance-category
         operator: In
         values: ["m", "c"]
@@ -805,7 +775,7 @@ spec:
   weight: 10
 
   limits:
-    cpu: "200"  # Reserve capacity
+    cpu: "200"  # Upper bound on spend; a limit does not reserve capacity
 ```
 
 **3. Critical Workload Isolation:**
@@ -847,6 +817,7 @@ kind: Deployment
 metadata:
   name: payment-service
 spec:
+  # selector, pod labels and containers omitted
   template:
     spec:
       # ✅ Force on-demand nodes
@@ -860,6 +831,8 @@ spec:
 ```
 
 **4. Comprehensive PodDisruptionBudgets:**
+
+A PDB paces the drain. It does not stop AWS from reclaiming the instance two minutes after the notice, so also spread replicas across zones and nodes with `topologySpreadConstraints`.
 
 ```yaml
 # ✅ PDB for all production services
@@ -888,91 +861,51 @@ spec:
       app: payment-service
 ```
 
-**5. Spot Interruption Handler:**
+**5. Spot Interruption Handling:**
 
-Note: this story's cluster ran Cluster Autoscaler. If you run Karpenter, do **not** also deploy aws-node-termination-handler — AWS's EKS best-practices guide advises against running both; Karpenter's SQS interruption queue (Part 2) handles spot interruptions itself.
+Give Karpenter its SQS interruption queue (`settings.interruptionQueue`, set up in Part 2). It then drains the node and starts a replacement as soon as the two-minute notice arrives. Do **not** add aws-node-termination-handler next to it: the AWS EKS best-practices guide advises against running both. That tool is for clusters that use Cluster Autoscaler with self-managed node groups.
 
 ```yaml
-# AWS Node Termination Handler
-apiVersion: apps/v1
-kind: DaemonSet
-metadata:
-  name: aws-node-termination-handler
-  namespace: kube-system
-spec:
-  selector:
-    matchLabels:
-      app: aws-node-termination-handler
-  template:
-    spec:
-      serviceAccountName: aws-node-termination-handler
-      hostNetwork: true
-      containers:
-      - name: handler
-        image: amazon/aws-node-termination-handler:latest
-        env:
-        - name: NODE_NAME
-          valueFrom:
-            fieldRef:
-              fieldPath: spec.nodeName
-        - name: POD_NAME
-          valueFrom:
-            fieldRef:
-              fieldPath: metadata.name
-        - name: NAMESPACE
-          valueFrom:
-            fieldRef:
-              fieldPath: metadata.namespace
-        - name: ENABLE_SPOT_INTERRUPTION_DRAINING
-          value: "true"
-        - name: ENABLE_SCHEDULED_EVENT_DRAINING
-          value: "true"
-        - name: ENABLE_REBALANCE_MONITORING
-          value: "true"
-        - name: WEBHOOK_URL
-          value: "http://slack-webhook/v1/webhook"
-        securityContext:
-          privileged: true
-
----
 # Monitor spot interruptions
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
   name: spot-interruption-alerts
   namespace: monitoring
+  labels:
+    release: prometheus
 spec:
   groups:
   - name: spot-interruptions
     rules:
     - alert: HighSpotInterruptionRate
       expr: |
-        rate(aws_node_termination_handler_actions_node_total[10m]) > 0.1
+        sum(increase(karpenter_interruption_received_messages_total{message_type="spot_interrupted"}[10m])) > 5
       labels:
         severity: warning
       annotations:
         summary: "High spot interruption rate"
-        description: "{{ $value }} nodes/minute being interrupted"
+        description: "{{ $value | humanize }} spot interruption notices in 10 minutes"
 
     - alert: SpotCapacityShortage
       expr: |
-        rate(karpenter_pods_state{state="pending"}[5m]) > 10
-        and on() karpenter_nodes_created{capacity_type="spot"} == 0
+        sum(increase(karpenter_nodeclaims_disrupted_total{reason="insufficient_capacity", nodepool="diversified-spot"}[10m])) > 0
+        and on () sum(kube_pod_status_phase{phase="Pending"}) > 10
       for: 5m
       labels:
         severity: critical
       annotations:
         summary: "Unable to provision spot instances"
-        description: "Spot capacity exhausted, fallback to on-demand"
+        description: "AWS has no spot capacity for this pool and pods are pending. Check that on-demand-fallback is below its CPU limit"
 ```
 
 ### Lessons Learned
 
 1. **Diversity is survival** - More instance types = better spot availability
-2. **PDBs are mandatory** - Without them, all pods can evict simultaneously
+2. **PDBs plus zone spread** - A PDB paces the drain; the spread keeps replicas alive when a zone loses its capacity
 3. **Layered fallback** - Spot → Different spot family → On-demand
 4. **Critical services need on-demand** - Don't run payment systems on spot
-5. **Monitor interruption patterns** - AWS publishes spot interruption frequency data
+5. **Monitor interruption patterns** - The AWS Spot Instance Advisor publishes interruption frequency per instance type
 
 ## Debugging Workflow: The Systematic Approach
 
@@ -1001,7 +934,7 @@ echo ""
 
 # 3. Metrics Server
 echo "3. Metrics Server:"
-kubectl get pods -n kube-system -l k8s-app=metrics-server
+kubectl get deployment metrics-server -n kube-system
 kubectl top nodes | head -5
 echo ""
 
@@ -1012,7 +945,7 @@ echo ""
 
 # 5. Cluster Autoscaler
 echo "5. Cluster Autoscaler/Karpenter:"
-kubectl get pods -n kube-system -l app.kubernetes.io/name=cluster-autoscaler
+kubectl get pods -n kube-system -l app=cluster-autoscaler  # Label from the Part 2 manifest
 kubectl get pods -n karpenter
 echo ""
 
@@ -1027,7 +960,7 @@ echo ""
 
 # 7. Recent Events
 echo "7. Recent Autoscaling Events (last 10):"
-kubectl get events -A --sort-by='.lastTimestamp' | grep -E 'Scale|HPA|VPA|Evict' | tail -10
+kubectl get events -A --sort-by='.lastTimestamp' | grep -iE 'rescale|scaleup|scaledown|evict' | tail -10
 echo ""
 
 # 8. Node Pressure
@@ -1048,6 +981,8 @@ kubectl get events -A --field-selector reason=FailedScheduling | tail -10
 
 HPA_NAME=$1
 NAMESPACE=${2:-default}
+CLUSTER=${3:-hpa-demo-cluster}
+TARGET=$(kubectl get hpa $HPA_NAME -n $NAMESPACE -o jsonpath='{.spec.scaleTargetRef.name}')
 
 echo "=== Debugging HPA: $HPA_NAME in $NAMESPACE ==="
 echo ""
@@ -1064,19 +999,17 @@ echo ""
 
 # 3. Current Metrics
 echo "3. Current Metrics:"
-kubectl get --raw "/apis/metrics.k8s.io/v1beta1/namespaces/$NAMESPACE/pods" | \
-  jq -r ".items[] | select(.metadata.labels.app == \"$HPA_NAME\") | {name: .metadata.name, cpu: .containers[].usage.cpu, memory: .containers[].usage.memory}"
+kubectl top pods -n $NAMESPACE -l app=$TARGET --containers  # Assumes pods are labelled app=<deployment>
 echo ""
 
 # 4. Target Deployment
 echo "4. Target Deployment:"
-TARGET=$(kubectl get hpa $HPA_NAME -n $NAMESPACE -o jsonpath='{.spec.scaleTargetRef.name}')
 kubectl get deployment $TARGET -n $NAMESPACE
 echo ""
 
 # 5. Pod Resource Requests
 echo "5. Pod Resource Requests:"
-kubectl get deployment $TARGET -n $NAMESPACE -o jsonpath='{.spec.template.spec.containers[].resources}'
+kubectl get deployment $TARGET -n $NAMESPACE -o jsonpath='{.spec.template.spec.containers[*].resources}'
 echo ""
 
 # 6. Scaling Events
@@ -1085,8 +1018,11 @@ kubectl get events -n $NAMESPACE --field-selector involvedObject.name=$HPA_NAME 
 echo ""
 
 # 7. HPA Controller Logs
-echo "7. HPA Controller Logs (last 50 lines):"
-kubectl logs -n kube-system deployment/kube-controller-manager --tail=50 | grep -i hpa
+# EKS runs the control plane, so kubectl cannot reach these logs. They are in
+# CloudWatch if controllerManager logging is enabled (Part 3 enables it)
+echo "7. HPA Controller Logs (last 30 minutes):"
+aws logs tail /aws/eks/$CLUSTER/cluster --since 30m \
+  --log-stream-name-prefix kube-controller-manager | grep -i horizontal | tail -50
 echo ""
 
 # 8. Check if metrics are available
@@ -1100,9 +1036,9 @@ fi
 echo ""
 
 # 9. Prometheus Metrics (if using custom metrics)
-echo "9. Prometheus Metrics:"
+echo "9. Prometheus Metrics (metrics port 9090, as in Part 1):"
 POD=$(kubectl get pods -n $NAMESPACE -l app=$TARGET -o jsonpath='{.items[0].metadata.name}')
-kubectl exec -n $NAMESPACE $POD -- curl -s localhost:9090/metrics 2>/dev/null | grep -E "cpu|memory|requests" | head -10
+kubectl get --raw "/api/v1/namespaces/$NAMESPACE/pods/$POD:9090/proxy/metrics" | grep -E "cpu|memory|requests" | head -10
 ```
 
 ### Step 3: Deep Dive - Cluster Autoscaler Issues
@@ -1148,7 +1084,7 @@ echo ""
 # 7. Node Group Sizes (AWS)
 echo "7. AWS ASG Sizes:"
 aws autoscaling describe-auto-scaling-groups \
-  --query 'AutoScalingGroups[?contains(Tags[?Key==`k8s.io/cluster-autoscaler/enabled`].Value, `true`)].{Name:AutoScalingGroupName,Desired:DesiredCapacity,Min:MinSize,Max:MaxSize,Current:Instances|length(@)}' \
+  --query "AutoScalingGroups[?Tags[?Key=='k8s.io/cluster-autoscaler/enabled' && Value=='true']].{Name:AutoScalingGroupName,Desired:DesiredCapacity,Min:MinSize,Max:MaxSize,Current:length(Instances)}" \
   --output table
 echo ""
 
@@ -1166,12 +1102,12 @@ kubectl get configmap cluster-autoscaler-status -n kube-system -o yaml
 
 ### Pattern 1: The Thundering Herd
 
-**Symptom:** All pods restart simultaneously
+**Symptom:** Many pods restart at the same time
 
 **Cause:**
 - VPA in `Recreate` mode with no PDB
 - All pods get new resource recommendations at once
-- VPA evicts all pods simultaneously
+- The VPA updater may evict up to half of the replicas at once (`--eviction-tolerance`, default 0.5)
 
 **Detection:**
 ```bash
@@ -1188,6 +1124,9 @@ metadata:
   name: my-app-pdb
 spec:
   minAvailable: 70%
+  selector:
+    matchLabels:
+      app: my-app
 ```
 
 ### Pattern 2: The Resource Starvation
@@ -1219,23 +1158,23 @@ kubectl describe nodes | grep -A 10 "Allocated resources"
 **Symptom:** HPA scales late, after traffic spike already passed
 
 **Cause:**
-- Long metric scrape interval (15s)
-- Long HPA evaluation interval (15s)
+- metrics-server collection interval (15s by default)
+- HPA sync interval (15s by default)
 - Total lag: 30-60 seconds
 
 **Detection:**
 ```bash
 # Check Metrics Server update frequency
 kubectl get --raw /apis/metrics.k8s.io/v1beta1/nodes | jq -r '.items[0].timestamp'
-# Wait 10 seconds
+sleep 20  # Longer than one collection interval
 kubectl get --raw /apis/metrics.k8s.io/v1beta1/nodes | jq -r '.items[0].timestamp'
 # Compare timestamps
 ```
 
 **Fix:**
 ```yaml
-# Use custom metrics with lower scrape interval
-# Or implement predictive scaling
+# Scale on a leading signal (request rate, queue depth) instead of CPU
+# Raise minReplicas before known peaks (Part 6)
 ```
 
 ## Emergency Runbook
@@ -1252,23 +1191,32 @@ kubectl top pods -n <namespace>
 # 3. Check resource requests are set
 kubectl get deployment <name> -n <namespace> -o yaml | grep -A 10 resources
 
-# 4. Manual scale if urgent
-kubectl scale deployment <name> --replicas=<N> -n <namespace>
+# 4. Manual scale if urgent. Raise the HPA floor: the HPA enforces minReplicas
+#    even when it has no metrics, and it would undo a plain `kubectl scale`
+kubectl patch hpa <name> -n <namespace> -p '{"spec":{"minReplicas":<N>}}'
 
-# 5. Check HPA controller logs
-kubectl logs -n kube-system -l component=kube-controller-manager | grep HPA
+# 5. Check HPA controller logs (EKS: CloudWatch, not kubectl)
+aws logs tail /aws/eks/<cluster>/cluster --since 30m \
+  --log-stream-name-prefix kube-controller-manager | grep -i horizontal
 ```
 
 ### Scenario: Mass OOMKills
 
 ```bash
 # 1. Identify OOMKilled pods
-kubectl get events -A --field-selector reason=OOMKilling
+kubectl get pods -A -o json | jq -r '
+  .items[] | . as $p | .status.containerStatuses[]? |
+  select(.lastState.terminated.reason == "OOMKilled") |
+  "\($p.metadata.namespace)/\($p.metadata.name) \(.name) restarts=\(.restartCount)"'
 
 # 2. Check memory usage patterns
 kubectl top pods -A --sort-by=memory
 
-# 3. Emergency memory increase
+# 3. Disable VPA first, or it will rewrite the limit you set next
+kubectl patch vpa <name> -n <namespace> -p '
+{"spec":{"updatePolicy":{"updateMode":"Off"}}}'
+
+# 4. Emergency memory increase
 kubectl patch deployment <name> -n <namespace> -p '
 {
   "spec": {
@@ -1284,10 +1232,6 @@ kubectl patch deployment <name> -n <namespace> -p '
     }
   }
 }'
-
-# 4. Disable VPA temporarily
-kubectl patch vpa <name> -n <namespace> -p '
-{"spec":{"updatePolicy":{"updateMode":"Off"}}}'
 ```
 
 ### Scenario: Spot Instance Cascade
@@ -1299,11 +1243,13 @@ kubectl get nodes -o wide
 # 2. Check Karpenter/CA logs
 kubectl logs -n karpenter -l app.kubernetes.io/name=karpenter --tail=100
 
-# 3. Force on-demand scaling
-# AWS: Update ASG to use on-demand
-aws autoscaling update-auto-scaling-group \
-  --auto-scaling-group-name <name> \
-  --desired-capacity <N>
+# 3. Force on-demand capacity
+# Karpenter: stop launching spot nodes and raise the fallback pool's limit
+kubectl patch nodepool diversified-spot --type merge -p '{"spec":{"limits":{"cpu":"0"}}}'
+kubectl patch nodepool on-demand-fallback --type merge -p '{"spec":{"limits":{"cpu":"500"}}}'
+# Cluster Autoscaler: grow a node group whose capacity type is ON_DEMAND
+aws eks update-nodegroup-config --cluster-name <cluster> --nodegroup-name <on-demand-group> \
+  --scaling-config minSize=<N>,maxSize=<MAX>,desiredSize=<N>
 
 # 4. Emergency pod rescheduling
 kubectl drain <spot-node> --ignore-daemonsets --delete-emptydir-data
@@ -1316,10 +1262,10 @@ kubectl drain <spot-node> --ignore-daemonsets --delete-emptydir-data
 1. **Always set readiness probes** - Traffic to non-ready pods kills performance
 2. **HPA + CA delays compound** - Plan for 5-minute worst-case scaling time
 3. **Keep headroom between limit and request** - `controlledValues: RequestsOnly`; don't let VPA move the limit 1:1 with the request
-4. **PDBs are not optional** - Without them, chaos ensues
-5. **Spot needs diversity** - Single instance type = guaranteed interruption
-6. **Monitor metric lag** - 60-second lag can cause total failure during spikes
-7. **Pre-warm for known events** - Black Friday, etc. need manual pre-scaling
+4. **PDBs are not optional** - Without them, a node drain can take every replica at once
+5. **Spot needs diversity** - With a single instance type, one capacity shortage takes every node
+6. **Monitor metric lag** - a 60-second lag is a long time for an overloaded service
+7. **Pre-warm for known events** - Black Friday and similar peaks need scheduled pre-scaling
 8. **Test failover paths** - Spot → On-demand fallback must be tested
 9. **Metrics pipeline capacity matters** - size metrics-server / Prometheus Adapter for peak pod count
 10. **OOMKills propagate** - One OOM can cascade to entire service

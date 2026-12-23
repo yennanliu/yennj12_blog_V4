@@ -84,6 +84,8 @@ graph TB
 
 ## DynamoDB Data Structures
 
+> The Java snippets use AWS SDK for Java 2.x. They leave out imports, constructors that only assign injected clients, and loggers; where getters and setters are also left out, a comment says so. The enhanced client needs them, because it maps an attribute only when the bean has both.
+
 ### Primary Key Structures
 
 DynamoDB supports two types of primary keys:
@@ -200,6 +202,8 @@ public class DynamoDBDataStructureDemo {
 
 ### DynamoDB Data Types
 
+The enhanced client has no converter for `Map<String, Object>`; a bean with such a property fails when its schema is built. Use a typed map, a nested bean, or `EnhancedDocument` for free-form data.
+
 ```java
 @Component
 public class DynamoDBDataTypesDemo {
@@ -223,7 +227,7 @@ public class DynamoDBDataTypesDemo {
         private Map<String, String> stringMap;     // Map (M)
         private Set<String> stringSet;             // String Set (SS)
         private Set<Integer> numberSet;            // Number Set (NS)
-        private Set<byte[]> binarySet;             // Binary Set (BS)
+        private Set<SdkBytes> binarySet;             // Binary Set (BS)
 
         // Getters and Setters...
     }
@@ -236,7 +240,7 @@ public class DynamoDBDataTypesDemo {
         private String description;
         private BigDecimal price;
         private List<String> categories;
-        private Map<String, Object> attributes;
+        private Map<String, String> attributes;
         private ProductDetails details;
         private List<Review> reviews;
 
@@ -244,7 +248,8 @@ public class DynamoDBDataTypesDemo {
         public String getProductId() { return productId; }
         public void setProductId(String productId) { this.productId = productId; }
 
-        // Nested object as Map
+        // Nested object as Map: nested classes need @DynamoDbBean too
+        @DynamoDbBean
         public static class ProductDetails {
             private String brand;
             private String model;
@@ -254,6 +259,7 @@ public class DynamoDBDataTypesDemo {
             // Getters and Setters...
         }
 
+        @DynamoDbBean
         public static class Review {
             private String reviewId;
             private String userId;
@@ -273,7 +279,9 @@ public class DynamoDBDataTypesDemo {
 
 ### Global Secondary Indexes (GSI)
 
-> **Caveat:** `queryTopScores` below uses `TopScore >= :minScore` as the key condition on `TopPlayerIndex`, whose **partition** key is `TopScore`. DynamoDB rejects that — a partition-key condition must be an equality; range operators only apply to the sort key. To query "top scores", put `TopScore` as the GSI's sort key under a constant partition key (e.g. `"LEADERBOARD"`, write-sharded if hot).
+A key condition must fix the partition key with `=`; ranges only work on the sort key. So "top scores across all games" needs an index where `TopScore` is the **sort** key, under a partition key that has the same value for every entry. Here that is `LeaderboardPK = "GLOBAL"`.
+
+One partition key value means one partition, which is limited to 1,000 write units and 3,000 read units per second. If the leaderboard writes more than that, spread it over `GLOBAL#0` to `GLOBAL#9`, query all ten and merge (see write sharding below).
 
 ```java
 @Service
@@ -309,7 +317,7 @@ public class GlobalSecondaryIndexService {
                     .attributeType(ScalarAttributeType.N)
                     .build(),
                 AttributeDefinition.builder()
-                    .attributeName("TopScoreDateTime")
+                    .attributeName("LeaderboardPK")
                     .attributeType(ScalarAttributeType.S)
                     .build()
             )
@@ -336,22 +344,22 @@ public class GlobalSecondaryIndexService {
                         .build())
                     .build(),
 
-                // GSI 2: Sparse index for top players
+                // GSI 2: Sparse index. Only items that have a LeaderboardPK attribute appear in it
                 GlobalSecondaryIndex.builder()
                     .indexName("TopPlayerIndex")
                     .keySchema(
                         KeySchemaElement.builder()
-                            .attributeName("TopScore")
+                            .attributeName("LeaderboardPK")
                             .keyType(KeyType.HASH)
                             .build(),
                         KeySchemaElement.builder()
-                            .attributeName("TopScoreDateTime")
+                            .attributeName("TopScore")
                             .keyType(KeyType.RANGE)
                             .build()
                     )
                     .projection(Projection.builder()
                         .projectionType(ProjectionType.INCLUDE)
-                        .nonKeyAttributes("UserId", "GameTitle")
+                        .nonKeyAttributes("TopScoreDateTime")  // Table keys are always projected
                         .build())
                     .provisionedThroughput(ProvisionedThroughput.builder()
                         .readCapacityUnits(5L)
@@ -391,8 +399,9 @@ public class GlobalSecondaryIndexService {
         QueryRequest queryRequest = QueryRequest.builder()
             .tableName("GameScores")
             .indexName("TopPlayerIndex")
-            .keyConditionExpression("TopScore >= :minScore")
+            .keyConditionExpression("LeaderboardPK = :board AND TopScore >= :minScore")
             .expressionAttributeValues(Map.of(
+                ":board", AttributeValue.builder().s("GLOBAL").build(),
                 ":minScore", AttributeValue.builder().n(String.valueOf(minScore)).build()
             ))
             .scanIndexForward(false)
@@ -406,6 +415,8 @@ public class GlobalSecondaryIndexService {
 ```
 
 ### Local Secondary Indexes (LSI)
+
+An LSI can only be created together with the table. It also caps each partition key value at 10 GB, counting the table items and their LSI copies together.
 
 ```java
 @Service
@@ -512,27 +523,21 @@ public class IndexDesignPatterns {
     // Pattern 1: Inverted Index for Many-to-Many Relationships
     @DynamoDbBean
     public static class InvertedIndex {
-        private String entityType;    // PK: "USER" or "SKILL"
-        private String entityId;      // SK: actual ID
-        private String relatedType;   // GSI PK: "SKILL" or "USER"
-        private String relatedId;     // GSI SK: related ID
+        // One item per relationship. The table answers "which skills does this user have?",
+        // the GSI swaps the keys and answers "which users have this skill?"
+        private String pk;            // PK and GSI SK: "USER#123"
+        private String sk;            // SK and GSI PK: "SKILL#java"
         private Map<String, String> metadata;
 
         @DynamoDbPartitionKey
-        public String getEntityType() { return entityType; }
-        public void setEntityType(String entityType) { this.entityType = entityType; }
+        @DynamoDbSecondarySortKey(indexNames = "InvertedIndex")
+        public String getPk() { return pk; }
+        public void setPk(String pk) { this.pk = pk; }
 
         @DynamoDbSortKey
-        public String getEntityId() { return entityId; }
-        public void setEntityId(String entityId) { this.entityId = entityId; }
-
         @DynamoDbSecondaryPartitionKey(indexNames = "InvertedIndex")
-        public String getRelatedType() { return relatedType; }
-        public void setRelatedType(String relatedType) { this.relatedType = relatedType; }
-
-        @DynamoDbSecondarySortKey(indexNames = "InvertedIndex")
-        public String getRelatedId() { return relatedId; }
-        public void setRelatedId(String relatedId) { this.relatedId = relatedId; }
+        public String getSk() { return sk; }
+        public void setSk(String sk) { this.sk = sk; }
 
         public Map<String, String> getMetadata() { return metadata; }
         public void setMetadata(Map<String, String> metadata) { this.metadata = metadata; }
@@ -546,7 +551,7 @@ public class IndexDesignPatterns {
         private String gsi1pk;        // GSI1 Partition Key
         private String gsi1sk;        // GSI1 Sort Key
         private String dataType;      // Entity type
-        private Map<String, Object> attributes;
+        private Map<String, String> attributes;
 
         @DynamoDbPartitionKey
         public String getPk() { return pk; }
@@ -567,8 +572,8 @@ public class IndexDesignPatterns {
         public String getDataType() { return dataType; }
         public void setDataType(String dataType) { this.dataType = dataType; }
 
-        public Map<String, Object> getAttributes() { return attributes; }
-        public void setAttributes(Map<String, Object> attributes) { this.attributes = attributes; }
+        public Map<String, String> getAttributes() { return attributes; }
+        public void setAttributes(Map<String, String> attributes) { this.attributes = attributes; }
     }
 
     // Pattern 3: Time Series Data with Sort Key
@@ -576,8 +581,8 @@ public class IndexDesignPatterns {
     public static class TimeSeriesData {
         private String deviceId;      // Partition Key
         private String timestamp;     // Sort Key (ISO 8601 format)
-        private String metricType;    // GSI Partition Key
-        private String timeGSI;       // GSI Sort Key (reversed timestamp)
+        private String metricType;    // GSI Partition Key (few distinct values: shard it if hot)
+        private String timeGSI;       // GSI Sort Key (same timestamp; scanIndexForward(false) = newest first)
         private Double value;
         private Map<String, String> tags;
 
@@ -620,8 +625,6 @@ public class IndexDesignPatterns {
 | **ACID transactions** | ✅ Supported (`TransactWriteItems`/`TransactGetItems`, up to 100 items) | ✅ Full ACID | ⚠️ Limited |
 | **Ad-hoc queries** | ❌ Requires known access patterns | ✅ Flexible SQL | ✅ Flexible |
 
-> **Caveat:** the leaderboard update below uses `SET #score = ... + :increment` under a "replace if higher" condition, so it **adds** the new score to the old one instead of replacing it. Use `SET #score = :newScore` with the same condition.
-
 ```java
 @Service
 public class DynamoDBUseCaseExamples {
@@ -634,23 +637,23 @@ public class DynamoDBUseCaseExamples {
                 "GameId", AttributeValue.builder().s(gameId).build(),
                 "PlayerId", AttributeValue.builder().s(playerId).build()
             ))
-            .updateExpression("SET #score = if_not_exists(#score, :zero) + :increment, " +
-                             "#lastUpdated = :timestamp")
-            .conditionExpression("#score < :newScore OR attribute_not_exists(#score)")
+            .updateExpression("SET #score = :newScore, #lastUpdated = :timestamp")
+            .conditionExpression("attribute_not_exists(#score) OR #score < :newScore")
             .expressionAttributeNames(Map.of(
                 "#score", "HighScore",
                 "#lastUpdated", "LastUpdated"
             ))
             .expressionAttributeValues(Map.of(
-                ":zero", AttributeValue.builder().n("0").build(),
-                ":increment", AttributeValue.builder().n(String.valueOf(newScore)).build(),
                 ":newScore", AttributeValue.builder().n(String.valueOf(newScore)).build(),
                 ":timestamp", AttributeValue.builder().s(Instant.now().toString()).build()
             ))
-            .returnValues(ReturnValue.ALL_NEW)
             .build();
 
-        dynamoDbClient.updateItem(request);
+        try {
+            dynamoDbClient.updateItem(request);
+        } catch (ConditionalCheckFailedException e) {
+            // Not an error: the stored score is already equal or higher
+        }
     }
 
     // Use Case 2: IoT Sensor Data
@@ -671,15 +674,25 @@ public class DynamoDBUseCaseExamples {
 
         // Process in batches of 25 (DynamoDB limit)
         Lists.partition(writeRequests, 25).forEach(batch -> {
-            BatchWriteItemRequest batchRequest = BatchWriteItemRequest.builder()
-                .requestItems(Map.of("IoTSensorData", batch))
-                .build();
+            Map<String, List<WriteRequest>> pending = Map.of("IoTSensorData", batch);
 
-            dynamoDbClient.batchWriteItem(batchRequest);
+            // A throttled batch still returns 200, with the rejected items in
+            // unprocessedItems. Ignoring that list loses data
+            for (int attempt = 0; !pending.isEmpty(); attempt++) {
+                if (attempt == 8) {
+                    throw new IllegalStateException("Items still unprocessed after 8 attempts");
+                }
+                if (attempt > 0) {
+                    sleepWithBackoff(attempt);  // Exponential backoff with jitter
+                }
+                Map<String, List<WriteRequest>> toSend = pending;
+                pending = dynamoDbClient.batchWriteItem(r -> r.requestItems(toSend)).unprocessedItems();
+            }
         });
     }
 
-    // Use Case 3: Session Management
+    // Use Case 3: Session Management. Enable TTL on the "TTL" attribute first. TTL deletion runs
+    // in the background, usually within a few days, so also check ExpiresAt when reading a session
     public void createUserSession(String sessionId, String userId, Duration ttl) {
         long expirationTime = Instant.now().plus(ttl).getEpochSecond();
 
@@ -713,7 +726,7 @@ public class DynamoDBUseCaseExamples {
 
 ### Hot Partition Prevention
 
-> **Caveat:** the `updateTableCapacity` helper at the end of this block calls a `ModifyTable` API that does not exist — the real operation is `UpdateTable` (`UpdateTableRequest` / `dynamoDbClient.updateTable(...)`).
+Each partition serves at most 3,000 read units and 1,000 write units per second, whatever the table's total capacity is. Adaptive capacity can move a hot item onto its own partition, but a single key can never exceed those limits. That is what the sharding below is for.
 
 ```java
 @Service
@@ -739,6 +752,7 @@ public class HotPartitionOptimizer {
     }
 
     // Strategy 3: Read from All Shards for Aggregated Data
+    // (first page only: follow lastEvaluatedKey when a shard holds more than 1 MB)
     public List<Map<String, AttributeValue>> readFromAllShards(String baseKey) {
         List<CompletableFuture<QueryResponse>> futures = IntStream.range(0, 10)
             .mapToObj(i -> {
@@ -761,57 +775,33 @@ public class HotPartitionOptimizer {
             .collect(Collectors.toList());
     }
 
-    // Strategy 4: Adaptive Capacity Management
-    @Scheduled(fixedRate = 300000) // Every 5 minutes
-    public void monitorAndAdjustCapacity() {
-        DescribeTableRequest describeRequest = DescribeTableRequest.builder()
-            .tableName("HighVolumeTable")
-            .build();
+    // Strategy 4: let Application Auto Scaling follow the load on a provisioned table.
+    // Call once per table; repeat with WRITE and for each GSI, which scales separately
+    public void enableReadAutoScaling(ApplicationAutoScalingClient autoScaling, String tableName) {
+        String resourceId = "table/" + tableName;
 
-        DescribeTableResponse response = dynamoDbClient.describeTable(describeRequest);
-        TableDescription table = response.table();
+        autoScaling.registerScalableTarget(r -> r
+            .serviceNamespace(ServiceNamespace.DYNAMODB)
+            .resourceId(resourceId)
+            .scalableDimension(ScalableDimension.DYNAMODB_TABLE_READ_CAPACITY_UNITS)
+            .minCapacity(5)
+            .maxCapacity(1000));
 
-        // Check consumed capacity vs provisioned capacity
-        long readCapacity = table.provisionedThroughput().readCapacityUnits();
-        long writeCapacity = table.provisionedThroughput().writeCapacityUnits();
-
-        // Get metrics from CloudWatch (simplified example)
-        double readUtilization = getReadCapacityUtilization("HighVolumeTable");
-        double writeUtilization = getWriteCapacityUtilization("HighVolumeTable");
-
-        // Adjust capacity if utilization is high
-        if (readUtilization > 0.8 || writeUtilization > 0.8) {
-            updateTableCapacity(
-                "HighVolumeTable",
-                Math.round(readCapacity * 1.5f),
-                Math.round(writeCapacity * 1.5f)
-            );
-        }
-    }
-
-    private double getReadCapacityUtilization(String tableName) {
-        // Implementation would query CloudWatch metrics
-        return 0.0; // Placeholder
-    }
-
-    private double getWriteCapacityUtilization(String tableName) {
-        // Implementation would query CloudWatch metrics
-        return 0.0; // Placeholder
-    }
-
-    private void updateTableCapacity(String tableName, long readCapacity, long writeCapacity) {
-        ModifyTableRequest request = ModifyTableRequest.builder()
-            .tableName(tableName)
-            .provisionedThroughput(ProvisionedThroughput.builder()
-                .readCapacityUnits(readCapacity)
-                .writeCapacityUnits(writeCapacity)
-                .build())
-            .build();
-
-        dynamoDbClient.modifyTable(request);
+        autoScaling.putScalingPolicy(r -> r
+            .serviceNamespace(ServiceNamespace.DYNAMODB)
+            .resourceId(resourceId)
+            .scalableDimension(ScalableDimension.DYNAMODB_TABLE_READ_CAPACITY_UNITS)
+            .policyName(tableName + "-read-target-70")
+            .policyType(PolicyType.TARGET_TRACKING_SCALING)
+            .targetTrackingScalingPolicyConfiguration(c -> c
+                .targetValue(70.0)  // Percent of provisioned capacity
+                .predefinedMetricSpecification(m -> m
+                    .predefinedMetricType(MetricType.DYNAMO_DB_READ_CAPACITY_UTILIZATION))));
     }
 }
 ```
+
+Auto scaling reacts to CloudWatch alarms, so it lags a sudden spike by minutes. For unpredictable traffic, use on-demand billing (`PAY_PER_REQUEST`).
 
 ### Fast I/O Optimization Techniques
 
@@ -853,7 +843,7 @@ public class FastIOOptimizer {
         // Split items into optimal batch size (25 items per batch)
         List<List<Map<String, AttributeValue>>> batches = Lists.partition(items, 25);
 
-        List<CompletableFuture<BatchWriteItemResponse>> batchFutures = batches.stream()
+        List<CompletableFuture<Void>> batchFutures = batches.stream()
             .map(batch -> {
                 List<WriteRequest> writeRequests = batch.stream()
                     .map(item -> WriteRequest.builder()
@@ -861,15 +851,27 @@ public class FastIOOptimizer {
                         .build())
                     .collect(Collectors.toList());
 
-                BatchWriteItemRequest request = BatchWriteItemRequest.builder()
-                    .requestItems(Map.of("FastTable", writeRequests))
-                    .build();
-
-                return asyncClient.batchWriteItem(request);
+                return writeUntilDone(Map.of("FastTable", writeRequests), 0);
             })
             .collect(Collectors.toList());
 
         return CompletableFuture.allOf(batchFutures.toArray(new CompletableFuture[0]));
+    }
+
+    // Resend what DynamoDB reports as unprocessed, backing off between attempts
+    private CompletableFuture<Void> writeUntilDone(Map<String, List<WriteRequest>> items, int attempt) {
+        if (items.isEmpty()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        if (attempt == 8) {
+            return CompletableFuture.failedFuture(
+                new IllegalStateException("Items still unprocessed after 8 attempts"));
+        }
+        long delayMs = attempt == 0 ? 0 : 50L << attempt;
+        return CompletableFuture
+            .supplyAsync(() -> items, CompletableFuture.delayedExecutor(delayMs, TimeUnit.MILLISECONDS))
+            .thenCompose(pending -> asyncClient.batchWriteItem(r -> r.requestItems(pending)))
+            .thenCompose(response -> writeUntilDone(response.unprocessedItems(), attempt + 1));
     }
 
     // Technique 2: Parallel Query with Async
@@ -884,7 +886,7 @@ public class FastIOOptimizer {
                     .expressionAttributeValues(Map.of(
                         ":pk", AttributeValue.builder().s(pk).build()
                     ))
-                    .consistentRead(false) // Eventually consistent for better performance
+                    .consistentRead(false) // Eventually consistent: half the read cost
                     .build();
 
                 return asyncClient.query(request);
@@ -914,6 +916,7 @@ public class FastIOOptimizer {
     }
 
     // Technique 4: Projection to Minimize Data Transfer
+    // (it saves network transfer only: read units are charged for the full item size)
     public CompletableFuture<List<Map<String, AttributeValue>>> queryWithProjection(
             String partitionKey) {
 
@@ -935,90 +938,79 @@ public class FastIOOptimizer {
             .thenApply(QueryResponse::items);
     }
 
-    // Technique 5: Conditional Writes for Concurrency Control
-    public CompletableFuture<PutItemResponse> conditionalUpdateWithRetry(
-            String pk, String sk, Map<String, AttributeValue> updates, int maxRetries) {
+    // Technique 5: Optimistic Locking
+    // Read the item with its version, change it, and write it back only if the version is unchanged
+    public CompletableFuture<PutItemResponse> updateWithOptimisticLock(
+            Map<String, AttributeValue> key,
+            UnaryOperator<Map<String, AttributeValue>> change,
+            int retriesLeft) {
 
-        return conditionalUpdateWithRetryHelper(pk, sk, updates, maxRetries, 0);
-    }
+        return asyncClient.getItem(r -> r.tableName("FastTable").key(key).consistentRead(true))
+            .thenCompose(read -> {
+                AttributeValue version = read.item().get("Version");  // null for a new item
+                long next = version == null ? 1 : Long.parseLong(version.n()) + 1;
 
-    private CompletableFuture<PutItemResponse> conditionalUpdateWithRetryHelper(
-            String pk, String sk, Map<String, AttributeValue> updates, int maxRetries, int attempt) {
+                Map<String, AttributeValue> item = new HashMap<>(change.apply(new HashMap<>(read.item())));
+                item.putAll(key);
+                item.put("Version", AttributeValue.builder().n(String.valueOf(next)).build());
 
-        Map<String, AttributeValue> key = Map.of(
-            "PK", AttributeValue.builder().s(pk).build(),
-            "SK", AttributeValue.builder().s(sk).build()
-        );
-
-        // Add version for optimistic locking
-        updates.put("Version", AttributeValue.builder()
-            .n(String.valueOf(System.currentTimeMillis())).build());
-
-        PutItemRequest request = PutItemRequest.builder()
-            .tableName("FastTable")
-            .item(Stream.concat(key.entrySet().stream(), updates.entrySet().stream())
-                .collect(Collectors.toMap(
-                    Map.Entry::getKey,
-                    Map.Entry::getValue
-                )))
-            .conditionExpression("attribute_not_exists(PK) OR Version < :newVersion")
-            .expressionAttributeValues(Map.of(
-                ":newVersion", updates.get("Version")
-            ))
-            .build();
-
-        return asyncClient.putItem(request)
-            .exceptionallyCompose(throwable -> {
-                if (throwable.getCause() instanceof ConditionalCheckFailedException &&
-                    attempt < maxRetries) {
-
-                    // Exponential backoff
-                    return CompletableFuture.delayedExecutor(
-                            Duration.ofMillis(100 * (1L << attempt)),
-                            ForkJoinPool.commonPool())
-                        .thenCompose(v -> conditionalUpdateWithRetryHelper(
-                            pk, sk, updates, maxRetries, attempt + 1));
+                PutItemRequest.Builder put = PutItemRequest.builder().tableName("FastTable").item(item);
+                if (version == null) {
+                    put.conditionExpression("attribute_not_exists(Version)");
+                } else {
+                    put.conditionExpression("Version = :expected")
+                       .expressionAttributeValues(Map.of(":expected", version));
                 }
-                return CompletableFuture.failedFuture(throwable);
+                return asyncClient.putItem(put.build());
+            })
+            .exceptionallyCompose(error -> {
+                Throwable cause = error instanceof CompletionException ? error.getCause() : error;
+                if (cause instanceof ConditionalCheckFailedException && retriesLeft > 0) {
+                    // Somebody else wrote first: read the new state and apply the change again
+                    return updateWithOptimisticLock(key, change, retriesLeft - 1);
+                }
+                return CompletableFuture.failedFuture(cause);
             });
     }
 }
 ```
 
+A timestamp does not work as the version. A condition such as `Version < :now` is true for almost every writer, so the last one silently overwrites the others.
+
 ### DynamoDB Streams for Real-time Processing
 
+DynamoDB does not push stream records into a Spring application. The usual consumer is a Lambda function connected to the stream with an event source mapping. Records for one item arrive in order, so process them in order, and make the handlers idempotent: a failed batch is delivered again.
+
 ```java
-@Service
-public class DynamoDBStreamProcessor {
+// The AttributeValue class here is com.amazonaws.services.lambda.runtime.events.models.dynamodb.AttributeValue
+public class DynamoDBStreamHandler implements RequestHandler<DynamodbEvent, StreamsEventResponse> {
 
-    @EventListener
-    public void handleDynamoDBStreamRecord(DynamodbEvent event) {
-        List<CompletableFuture<Void>> processingFutures = event.getRecords().stream()
-            .map(this::processRecord)
-            .collect(Collectors.toList());
-
-        CompletableFuture.allOf(processingFutures.toArray(new CompletableFuture[0]))
-            .join();
+    // Turn on ReportBatchItemFailures in the event source mapping, or this response is ignored
+    @Override
+    public StreamsEventResponse handleRequest(DynamodbEvent event, Context context) {
+        for (DynamodbEvent.DynamodbStreamRecord record : event.getRecords()) {
+            try {
+                processRecord(record);
+            } catch (Exception e) {
+                log.error("Failed at {}", record.getDynamodb().getSequenceNumber(), e);
+                // Lambda retries from this record on; the ones before it are done
+                return StreamsEventResponse.builder()
+                    .withBatchItemFailures(List.of(StreamsEventResponse.BatchItemFailure.builder()
+                        .withItemIdentifier(record.getDynamodb().getSequenceNumber())
+                        .build()))
+                    .build();
+            }
+        }
+        return StreamsEventResponse.builder().withBatchItemFailures(List.of()).build();
     }
 
-    private CompletableFuture<Void> processRecord(DynamodbEvent.DynamodbStreamRecord record) {
-        return CompletableFuture.runAsync(() -> {
-            String eventName = record.getEventName();
-
-            switch (eventName) {
-                case "INSERT":
-                    handleInsertEvent(record);
-                    break;
-                case "MODIFY":
-                    handleModifyEvent(record);
-                    break;
-                case "REMOVE":
-                    handleRemoveEvent(record);
-                    break;
-                default:
-                    log.warn("Unknown event type: {}", eventName);
-            }
-        });
+    private void processRecord(DynamodbEvent.DynamodbStreamRecord record) {
+        switch (record.getEventName()) {
+            case "INSERT" -> handleInsertEvent(record);
+            case "MODIFY" -> handleModifyEvent(record);
+            case "REMOVE" -> handleRemoveEvent(record);
+            default -> log.warn("Unknown event type: {}", record.getEventName());
+        }
     }
 
     private void handleInsertEvent(DynamodbEvent.DynamodbStreamRecord record) {
@@ -1130,7 +1122,13 @@ public class DynamoDBTransactionService {
     private final DynamoDbClient dynamoDbClient;
 
     // ACID Transaction Example: Bank Transfer
-    public void transferFunds(String fromAccountId, String toAccountId, BigDecimal amount) {
+    // transferId comes from the caller and stays the same when the caller retries,
+    // so a retried transfer cannot move the money twice
+    public void transferFunds(String transferId, String fromAccountId, String toAccountId, BigDecimal amount) {
+        if (amount.signum() <= 0) {
+            throw new IllegalArgumentException("Amount must be positive");
+        }
+
         List<TransactWriteItem> transactItems = Arrays.asList(
             // Debit from source account
             TransactWriteItem.builder()
@@ -1180,8 +1178,7 @@ public class DynamoDBTransactionService {
                 .put(Put.builder()
                     .tableName("TransactionLog")
                     .item(Map.of(
-                        "TransactionId", AttributeValue.builder()
-                            .s(UUID.randomUUID().toString()).build(),
+                        "TransactionId", AttributeValue.builder().s(transferId).build(),
                         "FromAccount", AttributeValue.builder().s(fromAccountId).build(),
                         "ToAccount", AttributeValue.builder().s(toAccountId).build(),
                         "Amount", AttributeValue.builder().n(amount.toString()).build(),
@@ -1204,6 +1201,8 @@ public class DynamoDBTransactionService {
                     fromAccountId, toAccountId, amount);
         } catch (TransactionCanceledException e) {
             log.error("Transaction failed: {}", e.getMessage());
+            // Codes are per item: ConditionalCheckFailed means a business rule said no (or the
+            // transfer already exists); TransactionConflict is safe to retry with the same transferId
             handleTransactionFailure(e, fromAccountId, toAccountId, amount);
         }
     }
@@ -1254,7 +1253,7 @@ public class DynamoDBTransactionService {
                      i, reason.code(), reason.message());
         }
 
-        // Implement compensation logic if needed
+        // Nothing to undo: a cancelled transaction wrote none of its items
         createFailedTransactionRecord(fromAccountId, toAccountId, amount, e.getMessage());
     }
 
@@ -1282,28 +1281,25 @@ public class DynamoDBTransactionService {
 
 ### CloudWatch Metrics and Alarms
 
-> **Caveat:** the two "throttling" alarms below watch `UserErrors` and `SystemErrors`, which are client (4xx) and service (5xx) error counts, not throttles. Throttling is reported by `ReadThrottleEvents` / `WriteThrottleEvents` (and `ThrottledRequests`).
+Throttling shows up in `ReadThrottleEvents` and `WriteThrottleEvents`. `UserErrors` and `SystemErrors` count HTTP 400 and 500 responses instead. A GSI has its own throttle metrics, under the extra dimension `GlobalSecondaryIndexName`.
 
 ```java
 @Component
 public class DynamoDBMonitoring {
 
     private final CloudWatchClient cloudWatchClient;
-    private final DynamoDbClient dynamoDbClient;
 
-    public DynamoDBMonitoring(CloudWatchClient cloudWatchClient,
-                             DynamoDbClient dynamoDbClient) {
+    public DynamoDBMonitoring(CloudWatchClient cloudWatchClient) {
         this.cloudWatchClient = cloudWatchClient;
-        this.dynamoDbClient = dynamoDbClient;
     }
 
-    public void createPerformanceAlarms(String tableName) {
+    public void createPerformanceAlarms(String tableName, long provisionedReadUnits) {
         // High read throttling alarm
         createAlarm(
             tableName + "-HighReadThrottles",
             "High read throttling detected",
             "AWS/DynamoDB",
-            "UserErrors",
+            "ReadThrottleEvents",
             Dimension.builder().name("TableName").value(tableName).build(),
             Statistic.SUM,
             300, // 5 minutes
@@ -1317,7 +1313,7 @@ public class DynamoDBMonitoring {
             tableName + "-HighWriteThrottles",
             "High write throttling detected",
             "AWS/DynamoDB",
-            "SystemErrors",
+            "WriteThrottleEvents",
             Dimension.builder().name("TableName").value(tableName).build(),
             Statistic.SUM,
             300,
@@ -1326,7 +1322,8 @@ public class DynamoDBMonitoring {
             ComparisonOperator.GREATER_THAN_THRESHOLD
         );
 
-        // High consumed read capacity alarm
+        // High consumed read capacity alarm. The metric is a sum over the period, so
+        // 80% of the provisioned rate is units/second x 300 seconds x 0.8
         createAlarm(
             tableName + "-HighReadCapacity",
             "High consumed read capacity",
@@ -1336,7 +1333,7 @@ public class DynamoDBMonitoring {
             Statistic.SUM,
             300,
             3,
-            1000.0,
+            provisionedReadUnits * 300 * 0.8,
             ComparisonOperator.GREATER_THAN_THRESHOLD
         );
     }
@@ -1362,101 +1359,10 @@ public class DynamoDBMonitoring {
 
         cloudWatchClient.putMetricAlarm(request);
     }
-
-    @Scheduled(fixedRate = 300000) // Every 5 minutes
-    public void collectCustomMetrics() {
-        List<String> tableNames = getTableNames();
-
-        for (String tableName : tableNames) {
-            try {
-                collectTableMetrics(tableName);
-            } catch (Exception e) {
-                log.error("Failed to collect metrics for table: {}", tableName, e);
-            }
-        }
-    }
-
-    private void collectTableMetrics(String tableName) {
-        // Get table description for capacity information
-        DescribeTableRequest request = DescribeTableRequest.builder()
-            .tableName(tableName)
-            .build();
-
-        DescribeTableResponse response = dynamoDbClient.describeTable(request);
-        TableDescription table = response.table();
-
-        // Calculate capacity utilization
-        if (table.billingModeSummary() == null ||
-            table.billingModeSummary().billingMode() == BillingMode.PROVISIONED) {
-
-            calculateAndPublishCapacityUtilization(tableName, table);
-        }
-
-        // Publish custom business metrics
-        publishCustomMetrics(tableName);
-    }
-
-    private void calculateAndPublishCapacityUtilization(String tableName,
-                                                       TableDescription table) {
-        // This would typically involve querying CloudWatch for consumed capacity
-        // and calculating utilization percentages
-
-        double readUtilization = calculateReadUtilization(tableName);
-        double writeUtilization = calculateWriteUtilization(tableName);
-
-        // Publish custom metrics
-        PutMetricDataRequest request = PutMetricDataRequest.builder()
-            .namespace("Custom/DynamoDB")
-            .metricData(
-                MetricDatum.builder()
-                    .metricName("ReadCapacityUtilization")
-                    .value(readUtilization)
-                    .unit(StandardUnit.PERCENT)
-                    .dimensions(Dimension.builder()
-                        .name("TableName")
-                        .value(tableName)
-                        .build())
-                    .timestamp(Instant.now())
-                    .build(),
-
-                MetricDatum.builder()
-                    .metricName("WriteCapacityUtilization")
-                    .value(writeUtilization)
-                    .unit(StandardUnit.PERCENT)
-                    .dimensions(Dimension.builder()
-                        .name("TableName")
-                        .value(tableName)
-                        .build())
-                    .timestamp(Instant.now())
-                    .build()
-            )
-            .build();
-
-        cloudWatchClient.putMetricData(request);
-    }
-
-    private double calculateReadUtilization(String tableName) {
-        // Implementation would query CloudWatch for consumed vs provisioned capacity
-        return 0.0; // Placeholder
-    }
-
-    private double calculateWriteUtilization(String tableName) {
-        // Implementation would query CloudWatch for consumed vs provisioned capacity
-        return 0.0; // Placeholder
-    }
-
-    private void publishCustomMetrics(String tableName) {
-        // Example: Track record count, average item size, etc.
-        // This is application-specific logic
-    }
-
-    private List<String> getTableNames() {
-        ListTablesRequest request = ListTablesRequest.builder().build();
-        ListTablesResponse response = dynamoDbClient.listTables(request);
-        return response.tableNames();
-    }
 }
 ```
+
+To chart utilization, use CloudWatch metric math on the built-in metrics: `100 * SUM(ConsumedReadCapacityUnits) / PERIOD / ProvisionedReadCapacityUnits`. There is no need to publish a custom metric.
 
 ## Conclusion
 
@@ -1464,7 +1370,7 @@ Amazon DynamoDB is a powerful NoSQL database service that excels in high-scale, 
 
 ### Architecture Benefits
 - **Fully managed**: No infrastructure management required
-- **Auto-scaling**: Handles traffic spikes automatically
+- **Scaling**: On-demand tables adapt to traffic; provisioned tables need auto scaling and follow with a delay
 - **High availability**: Multi-AZ replication built-in
 - **Consistent performance**: Single-digit millisecond latency
 

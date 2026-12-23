@@ -165,9 +165,16 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: webapp
+  namespace: production
 spec:
   replicas: 2
+  selector:
+    matchLabels:
+      app: webapp
   template:
+    metadata:
+      labels:
+        app: webapp
     spec:
       containers:
       - name: webapp
@@ -249,7 +256,7 @@ spec:
 |-----------|-------|--------|
 | `stabilizationWindowSeconds` | 0 | No delay, immediate response to load |
 | `Percent: 100%` | Doubles pods | Aggressive scaling for traffic spikes |
-| `Pods: 4 per 15s` | Rate limiting | Prevents thundering herd |
+| `Pods: 4 per 15s` | Floor for small deployments | From 3 replicas, +4 pods beats +100% |
 | `selectPolicy: Max` | Aggressive | Prioritizes availability over cost |
 
 **Scale-Down Strategy:**
@@ -289,9 +296,9 @@ spec:
    - Request processing scales linearly with CPU
    - Examples: REST APIs, web servers, rendering services
 
-2. **Memory-Intensive Applications**
-   - Cache servers, in-memory databases
-   - Clear memory usage patterns
+2. **Stateless Services Whose Memory Tracks Load**
+   - Memory per pod must fall when traffic is spread over more pods
+   - Not caches or in-memory databases: adding a replica does not shrink the dataset the others hold
 
 3. **General Microservices**
    - Standard stateless services
@@ -307,6 +314,9 @@ spec:
 ### Verification and Testing
 
 ```bash
+# The examples live in the production namespace
+kubectl config set-context --current --namespace=production
+
 # Install Metrics Server (if not already installed)
 kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
 
@@ -363,9 +373,11 @@ Custom metrics HPA extends beyond CPU/memory to application-specific metrics, en
 package main
 
 import (
+    "log"
+    "net/http"
+
     "github.com/prometheus/client_golang/prometheus"
     "github.com/prometheus/client_golang/prometheus/promhttp"
-    "net/http"
 )
 
 var (
@@ -390,9 +402,30 @@ func init() {
     prometheus.MustRegister(activeRequests)
 }
 
+// instrument counts every request and tracks how many are in flight.
+// The status label is fixed to 200 here; wrap ResponseWriter to record the real one.
+func instrument(endpoint string, next http.HandlerFunc) http.HandlerFunc {
+    return func(w http.ResponseWriter, r *http.Request) {
+        activeRequests.Inc()
+        defer activeRequests.Dec()
+        next(w, r)
+        httpRequestsTotal.WithLabelValues(r.Method, endpoint, "200").Inc()
+    }
+}
+
 func main() {
-    http.Handle("/metrics", promhttp.Handler())
-    http.ListenAndServe(":9090", nil)
+    // Metrics on :9090, application traffic on :8080
+    go func() {
+        metrics := http.NewServeMux()
+        metrics.Handle("/metrics", promhttp.Handler())
+        log.Fatal(http.ListenAndServe(":9090", metrics))
+    }()
+
+    app := http.NewServeMux()
+    app.HandleFunc("/", instrument("/", func(w http.ResponseWriter, r *http.Request) {
+        w.Write([]byte("ok"))
+    }))
+    log.Fatal(http.ListenAndServe(":8080", app))
 }
 ```
 
@@ -421,6 +454,9 @@ data:
       - source_labels: [__meta_kubernetes_pod_label_app]
         action: keep
         regex: webapp
+      # The adapter maps these two labels to Kubernetes objects, so both must exist
+      - source_labels: [__meta_kubernetes_namespace]
+        target_label: namespace
       - source_labels: [__meta_kubernetes_pod_name]
         target_label: pod
       - source_labels: [__address__]
@@ -431,66 +467,40 @@ data:
 
 **Step 3: Prometheus Adapter Deployment**
 
+The adapter needs an APIService registration, serving certificates and RBAC besides its Deployment, so install the Helm chart and supply only the rules. Create `adapter-values.yaml`:
+
 ```yaml
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: adapter-config
-  namespace: monitoring
-data:
-  config.yaml: |
-    rules:
-    - seriesQuery: 'http_requests_total{namespace="production",pod!=""}'
-      resources:
-        overrides:
-          namespace: {resource: "namespace"}
-          pod: {resource: "pod"}
-      name:
-        matches: "^(.*)_total$"
-        as: "${1}_per_second"
-      metricsQuery: 'sum(rate(<<.Series>>{<<.LabelMatchers>>}[2m])) by (<<.GroupBy>>)'
+prometheus:
+  url: http://prometheus-service.monitoring.svc
+  port: 9090
 
-    - seriesQuery: 'http_requests_active{namespace="production"}'
-      resources:
-        overrides:
-          namespace: {resource: "namespace"}
-          pod: {resource: "pod"}
-      name:
-        as: "active_requests"
-      metricsQuery: 'sum(<<.Series>>{<<.LabelMatchers>>}) by (<<.GroupBy>>)'
+rules:
+  default: false
+  custom:
+  - seriesQuery: 'http_requests_total{namespace!="",pod!=""}'
+    resources:
+      overrides:
+        namespace: {resource: "namespace"}
+        pod: {resource: "pod"}
+    name:
+      matches: "^(.*)_total$"
+      as: "${1}_per_second"
+    metricsQuery: 'sum(rate(<<.Series>>{<<.LabelMatchers>>}[2m])) by (<<.GroupBy>>)'
 
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: prometheus-adapter
-  namespace: monitoring
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app: prometheus-adapter
-  template:
-    metadata:
-      labels:
-        app: prometheus-adapter
-    spec:
-      serviceAccountName: prometheus-adapter
-      containers:
-      - name: prometheus-adapter
-        image: directxman12/k8s-prometheus-adapter:v0.11.0
-        args:
-        - --cert-dir=/var/run/serving-cert
-        - --config=/etc/adapter/config.yaml
-        - --prometheus-url=http://prometheus-service:9090
-        - --metrics-relist-interval=30s
-        volumeMounts:
-        - name: config
-          mountPath: /etc/adapter
-      volumes:
-      - name: config
-        configMap:
-          name: adapter-config
+  - seriesQuery: 'http_requests_active{namespace!="",pod!=""}'
+    resources:
+      overrides:
+        namespace: {resource: "namespace"}
+        pod: {resource: "pod"}
+    name:
+      as: "active_requests"
+    metricsQuery: 'sum(<<.Series>>{<<.LabelMatchers>>}) by (<<.GroupBy>>)'
+```
+
+```bash
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm install prometheus-adapter prometheus-community/prometheus-adapter \
+  --namespace monitoring -f adapter-values.yaml
 ```
 
 **Step 4: Custom Metrics HPA Configuration**
@@ -590,16 +600,10 @@ spec:
         name: order_processing_queue_depth
       target:
         type: AverageValue
-        averageValue: "10"    # 10 orders per pod in queue
+        averageValue: "10"    # Each pod reports its own queue; target 10 orders per pod
 
-  # Custom application health metric
-  - type: Pods
-    pods:
-      metric:
-        name: error_rate_per_second
-      target:
-        type: AverageValue
-        averageValue: "5"     # Max 5 errors/second per pod
+  # Do not add an error-rate metric here: errors usually come from a broken
+  # dependency or release, and more replicas only add load to it. Alert on it.
 ```
 
 ### Pros and Cons
@@ -678,7 +682,7 @@ metrics:
 
 ```bash
 # Verify Prometheus Adapter is running
-kubectl get pods -n monitoring -l app=prometheus-adapter
+kubectl get pods -n monitoring -l app.kubernetes.io/name=prometheus-adapter
 
 # Check available custom metrics
 kubectl get --raw /apis/custom.metrics.k8s.io/v1beta1 | jq .
@@ -718,72 +722,44 @@ External metrics HPA enables scaling based on metrics from systems outside Kuber
 
 ### Implementation: AWS SQS Queue-Based Scaling
 
-**Step 1: Deploy External Metrics Provider**
+AWS's own `k8s-cloudwatch-adapter` is archived. Two routes work today: KEDA's SQS scaler (Approach 4, less to operate), or, if you already run Prometheus and its adapter, export the CloudWatch metric into Prometheus and serve it through the adapter's external metrics API. The second route looks like this.
+
+**Step 1: Export the CloudWatch Metric to Prometheus**
+
+Configuration for the [CloudWatch exporter (YACE)](https://github.com/prometheus-community/yet-another-cloudwatch-exporter). Give its ServiceAccount an IAM role (IRSA or EKS Pod Identity) that allows `cloudwatch:GetMetricStatistics`; do not mount static access keys.
 
 ```yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: aws-cloudwatch-adapter
-  namespace: kube-system
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app: aws-cloudwatch-adapter
-  template:
-    metadata:
-      labels:
-        app: aws-cloudwatch-adapter
-    spec:
-      serviceAccountName: aws-cloudwatch-adapter
-      containers:
-      - name: adapter
-        image: chankh/k8s-cloudwatch-adapter:v0.10.0
-        env:
-        - name: AWS_REGION
-          value: us-west-2
-        - name: AWS_ACCESS_KEY_ID
-          valueFrom:
-            secretKeyRef:
-              name: aws-credentials
-              key: access-key-id
-        - name: AWS_SECRET_ACCESS_KEY
-          valueFrom:
-            secretKeyRef:
-              name: aws-credentials
-              key: secret-access-key
+apiVersion: v1alpha1
+sts-region: us-west-2
+static:
+- name: order-processing-queue
+  namespace: AWS/SQS
+  regions:
+  - us-west-2
+  dimensions:
+  - name: QueueName
+    value: order-processing-queue
+  metrics:
+  - name: ApproximateNumberOfMessagesVisible
+    statistics:
+    - Average
+    period: 60
+    length: 300
 ```
 
 **Step 2: External Metrics Configuration**
 
+Add an external rule to the adapter values from Approach 2:
+
 ```yaml
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: cloudwatch-adapter-config
-  namespace: kube-system
-data:
-  config.yaml: |
-    externalRules:
-    - resource:
-        resource: "deployment"
-      queries:
-      - name: sqs_queue_messages_visible
-        resource:
-          resource: "deployment"
-        queries:
-        - id: sqs_messages
-          metricStat:
-            metric:
-              namespace: AWS/SQS
-              metricName: ApproximateNumberOfMessagesVisible
-              dimensions:
-              - name: QueueName
-                value: order-processing-queue
-            period: 300
-            stat: Average
-          returnData: true
+rules:
+  external:
+  - seriesQuery: 'aws_sqs_approximate_number_of_messages_visible_average'
+    resources:
+      namespaced: false   # The queue belongs to AWS, not to a Kubernetes namespace
+    name:
+      as: "sqs_queue_messages_visible"
+    metricsQuery: 'max(<<.Series>>{<<.LabelMatchers>>})'
 ```
 
 **Step 3: External Metrics HPA**
@@ -810,7 +786,7 @@ spec:
         name: sqs_queue_messages_visible
         selector:
           matchLabels:
-            queue: order-processing-queue
+            dimension_QueueName: order-processing-queue
       target:
         type: AverageValue
         averageValue: "30"  # 30 messages per pod
@@ -938,7 +914,7 @@ Traditional HPA:  [Min: 2 pods] ←→ [Max: 100 pods]
                    Always running, minimum cost
 
 KEDA Approach:    [0 pods] → [Event arrives] → [1-N pods] → [Idle] → [0 pods]
-                   Zero cost when idle, instant activation
+                   No pods when idle; activation waits for the next poll plus pod startup
 ```
 
 ### Implementation: Kafka Consumer Autoscaling
@@ -1002,7 +978,7 @@ spec:
   minReplicaCount: 0           # Scale to zero when idle
   maxReplicaCount: 50          # Maximum scale-out
   pollingInterval: 30          # Check every 30 seconds
-  cooldownPeriod: 300          # Wait 5 min before scale-down
+  cooldownPeriod: 300          # Wait 5 min after the last event before going to zero
 
   triggers:
   - type: kafka
@@ -1031,7 +1007,7 @@ spec:
   minReplicaCount: 1
   maxReplicaCount: 100
 
-  # Scale based on ANY trigger reaching threshold
+  # Every trigger proposes a replica count; the highest one wins
   triggers:
   # Kafka lag-based scaling
   - type: kafka
@@ -1046,22 +1022,22 @@ spec:
     metadata:
       host: amqp://rabbitmq:5672
       queueName: task-queue
-      queueLength: "30"
+      mode: QueueLength
+      value: "30"
 
   # AWS SQS integration
   - type: aws-sqs-queue
     metadata:
-      queueURL: https://sqs.us-west-2.amazonaws.com/123456/my-queue
+      queueURL: https://sqs.us-west-2.amazonaws.com/<ACCOUNT_ID>/my-queue
       queueLength: "20"
       awsRegion: us-west-2
     authenticationRef:
-      name: aws-credentials
+      name: aws-sqs-auth   # TriggerAuthentication shown in the next example
 
   # Prometheus metric-based
   - type: prometheus
     metadata:
-      serverAddress: http://prometheus:9090
-      metricName: pending_jobs
+      serverAddress: http://prometheus-service.monitoring.svc:9090
       threshold: "50"
       query: sum(job_queue_length{queue="processing"})
 
@@ -1104,8 +1080,8 @@ spec:
 | **cpu** | CPU-based (HPA replacement) | CPU utilization |
 | **memory** | Memory-based | Memory utilization |
 | **cron** | Time-based scaling | Schedule |
-| **redis-lists** | Redis list length | List size |
-| **postgresql** | PostgreSQL query result | Query row count |
+| **redis** | Redis list length | List size |
+| **postgresql** | PostgreSQL query result | Numeric value the query returns |
 
 ### Real-World Example: Event-Driven Microservice
 
@@ -1125,7 +1101,7 @@ spec:
   cooldownPeriod: 120
 
   triggers:
-  # Primary: S3 event notifications via SQS
+  # S3 event notifications via SQS
   - type: aws-sqs-queue
     metadata:
       queueURL: https://sqs.us-east-1.amazonaws.com/<ACCOUNT_ID>/image-upload-queue
@@ -1134,19 +1110,19 @@ spec:
     authenticationRef:
       name: aws-sqs-auth
 
-  # Secondary: Redis pending job count
+  # Redis pending job count
   - type: redis
     metadata:
       address: redis:6379
       listName: image-processing-queue
       listLength: "20"
     authenticationRef:
-      name: redis-auth
+      name: redis-auth   # TriggerAuthentication with the Redis password (not shown)
 
-  # Fallback: Prometheus custom metric
+  # Backlog growth rate (evaluated alongside the others; the highest result wins)
   - type: prometheus
     metadata:
-      serverAddress: http://prometheus:9090
+      serverAddress: http://prometheus-service.monitoring.svc:9090
       threshold: "50"
       query: |
         sum(rate(image_processing_requests_total[2m]))
@@ -1154,30 +1130,17 @@ spec:
         sum(rate(image_processing_completed_total[2m]))
 
 ---
-apiVersion: v1
-kind: Secret
-metadata:
-  name: aws-sqs-auth
-  namespace: production
-type: Opaque
-data:
-  AWS_ACCESS_KEY_ID: <base64-encoded>
-  AWS_SECRET_ACCESS_KEY: <base64-encoded>
-
----
+# No access keys in the cluster: KEDA uses the IAM role bound to the
+# keda-operator ServiceAccount (IRSA or EKS Pod Identity). That role needs
+# sqs:GetQueueAttributes on this queue.
 apiVersion: keda.sh/v1alpha1
 kind: TriggerAuthentication
 metadata:
   name: aws-sqs-auth
   namespace: production
 spec:
-  secretTargetRef:
-  - parameter: awsAccessKeyID
-    name: aws-sqs-auth
-    key: AWS_ACCESS_KEY_ID
-  - parameter: awsSecretAccessKey
-    name: aws-sqs-auth
-    key: AWS_SECRET_ACCESS_KEY
+  podIdentity:
+    provider: aws
 ```
 
 ### Pros and Cons
@@ -1186,11 +1149,11 @@ spec:
 
 | Benefit | Description | Business Value |
 |---------|-------------|----------------|
-| **Scale to Zero** | Eliminate idle costs | Commonly cited 60-90% cost reduction for bursty workloads (unsourced) |
+| **Scale to Zero** | No pods while idle | Saves money only if the freed nodes are then removed too |
 | **Event-Driven** | True reactive scaling | Sub-minute response to events |
 | **Rich Ecosystem** | 50+ built-in scalers | Rapid integration with existing systems |
 | **Multi-Trigger** | Combine multiple signals | Intelligent scaling decisions |
-| **No Metrics Server Dependency** | Works independently | Simplified architecture |
+| **No Metrics Server Dependency** | Only the `cpu` and `memory` scalers need it | Simplified architecture |
 
 **Limitations:**
 
@@ -1233,9 +1196,6 @@ spec:
 ### Verification and Monitoring
 
 ```bash
-# Install KEDA
-kubectl apply -f https://github.com/kedacore/keda/releases/download/v2.12.0/keda-2.12.0.yaml
-
 # Create ScaledObject
 kubectl apply -f kafka-scaler.yaml
 
@@ -1254,8 +1214,8 @@ kubectl get hpa -n production
 # Monitor scaling events
 kubectl get events -n production --field-selector involvedObject.name=kafka-consumer
 
-# Check KEDA metrics
-kubectl get --raw "/apis/external.metrics.k8s.io/v1beta1/namespaces/production/kafka-consumer-scaler" | jq .
+# Read the metric KEDA serves to the HPA (name = s<trigger index>-kafka-<topic>)
+kubectl get --raw "/apis/external.metrics.k8s.io/v1beta1/namespaces/production/s0-kafka-order-events?labelSelector=scaledobject.keda.sh%2Fname%3Dkafka-consumer-scaler" | jq .
 ```
 
 ## Approach 5: Vertical Pod Autoscaler (VPA)
@@ -1264,7 +1224,9 @@ While this guide focuses on horizontal scaling, VPA deserves mention as a comple
 
 **VPA Use Cases:**
 
-Note on update modes: VPA has five — `Off`, `Initial`, `Recreate`, `Auto` and `InPlaceOrRecreate`. `Auto` currently behaves like `Recreate` (evict and recreate); in-place resizing comes only via `InPlaceOrRecreate` (VPA 1.4+, feature-gated), see Part 5.
+Note on update modes: `Off`, `Initial`, `Recreate` and `InPlaceOrRecreate` (alpha in VPA 1.4, beta in 1.5, GA in 1.6), plus the deprecated `Auto`, which behaves like `Recreate`. See Part 5.
+
+The example uses `Off` because `webapp` already has an HPA on CPU and memory. An HPA computes utilization against the request, so a VPA that rewrites the same request keeps moving the HPA's target.
 
 ```yaml
 apiVersion: autoscaling.k8s.io/v1
@@ -1278,7 +1240,7 @@ spec:
     name: webapp
 
   updatePolicy:
-    updateMode: "Auto"  # Off, Initial, Recreate, Auto, InPlaceOrRecreate
+    updateMode: "Off"  # Recommendations only; see the note above
 
   resourcePolicy:
     containerPolicies:
@@ -1296,10 +1258,10 @@ spec:
 | Aspect | VPA | HPA |
 |--------|-----|-----|
 | **Scaling Direction** | Vertical (resources) | Horizontal (replicas) |
-| **Pod Disruption** | Pod restart in `Recreate`/`Auto`; in-place with `InPlaceOrRecreate` | No disruption |
+| **Pod Disruption** | Eviction in `Recreate`; `InPlaceOrRecreate` resizes in place first | No disruption on scale-out |
 | **Stateful Applications** | Suitable | Complex |
 | **Cost Optimization** | Right-sizing | Capacity matching |
-| **Use Together?** | Yes, with caution | Complementary |
+| **Use Together?** | Only if the HPA scales on something the VPA does not control | Same rule |
 
 ## Comparison Matrix: Choosing the Right Approach
 
@@ -1318,7 +1280,7 @@ graph TD
     Q2 -->|Custom events| KEDA
 
     RESOURCE --> Q3{Need Cost Optimization?}
-    Q3 -->|Yes| VPA[Add VPA]
+    Q3 -->|Yes| VPA[Add VPA in Off mode]
     Q3 -->|No| DONE[Deploy]
 
     CUSTOM --> Q4{Multiple Metrics?}
@@ -1403,8 +1365,8 @@ behavior:
 ```yaml
 resources:
   requests:
-    cpu: 250m       # Actual average usage
-    memory: 512Mi   # Working set size
+    cpu: 250m       # P90 of observed usage
+    memory: 512Mi   # P90 of the working set
   limits:
     cpu: 1000m      # 4x burst capacity
     memory: 1Gi     # 2x headroom for spikes
@@ -1416,13 +1378,14 @@ resources:
 # Step 1: Measure actual usage
 kubectl top pods -l app=webapp --containers
 
-# Step 2: Calculate P90 values
-kubectl get --raw "/apis/metrics.k8s.io/v1beta1/namespaces/production/pods" | \
-  jq '.items[] | {name: .metadata.name, cpu: .containers[].usage.cpu, memory: .containers[].usage.memory}'
+# Step 2: Get P90 over a representative week (run in Prometheus; kubectl top is one sample)
+# CPU (cores):
+#   quantile_over_time(0.9, sum by (pod) (rate(container_cpu_usage_seconds_total{namespace="production",container="webapp"}[5m]))[7d:5m])
+# Memory (bytes):
+#   quantile_over_time(0.9, container_memory_working_set_bytes{namespace="production",container="webapp"}[7d])
 
-# Step 3: Set requests to P50, limits to P90
-# requests = average usage
-# limits = peak usage + 20% buffer
+# Step 3: Set requests near P90, and the memory limit above the observed peak.
+# HPA utilization is usage / request, so changing the request also moves the scaling point.
 ```
 
 ### 3. Monitoring and Alerting
@@ -1458,11 +1421,10 @@ groups:
       summary: "HPA {{ $labels.horizontalpodautoscaler }} cannot fetch metrics"
 
   # Rapid scaling activity (possible thrashing)
-  # Caveat: current_replicas is a gauge, so rate() is meaningless here —
-  # use changes(kube_horizontalpodautoscaler_status_current_replicas[15m]) > 6 instead
+  # current_replicas is a gauge, so count its changes; rate() is only for counters
   - alert: HPAScalingThrashing
     expr: |
-      rate(kube_horizontalpodautoscaler_status_current_replicas[15m]) > 0.5
+      changes(kube_horizontalpodautoscaler_status_current_replicas[15m]) > 6
     for: 30m
     labels:
       severity: warning
@@ -1475,9 +1437,6 @@ groups:
 **Load Testing Strategy:**
 
 ```bash
-# Install load testing tool
-kubectl apply -f https://raw.githubusercontent.com/kubernetes/kubernetes/master/test/images/resource-consumer/controller.yaml
-
 # Generate sustained load
 kubectl run -it --rm load-generator \
   --image=busybox:1.28 \
@@ -1491,7 +1450,7 @@ watch kubectl get hpa,pods -n production
 kubectl get events --sort-by='.lastTimestamp' | grep HorizontalPodAutoscaler
 
 # Check metrics during scaling
-kubectl top pods -l app=webapp --watch
+watch kubectl top pods -l app=webapp
 ```
 
 **Chaos Engineering for Autoscaling:**
@@ -1512,16 +1471,16 @@ spec:
         - -z
         - 5m                # Duration
         - -q
-        - "100"             # 100 req/s
+        - "100"             # Rate limit PER worker, so at most 50 x 100 = 5,000 req/s
         - -c
-        - "50"              # 50 concurrent connections
+        - "50"              # 50 concurrent workers
         - http://webapp-service
       restartPolicy: Never
 ```
 
 ### 5. Cost Optimization Strategies
 
-**Multi-Tier Scaling Approach:**
+**Multi-Tier Scaling Approach** (Deployments abbreviated; both sit behind the same Service):
 
 ```yaml
 # Baseline tier: Always-on capacity
@@ -1554,15 +1513,16 @@ spec:
   triggers:
   - type: prometheus
     metadata:
-      serverAddress: http://prometheus:9090
+      serverAddress: http://prometheus-service.monitoring.svc:9090
       threshold: "1000"
-      query: sum(rate(http_requests_total[2m]))
+      # The 3 baseline pods absorb 3,000 req/s; only the excess creates burst pods
+      query: clamp_min(sum(rate(http_requests_total[2m])) - 3000, 0)
 ```
 
 **Cost Savings Calculation:**
 
 ```
-Scenario: Web application with variable traffic
+Illustrative scenario: queue worker with variable load, assuming $0.05 per pod-hour
 
 Traditional Static:
 - 24/7 running: 20 pods × 720 hours = 14,400 pod-hours/month
@@ -1577,6 +1537,8 @@ With KEDA (scale to zero):
 
 Savings: $720 - $315 = $405/month (56% reduction)
 ```
+
+The saving is real only if node autoscaling (Part 2) removes the nodes the pods vacated.
 
 ## Related Kubernetes Topics
 

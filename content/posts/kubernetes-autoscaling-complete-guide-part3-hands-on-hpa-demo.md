@@ -47,7 +47,7 @@ We'll provision an EKS cluster using AWS CDK (TypeScript), deploy a sample PHP a
 │  │  Deployment (apache-php) → Service → HPA                │  │
 │  │       ↓                        ↓          ↓               │  │
 │  │  Initial: 1 pod          ClusterIP    Min: 1, Max: 10   │  │
-│  │  Image: k8s.gcr.io/      Port: 80     Target: 50% CPU   │  │
+│  │  Image: registry.k8s.io/ Port: 80     Target: 50% CPU   │  │
 │  │         hpa-example                                       │  │
 │  └──────────────────────────────────────────────────────────┘  │
 │                          ↓                                      │
@@ -95,15 +95,11 @@ hpa-demo/
 │   ├── package.json
 │   ├── tsconfig.json
 │   └── cdk.json
-├── k8s/                          # Kubernetes Manifests
-│   ├── deployment.yaml          # Apache-PHP deployment
-│   ├── service.yaml             # ClusterIP service
-│   ├── hpa.yaml                 # HorizontalPodAutoscaler
-│   └── load-generator.yaml      # Load testing pod
-├── scripts/
-│   ├── deploy.sh                # Deployment automation
-│   └── cleanup.sh               # Resource cleanup
-└── README.md
+└── k8s/                          # Kubernetes Manifests
+    ├── deployment.yaml          # Apache-PHP deployment
+    ├── service.yaml             # ClusterIP service
+    ├── hpa.yaml                 # HorizontalPodAutoscaler
+    └── load-generator.yaml      # Load testing pod
 ```
 
 ## Part 1: Infrastructure Setup with AWS CDK
@@ -117,6 +113,9 @@ mkdir cdk && cd cdk
 
 # Initialize CDK project
 cdk init app --language=typescript
+
+# cdk init names its files after the directory; replace them with the two created below
+rm bin/cdk.ts lib/cdk-stack.ts test/cdk.test.ts
 
 # Install dependencies
 # `cdk init` already installs aws-cdk-lib (CDK v2) and constructs.
@@ -142,6 +141,10 @@ export class EksHpaDemoStack extends cdk.Stack {
 
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
     super(scope, id, props);
+
+    // Both are passed on the command line: cdk deploy -c adminArn=... -c adminCidr=...
+    const adminArn: string = this.node.getContext('adminArn');   // IAM role/user that runs kubectl
+    const adminCidr: string = this.node.getContext('adminCidr'); // e.g. 203.0.113.10/32
 
     // Create VPC for EKS cluster
     const vpc = new ec2.Vpc(this, 'EksHpaVpc', {
@@ -180,7 +183,9 @@ export class EksHpaDemoStack extends cdk.Stack {
       vpc: vpc,
       defaultCapacity: 0, // We'll add managed node group separately
       role: clusterRole,
-      endpointAccess: eks.EndpointAccess.PUBLIC_AND_PRIVATE,
+      // Public API endpoint, reachable from your address only
+      endpointAccess: eks.EndpointAccess.PUBLIC_AND_PRIVATE.onlyFrom(adminCidr),
+      authenticationMode: eks.AuthenticationMode.API_AND_CONFIG_MAP,
 
       // Enable cluster logging
       clusterLogging: [
@@ -189,6 +194,13 @@ export class EksHpaDemoStack extends cdk.Stack {
         eks.ClusterLoggingTypes.AUTHENTICATOR,
       ],
     });
+
+    // CDK creates the cluster with its own role, so without this nobody else can use kubectl
+    this.cluster.grantAccess('AdminAccess', adminArn, [
+      eks.AccessPolicy.fromAccessPolicyName('AmazonEKSClusterAdminPolicy', {
+        accessScopeType: eks.AccessScopeType.CLUSTER,
+      }),
+    ]);
 
     // Add managed node group
     const nodeGroup = this.cluster.addNodegroupCapacity('hpa-demo-nodes', {
@@ -199,7 +211,7 @@ export class EksHpaDemoStack extends cdk.Stack {
       maxSize: 5,
       desiredSize: 2,
 
-      // Use spot instances for cost savings (optional)
+      // SPOT is cheaper but nodes can disappear mid-demo
       capacityType: eks.CapacityType.ON_DEMAND,
 
       diskSize: 20,
@@ -209,41 +221,15 @@ export class EksHpaDemoStack extends cdk.Stack {
         'workload-type': 'general',
         'demo': 'hpa',
       },
-
-      // Enable SSH access (optional)
-      // remoteAccess: {
-      //   sshKeyName: 'your-key-name',
-      // },
     });
 
     // Install Metrics Server (required for HPA)
-    // Caveat: this addManifest ServiceAccount collides with the one the Helm
-    // chart below creates — keep only the Helm install or the deploy fails
-    const metricsServerManifest = this.cluster.addManifest('metrics-server', {
-      apiVersion: 'v1',
-      kind: 'ServiceAccount',
-      metadata: {
-        name: 'metrics-server',
-        namespace: 'kube-system',
-        labels: {
-          'k8s-app': 'metrics-server',
-        },
-      },
-    });
-
-    // Apply Metrics Server using Helm (alternative approach)
-    const metricsServer = this.cluster.addHelmChart('MetricsServer', {
+    // The chart's default arguments already suit EKS and it creates its own ServiceAccount
+    this.cluster.addHelmChart('MetricsServer', {
       chart: 'metrics-server',
       repository: 'https://kubernetes-sigs.github.io/metrics-server/',
       namespace: 'kube-system',
-      values: {
-        args: [
-          '--cert-dir=/tmp',
-          '--kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname',
-          '--kubelet-use-node-status-port',
-          '--metric-resolution=15s',
-        ],
-      },
+      release: 'metrics-server',
     });
 
     // Output cluster details
@@ -255,11 +241,6 @@ export class EksHpaDemoStack extends cdk.Stack {
     new cdk.CfnOutput(this, 'ClusterArn', {
       value: this.cluster.clusterArn,
       description: 'EKS Cluster ARN',
-    });
-
-    new cdk.CfnOutput(this, 'KubectlRole', {
-      value: this.cluster.kubectlRole?.roleArn || 'N/A',
-      description: 'IAM Role for kubectl access',
     });
 
     new cdk.CfnOutput(this, 'ConfigCommand', {
@@ -282,7 +263,6 @@ Create `bin/eks-hpa-demo.ts`:
 
 ```typescript
 #!/usr/bin/env node
-import 'source-map-support/register';
 import * as cdk from 'aws-cdk-lib';
 import { EksHpaDemoStack } from '../lib/eks-hpa-demo-stack';
 
@@ -304,94 +284,28 @@ new EksHpaDemoStack(app, 'EksHpaDemoStack', {
 
 ### Step 4: CDK Configuration
 
-Update `cdk.json`:
+In the generated `cdk.json`, change only the `app` line and keep the feature flags that `cdk init` wrote for your CDK version:
 
 ```json
-{
-  "app": "npx ts-node --prefer-ts-exts bin/eks-hpa-demo.ts",
-  "watch": {
-    "include": [
-      "**"
-    ],
-    "exclude": [
-      "README.md",
-      "cdk*.json",
-      "**/*.d.ts",
-      "**/*.js",
-      "tsconfig.json",
-      "package*.json",
-      "yarn.lock",
-      "node_modules",
-      "test"
-    ]
-  },
-  "context": {
-    "@aws-cdk/aws-lambda:recognizeLayerVersion": true,
-    "@aws-cdk/core:checkSecretUsage": true,
-    "@aws-cdk/core:target-partitions": [
-      "aws",
-      "aws-cn"
-    ],
-    "@aws-cdk-containers/ecs-service-extensions:enableDefaultLogDriver": true,
-    "@aws-cdk/aws-ec2:uniqueImdsv2TemplateName": true,
-    "@aws-cdk/aws-ecs:arnFormatIncludesClusterName": true,
-    "@aws-cdk/aws-iam:minimizePolicies": true,
-    "@aws-cdk/core:validateSnapshotRemovalPolicy": true,
-    "@aws-cdk/aws-codepipeline:crossAccountKeyAliasStackSafeResourceName": true,
-    "@aws-cdk/aws-s3:createDefaultLoggingPolicy": true,
-    "@aws-cdk/aws-sns-subscriptions:restrictSqsDescryption": true,
-    "@aws-cdk/aws-apigateway:disableCloudWatchRole": true,
-    "@aws-cdk/core:enablePartitionLiterals": true,
-    "@aws-cdk/aws-events:eventsTargetQueueSameAccount": true,
-    "@aws-cdk/aws-iam:standardizedServicePrincipals": true,
-    "@aws-cdk/aws-ecs:disableExplicitDeploymentControllerForCircuitBreaker": true,
-    "@aws-cdk/aws-iam:importedRoleStackSafeDefaultPolicyName": true,
-    "@aws-cdk/aws-s3:serverAccessLogsUseBucketPolicy": true,
-    "@aws-cdk/aws-route53-patters:useCertificate": true,
-    "@aws-cdk/customresources:installLatestAwsSdkDefault": false,
-    "@aws-cdk/aws-rds:databaseProxyUniqueResourceName": true,
-    "@aws-cdk/aws-codedeploy:removeAlarmsFromDeploymentGroup": true,
-    "@aws-cdk/aws-apigateway:authorizerChangeDeploymentLogicalId": true,
-    "@aws-cdk/aws-ec2:launchTemplateDefaultUserData": true,
-    "@aws-cdk/aws-secretsmanager:useAttachedSecretResourcePolicyForSecretTargetAttachments": true,
-    "@aws-cdk/aws-redshift:columnId": true,
-    "@aws-cdk/aws-stepfunctions-tasks:enableEmrServicePolicyV2": true,
-    "@aws-cdk/aws-ec2:restrictDefaultSecurityGroup": true,
-    "@aws-cdk/aws-apigateway:requestValidatorUniqueId": true,
-    "@aws-cdk/aws-kms:aliasNameRef": true,
-    "@aws-cdk/aws-autoscaling:generateLaunchTemplateInsteadOfLaunchConfig": true,
-    "@aws-cdk/core:includePrefixInUniqueNameGeneration": true,
-    "@aws-cdk/aws-efs:denyAnonymousAccess": true,
-    "@aws-cdk/aws-opensearchservice:enableOpensearchMultiAzWithStandby": true,
-    "@aws-cdk/aws-lambda-nodejs:useLatestRuntimeVersion": true,
-    "@aws-cdk/aws-efs:mountTargetOrderInsensitiveLogicalId": true,
-    "@aws-cdk/aws-rds:auroraClusterChangeScopeOfInstanceParameterGroupWithEachParameters": true,
-    "@aws-cdk/aws-appsync:useArnForSourceApiAssociationIdentifier": true,
-    "@aws-cdk/aws-rds:preventRenderingDeprecatedCredentials": true,
-    "@aws-cdk/aws-codepipeline-actions:useNewDefaultBranchForCodeCommitSource": true,
-    "@aws-cdk/aws-cloudwatch-actions:changeLambdaPermissionLogicalIdForLambdaAction": true,
-    "@aws-cdk/aws-codepipeline:crossAccountKeysDefaultValueToFalse": true,
-    "@aws-cdk/aws-codepipeline:defaultPipelineTypeToV2": true,
-    "@aws-cdk/aws-kms:reduceCrossAccountRegionPolicyScope": true,
-    "@aws-cdk/aws-eks:nodegroupNameAttribute": true,
-    "@aws-cdk/aws-ec2:ebsDefaultGp3Volume": true,
-    "@aws-cdk/aws-ecs:removeDefaultDeploymentAlarm": true,
-    "@aws-cdk/custom-resources:logApiResponseDataPropertyTrueDefault": false
-  }
-}
+"app": "npx ts-node --prefer-ts-exts bin/eks-hpa-demo.ts"
 ```
 
 ### Step 5: Deploy Infrastructure
 
 ```bash
+# IAM principal that will run kubectl. For an assumed role use the ROLE ARN
+# (arn:aws:iam::<account>:role/<name>), not the sts::assumed-role ARN.
+export ADMIN_ARN=arn:aws:iam::<account>:role/<name>
+export ADMIN_CIDR="$(curl -s https://checkip.amazonaws.com)/32"
+
 # Bootstrap CDK (first time only)
-cdk bootstrap
+cdk bootstrap -c adminArn=$ADMIN_ARN -c adminCidr=$ADMIN_CIDR
 
 # Review CloudFormation template
-cdk synth
+cdk synth -c adminArn=$ADMIN_ARN -c adminCidr=$ADMIN_CIDR
 
 # Deploy the stack
-cdk deploy
+cdk deploy -c adminArn=$ADMIN_ARN -c adminCidr=$ADMIN_CIDR
 
 # This will:
 # 1. Create VPC with public/private subnets
@@ -411,9 +325,9 @@ aws eks update-kubeconfig --name hpa-demo-cluster --region us-west-2
 kubectl get nodes
 
 # Expected output:
-# NAME                          STATUS   ROLES    AGE   VERSION
-# ip-10-0-1-xxx.ec2.internal    Ready    <none>   5m    v1.33.x
-# ip-10-0-2-xxx.ec2.internal    Ready    <none>   5m    v1.33.x
+# NAME                                       STATUS   ROLES    AGE   VERSION
+# ip-10-0-3-xxx.us-west-2.compute.internal   Ready    <none>   5m    v1.33.x
+# ip-10-0-4-xxx.us-west-2.compute.internal   Ready    <none>   5m    v1.33.x
 
 # Verify Metrics Server is running
 kubectl get pods -n kube-system | grep metrics-server
@@ -460,12 +374,6 @@ spec:
       labels:
         app: php-apache
         demo: hpa
-      annotations:
-        # Prometheus scraping (optional)
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "80"
-        prometheus.io/path: "/metrics"
-
     spec:
       containers:
       - name: php-apache
@@ -488,10 +396,10 @@ spec:
             cpu: 500m      # Max 0.5 CPU
             memory: 256Mi
 
-        # Liveness probe
+        # Liveness probe: TCP only. GET / runs the CPU-heavy page, so an HTTP check
+        # would time out under load and restart the pods you are trying to scale.
         livenessProbe:
-          httpGet:
-            path: /
+          tcpSocket:
             port: 80
           initialDelaySeconds: 15
           periodSeconds: 10
@@ -637,7 +545,7 @@ spec:
       echo "Press Ctrl+C to stop"
       while true; do
         wget -q -O- http://php-apache.default.svc.cluster.local
-        sleep 0.01  # 100 requests per second
+        sleep 0.01  # Sequential, so always below 100 requests per second
       done
     resources:
       requests:
@@ -736,15 +644,15 @@ kubectl describe hpa php-apache-hpa
 # Namespace:                                             default
 # Reference:                                             Deployment/php-apache
 # Metrics:                                               ( current / target )
-#   resource cpu on pods  (as a percentage of request):  65% (130m) / 50%
+#   resource cpu on pods  (as a percentage of request):  60% (120m) / 50%
 # Min replicas:                                          1
 # Max replicas:                                          10
-# Deployment pods:                                       3 current / 4 desired
+# Deployment pods:                                       4 current / 5 desired
 # Events:
 #   Type     Reason             Age   From                       Message
 #   ----     ------             ----  ----                       -------
 #   Normal   SuccessfulRescale  2m    horizontal-pod-autoscaler  New size: 2; reason: cpu resource utilization (percentage of request) above target
-#   Normal   SuccessfulRescale  1m    horizontal-pod-autoscaler  New size: 3; reason: cpu resource utilization (percentage of request) above target
+#   Normal   SuccessfulRescale  1m    horizontal-pod-autoscaler  New size: 4; reason: cpu resource utilization (percentage of request) above target
 ```
 
 ### Step 4: Monitor Metrics
@@ -755,9 +663,10 @@ kubectl top pods
 
 # Expected output during load:
 # NAME                          CPU(cores)   MEMORY(bytes)
-# php-apache-xxxxxxxxxx-xxxxx   130m         45Mi
-# php-apache-xxxxxxxxxx-yyyyy   125m         43Mi
-# php-apache-xxxxxxxxxx-zzzzz   128m         44Mi
+# php-apache-xxxxxxxxxx-wwwww   122m         45Mi
+# php-apache-xxxxxxxxxx-xxxxx   118m         43Mi
+# php-apache-xxxxxxxxxx-yyyyy   121m         44Mi
+# php-apache-xxxxxxxxxx-zzzzz   119m         44Mi
 
 # View node resource usage
 kubectl top nodes
@@ -778,9 +687,8 @@ watch kubectl get hpa php-apache-hpa
 # Timeline:
 # Time after load stops:
 # 0:00    CPU drops to ~5%
-# 5:00    HPA starts scale-down
-# 5:30    Replicas reduced to 2
-# 6:00    Replicas reduced to 1 (minReplicas)
+# 5:00    HPA starts scale-down: 5 → 3 (Pods policy: at most 2 per minute)
+# 6:00    3 → 1 (minReplicas)
 ```
 
 ## Part 4: Advanced Scenarios
@@ -794,7 +702,7 @@ kubectl edit hpa php-apache-hpa
 # Change averageUtilization from 50% to 30%
 # This will cause more aggressive scaling
 
-# Or apply updated manifest
+# Or apply updated manifest (it omits `behavior`, so the HPA falls back to the defaults)
 cat <<EOF | kubectl apply -f -
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
@@ -880,22 +788,24 @@ done
 kubectl get hpa -w
 
 # Clean up
-kubectl delete pod -l run=load-generator
+kubectl delete pod load-generator-1 load-generator-2 load-generator-3
 ```
 
 ### Scenario 4: Test HPA Limits
 
-Note: busybox `sh` has no `{1..100}` brace expansion — use `seq 1 100` (`for i in $(seq 1 100)`) when you run this.
-
 ```bash
 # Set very high load to test maxReplicas
-kubectl run mega-load --image=busybox:1.36 --restart=Never -- /bin/sh -c "for i in {1..100}; do (while true; do wget -q -O- http://php-apache; done) & done; wait"
+kubectl run mega-load --image=busybox:1.36 --restart=Never -- /bin/sh -c 'for i in $(seq 1 100); do (while true; do wget -q -O- http://php-apache; done) & done; wait'
 
 # HPA will scale up to maxReplicas: 10
 kubectl get pods -l app=php-apache
 
 # Verify HPA hits the ceiling
-kubectl describe hpa php-apache-hpa | grep "ScaledToMax"
+# (condition ScalingLimited=True, reason TooManyReplicas)
+kubectl describe hpa php-apache-hpa | grep TooManyReplicas
+
+# Clean up
+kubectl delete pod mega-load
 ```
 
 ## Part 5: Monitoring and Troubleshooting
@@ -969,7 +879,8 @@ kubectl get pods | grep Pending
 kubectl describe pod <pod-name>
 # Look for: "0/2 nodes are available: insufficient cpu"
 
-# Solution: Cluster Autoscaler will add nodes, or manually scale node group
+# Solution: this demo has no node autoscaler (see Part 2), so the group stays at 2 nodes.
+# Raise desiredSize in the CDK stack and redeploy
 ```
 
 ## Part 6: Cleanup
@@ -987,10 +898,10 @@ kubectl delete svc php-apache
 kubectl delete deployment php-apache
 
 # Delete load generator (if still running)
-kubectl delete pod load-generator
+kubectl delete pod load-generator --ignore-not-found
 
-# Or delete all at once
-kubectl delete -f k8s/
+# Or delete all at once (from hpa-demo/)
+kubectl delete -f k8s/ --ignore-not-found
 ```
 
 ### Destroy CDK Infrastructure
@@ -999,14 +910,16 @@ kubectl delete -f k8s/
 cd cdk
 
 # Destroy the stack
-cdk destroy
+cdk destroy -c adminArn=$ADMIN_ARN -c adminCidr=$ADMIN_CIDR
 
 # Confirm when prompted
 # This will:
 # - Delete EKS cluster
 # - Remove node group
 # - Delete VPC and subnets
-# - Clean up all AWS resources
+#
+# The control-plane log group is created by EKS, not by the stack, so remove it yourself:
+aws logs delete-log-group --log-group-name /aws/eks/hpa-demo-cluster/cluster --region us-west-2
 
 # Note: Cluster deletion takes ~10 minutes
 ```
@@ -1018,7 +931,9 @@ cdk destroy
 aws eks list-clusters --region us-west-2
 
 # Verify no running EC2 instances
-aws ec2 describe-instances --filters "Name=tag:Project,Values=HPA-Demo" --query "Reservations[].Instances[].InstanceId"
+aws ec2 describe-instances --region us-west-2 \
+  --filters "Name=tag:eks:cluster-name,Values=hpa-demo-cluster" "Name=instance-state-name,Values=running" \
+  --query "Reservations[].Instances[].InstanceId"
 
 # Check CloudFormation stacks
 aws cloudformation list-stacks --stack-status-filter DELETE_IN_PROGRESS DELETE_COMPLETE
@@ -1114,7 +1029,7 @@ This hands-on tutorial demonstrated a complete end-to-end HPA implementation:
 2. **Add memory metrics**: Implement multi-metric autoscaling
 3. **Integrate custom metrics**: Use Prometheus Adapter for application-specific metrics
 4. **Deploy to production**: Apply these patterns to real applications
-5. **Combine with Cluster Autoscaler**: See Part 2 for node-level autoscaling
+5. **Combine with a node autoscaler**: See Part 2 for Cluster Autoscaler and Karpenter
 
 The patterns demonstrated here form the foundation for production-grade Kubernetes autoscaling. Start simple with CPU-based HPA, then progressively adopt advanced techniques as your needs grow.
 

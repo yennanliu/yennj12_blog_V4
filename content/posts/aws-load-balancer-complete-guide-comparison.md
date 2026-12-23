@@ -31,7 +31,7 @@ graph TD
     B --> F[HTTP/HTTPS<br/>Content-based routing<br/>Microservices<br/>Container workloads]
     C --> G[TCP/UDP<br/>Ultra-low latency<br/>High performance<br/>Static IP support]
     D --> H[Third-party appliances<br/>Firewalls<br/>Intrusion detection<br/>Security inspection]
-    E --> I[Legacy applications<br/>Basic load balancing<br/>EC2-Classic<br/>Deprecated]
+    E --> I[Legacy applications<br/>Basic load balancing<br/>Previous generation]
 
     style B fill:#4ecdc4
     style C fill:#ff6b6b
@@ -61,7 +61,7 @@ graph TD
 
     Client --> ALB
     Client --> NLB
-    Client --> GWLB
+    Client -->|route table sends traffic<br/>to a GWLB endpoint| GWLB
 
     ALB --> TG1
     NLB --> TG2
@@ -86,7 +86,7 @@ Application Load Balancer operates at Layer 7 (Application Layer) and is ideal f
 - **Integration with AWS services** (ECS, EKS, Lambda, etc.)
 - **Advanced health checks**
 - **SSL/TLS termination and offloading**
-- **User authentication** (OIDC, SAML)
+- **User authentication** (OIDC directly; SAML through Amazon Cognito)
 - **Request tracing and detailed metrics**
 
 ### 🛠️ ALB Implementation with Java
@@ -99,14 +99,14 @@ Application Load Balancer operates at Layer 7 (Application Layer) and is ideal f
     <dependency>
         <groupId>software.amazon.awssdk</groupId>
         <artifactId>elasticloadbalancingv2</artifactId>
-        <version>2.21.29</version>
+        <version>2.34.0</version>
     </dependency>
 
     <!-- AWS SDK for EC2 (for target management) -->
     <dependency>
         <groupId>software.amazon.awssdk</groupId>
         <artifactId>ec2</artifactId>
-        <version>2.21.29</version>
+        <version>2.34.0</version>
     </dependency>
 
     <!-- Spring Boot for application -->
@@ -124,8 +124,6 @@ Application Load Balancer operates at Layer 7 (Application Layer) and is ideal f
 ```
 
 #### 🔧 ALB Configuration Service
-
-> Note: the default `sslPolicy` in this config, `ELBSecurityPolicy-TLS-1-2-2017-01`, is an old policy kept for compatibility; prefer `ELBSecurityPolicy-TLS13-1-2-2021-06` (TLS 1.3 + 1.2) for new listeners.
 
 ```java
 @Service
@@ -154,7 +152,7 @@ public class ApplicationLoadBalancerService {
             // 1. Create the load balancer
             CreateLoadBalancerRequest request = CreateLoadBalancerRequest.builder()
                 .name(config.getName())
-                .scheme(config.isInternetFacing() ? Scheme.INTERNET_FACING : Scheme.INTERNAL)
+                .scheme(config.isInternetFacing() ? LoadBalancerSchemeEnum.INTERNET_FACING : LoadBalancerSchemeEnum.INTERNAL)
                 .type(LoadBalancerTypeEnum.APPLICATION)
                 .ipAddressType(config.getIpAddressType())
                 .subnets(config.getSubnetIds())
@@ -264,7 +262,7 @@ public class ApplicationLoadBalancerService {
                     .redirectConfig(RedirectActionConfig.builder()
                         .protocol("HTTPS")
                         .port("443")
-                        .statusCode(HttpRedirectActionStatusCodeEnum.HTTP_301)
+                        .statusCode(RedirectActionStatusCodeEnum.HTTP_301)
                         .build())
                     .build());
             }
@@ -302,35 +300,15 @@ public class ApplicationLoadBalancerService {
 
     public void createAdvancedRoutingRules(String listenerArn, List<RoutingRule> rules) {
         try {
-            List<Rule> listenerRules = new ArrayList<>();
-            int priority = 100;
+            int priority = 100;  // Lowest number is evaluated first
 
             for (RoutingRule rule : rules) {
-                Rule listenerRule = Rule.builder()
-                    .priority(String.valueOf(priority++))
+                elbClient.createRule(CreateRuleRequest.builder()
+                    .listenerArn(listenerArn)
+                    .priority(priority++)
                     .conditions(createRuleConditions(rule))
                     .actions(createRuleActions(rule))
-                    .build();
-
-                listenerRules.add(listenerRule);
-            }
-
-            CreateRuleRequest request = CreateRuleRequest.builder()
-                .listenerArn(listenerArn)
-                .priority(String.valueOf(priority))
-                .conditions(listenerRules.get(0).conditions())
-                .actions(listenerRules.get(0).actions())
-                .build();
-
-            for (Rule rule : listenerRules) {
-                CreateRuleRequest ruleRequest = CreateRuleRequest.builder()
-                    .listenerArn(listenerArn)
-                    .priority(rule.priority())
-                    .conditions(rule.conditions())
-                    .actions(rule.actions())
-                    .build();
-
-                elbClient.createRule(ruleRequest);
+                    .build());
             }
 
             log.info("Created {} advanced routing rules for listener: {}", rules.size(), listenerArn);
@@ -402,7 +380,7 @@ public class ApplicationLoadBalancerService {
                         .host(rule.getRedirectConfig().getHost())
                         .port(rule.getRedirectConfig().getPort())
                         .path(rule.getRedirectConfig().getPath())
-                        .statusCode(HttpRedirectActionStatusCodeEnum.fromValue(rule.getRedirectConfig().getStatusCode()))
+                        .statusCode(RedirectActionStatusCodeEnum.fromValue(rule.getRedirectConfig().getStatusCode()))
                         .build())
                     .build());
                 break;
@@ -473,7 +451,7 @@ public class ApplicationLoadBalancerService {
         private int targetPort = 80;
         private TargetTypeEnum targetType = TargetTypeEnum.INSTANCE;
         private String sslCertificateArn;
-        private String sslPolicy = "ELBSecurityPolicy-TLS-1-2-2017-01";
+        private String sslPolicy = "ELBSecurityPolicy-TLS13-1-2-2021-06";
         private HealthCheckConfig healthCheckConfig = new HealthCheckConfig();
 
         // Constructors, getters, setters
@@ -486,6 +464,7 @@ public class ApplicationLoadBalancerService {
             this.vpcId = vpcId;
             this.internetFacing = true;
             this.environment = "production";
+            this.applicationName = name;
         }
 
         // Getters and setters
@@ -599,7 +578,7 @@ public class ApplicationLoadBalancerService {
         private String host = "#{host}";
         private String port = "443";
         private String path = "/#{path}";
-        private String statusCode = "301";
+        private String statusCode = "HTTP_301";
 
         // Constructors, getters, setters
         public RedirectConfig() {}
@@ -674,7 +653,7 @@ public class ApplicationLoadBalancerService {
 Network Load Balancer operates at Layer 4 (Transport Layer) and is designed for ultra-high performance and low latency applications.
 
 #### ✅ **Key Features:**
-- **Ultra-low latency** (microsecond-level)
+- **Ultra-low latency** (it forwards connections without parsing HTTP)
 - **Handles millions of requests per second**
 - **Static IP addresses** and Elastic IP support
 - **Preserves source IP addresses**
@@ -684,8 +663,6 @@ Network Load Balancer operates at Layer 4 (Transport Layer) and is designed for 
 - **Integration with PrivateLink**
 
 ### 🛠️ NLB Implementation
-
-> **Caveat:** `configureConnectionIdle` below sets `idle_timeout.timeout_seconds`, which is an **ALB** load-balancer attribute — the API rejects it on an NLB. NLB idle timeout is a target-group attribute (`tcp.idle_timeout.seconds`, configurable since 2024; previously fixed at 350 s). The same TLS-policy note as the ALB section applies to the `sslPolicy` default here.
 
 ```java
 @Service
@@ -711,7 +688,7 @@ public class NetworkLoadBalancerService {
             // 2. Create load balancer
             CreateLoadBalancerRequest.Builder requestBuilder = CreateLoadBalancerRequest.builder()
                 .name(config.getName())
-                .scheme(config.isInternetFacing() ? Scheme.INTERNET_FACING : Scheme.INTERNAL)
+                .scheme(config.isInternetFacing() ? LoadBalancerSchemeEnum.INTERNET_FACING : LoadBalancerSchemeEnum.INTERNAL)
                 .type(LoadBalancerTypeEnum.NETWORK)
                 .ipAddressType(config.getIpAddressType());
 
@@ -727,6 +704,11 @@ public class NetworkLoadBalancerService {
                 requestBuilder.subnetMappings(subnetMappings);
             } else {
                 requestBuilder.subnets(config.getSubnetIds());
+            }
+
+            // Attach security groups now: they cannot be added later to an NLB created without any
+            if (!config.getSecurityGroupIds().isEmpty()) {
+                requestBuilder.securityGroups(config.getSecurityGroupIds());
             }
 
             requestBuilder.tags(
@@ -798,8 +780,11 @@ public class NetworkLoadBalancerService {
                 requestBuilder.healthCheckPath(config.getHealthCheckPath());
             }
 
-            // Configure deregistration delay
-            requestBuilder.targetGroupAttributes(
+            CreateTargetGroupResponse response = elbClient.createTargetGroup(requestBuilder.build());
+            String targetGroupArn = response.targetGroups().get(0).targetGroupArn();
+
+            // Attributes are set in a second call
+            elbClient.modifyTargetGroupAttributes(r -> r.targetGroupArn(targetGroupArn).attributes(
                 TargetGroupAttribute.builder()
                     .key("deregistration_delay.timeout_seconds")
                     .value(String.valueOf(config.getDeregistrationDelay()))
@@ -812,10 +797,7 @@ public class NetworkLoadBalancerService {
                     .key("proxy_protocol_v2.enabled")
                     .value(String.valueOf(config.isProxyProtocolV2()))
                     .build()
-            );
-
-            CreateTargetGroupResponse response = elbClient.createTargetGroup(requestBuilder.build());
-            String targetGroupArn = response.targetGroups().get(0).targetGroupArn();
+            ));
 
             log.info("Created NLB target group: {} with ARN: {}", config.getName() + "-nlb-tg", targetGroupArn);
             return targetGroupArn;
@@ -874,21 +856,21 @@ public class NetworkLoadBalancerService {
         }
     }
 
-    public void configureConnectionIdle(String loadBalancerArn, int idleTimeoutSeconds) {
+    // A listener attribute, and only for TCP listeners (60-6000 s, default 350).
+    // TLS listeners are fixed at 350 s
+    public void configureTcpIdleTimeout(String listenerArn, int idleTimeoutSeconds) {
         try {
-            ModifyLoadBalancerAttributesRequest request = ModifyLoadBalancerAttributesRequest.builder()
-                .loadBalancerArn(loadBalancerArn)
-                .attributes(LoadBalancerAttribute.builder()
-                    .key("idle_timeout.timeout_seconds")
+            elbClient.modifyListenerAttributes(ModifyListenerAttributesRequest.builder()
+                .listenerArn(listenerArn)
+                .attributes(ListenerAttribute.builder()
+                    .key("tcp.idle_timeout.seconds")
                     .value(String.valueOf(idleTimeoutSeconds))
                     .build())
-                .build();
-
-            elbClient.modifyLoadBalancerAttributes(request);
-            log.info("Configured idle timeout to {} seconds for NLB: {}", idleTimeoutSeconds, loadBalancerArn);
+                .build());
+            log.info("Configured idle timeout to {} seconds for listener: {}", idleTimeoutSeconds, listenerArn);
 
         } catch (Exception e) {
-            log.error("Failed to configure idle timeout for NLB: {}", loadBalancerArn, e);
+            log.error("Failed to configure idle timeout for listener: {}", listenerArn, e);
             throw new RuntimeException("Idle timeout configuration failed", e);
         }
     }
@@ -899,6 +881,7 @@ public class NetworkLoadBalancerService {
         private boolean internetFacing = true;
         private IpAddressType ipAddressType = IpAddressType.IPV4;
         private List<String> subnetIds;
+        private List<String> securityGroupIds = List.of();
         private String vpcId;
         private String environment = "production";
         private String applicationName;
@@ -913,16 +896,17 @@ public class NetworkLoadBalancerService {
         private int healthyThreshold = 3;
         private int unhealthyThreshold = 3;
         private int deregistrationDelay = 300;
-        private boolean preserveClientIp = false;
+        private boolean preserveClientIp = true;
         private boolean proxyProtocolV2 = false;
         private String sslCertificateArn;
-        private String sslPolicy = "ELBSecurityPolicy-TLS-1-2-2017-01";
+        private String sslPolicy = "ELBSecurityPolicy-TLS13-1-2-2021-06";
 
         // Constructors, getters, setters
         public NLBConfiguration() {}
 
         public NLBConfiguration(String name, List<String> subnetIds, String vpcId) {
             this.name = name;
+            this.applicationName = name;
             this.subnetIds = subnetIds;
             this.vpcId = vpcId;
         }
@@ -936,6 +920,8 @@ public class NetworkLoadBalancerService {
         public void setIpAddressType(IpAddressType ipAddressType) { this.ipAddressType = ipAddressType; }
         public List<String> getSubnetIds() { return subnetIds; }
         public void setSubnetIds(List<String> subnetIds) { this.subnetIds = subnetIds; }
+        public List<String> getSecurityGroupIds() { return securityGroupIds; }
+        public void setSecurityGroupIds(List<String> securityGroupIds) { this.securityGroupIds = securityGroupIds; }
         public String getVpcId() { return vpcId; }
         public void setVpcId(String vpcId) { this.vpcId = vpcId; }
         public String getEnvironment() { return environment; }
@@ -1012,7 +998,7 @@ Gateway Load Balancer operates at Layer 3 (Network Layer) and is designed for de
 
 ### 🛠️ GWLB Implementation
 
-> **Caveat:** `extractServiceName` below derives a VPC endpoint service name from the GWLB ARN; no such mapping exists. You must first call `CreateVpcEndpointServiceConfiguration` with `gatewayLoadBalancerArns`, and use the `serviceName` it returns when creating the endpoint.
+A GWLB does not sit in the path by itself. You publish it as a VPC endpoint service, create a GWLB endpoint in the VPC whose traffic you want to inspect, and point that VPC's route tables at the endpoint.
 
 ```java
 @Service
@@ -1074,16 +1060,17 @@ public class GatewayLoadBalancerService {
                 .healthCheckIntervalSeconds(config.getHealthCheckInterval())
                 .healthyThresholdCount(config.getHealthyThreshold())
                 .unhealthyThresholdCount(config.getUnhealthyThreshold())
-                .targetGroupAttributes(
-                    TargetGroupAttribute.builder()
-                        .key("deregistration_delay.timeout_seconds")
-                        .value(String.valueOf(config.getDeregistrationDelay()))
-                        .build()
-                )
                 .build();
 
             CreateTargetGroupResponse response = elbClient.createTargetGroup(request);
             String targetGroupArn = response.targetGroups().get(0).targetGroupArn();
+
+            // Attributes are set in a second call
+            elbClient.modifyTargetGroupAttributes(r -> r.targetGroupArn(targetGroupArn).attributes(
+                TargetGroupAttribute.builder()
+                    .key("deregistration_delay.timeout_seconds")
+                    .value(String.valueOf(config.getDeregistrationDelay()))
+                    .build()));
 
             log.info("Created GWLB target group: {} with ARN: {}", config.getName() + "-gwlb-tg", targetGroupArn);
             return targetGroupArn;
@@ -1138,10 +1125,12 @@ public class GatewayLoadBalancerService {
     // Create VPC Endpoint for GWLB service
     public String createGWLBEndpoint(String gwlbArn, String vpcId, String subnetId, String routeTableId) {
         try {
+            String serviceName = createEndpointService(gwlbArn);
+
             CreateVpcEndpointRequest request = CreateVpcEndpointRequest.builder()
                 .vpcId(vpcId)
                 .vpcEndpointType(VpcEndpointType.GATEWAY_LOAD_BALANCER)
-                .serviceName(extractServiceName(gwlbArn))
+                .serviceName(serviceName)
                 .subnetIds(subnetId)
                 .build();
 
@@ -1150,7 +1139,8 @@ public class GatewayLoadBalancerService {
 
             log.info("Created GWLB VPC Endpoint: {}", vpcEndpointId);
 
-            // Update route table to route traffic through GWLB endpoint
+            // The endpoint must be available before a route can use it
+            waitForEndpoint(vpcEndpointId);
             updateRouteTable(routeTableId, vpcEndpointId);
 
             return vpcEndpointId;
@@ -1161,16 +1151,33 @@ public class GatewayLoadBalancerService {
         }
     }
 
-    private String extractServiceName(String gwlbArn) {
-        // Extract service name from GWLB ARN for VPC endpoint
-        // Format: com.amazonaws.vpce.<region>.vpce-svc-<service-id>
-        String region = gwlbArn.split(":")[3];
-        String serviceId = gwlbArn.substring(gwlbArn.lastIndexOf("/") + 1);
-        return String.format("com.amazonaws.vpce.%s.vpce-svc-%s", region, serviceId);
+    // Publishes the GWLB. AWS generates the service name; it cannot be derived from the ARN
+    private String createEndpointService(String gwlbArn) {
+        return ec2Client.createVpcEndpointServiceConfiguration(
+                CreateVpcEndpointServiceConfigurationRequest.builder()
+                    .gatewayLoadBalancerArns(gwlbArn)
+                    // Same-account example. For consumers in other accounts, keep acceptance on
+                    // and list them with modifyVpcEndpointServicePermissions
+                    .acceptanceRequired(false)
+                    .build())
+            .serviceConfiguration().serviceName();
+    }
+
+    private void waitForEndpoint(String vpcEndpointId) throws InterruptedException {
+        for (int attempt = 0; attempt < 40; attempt++) {
+            String state = ec2Client.describeVpcEndpoints(r -> r.vpcEndpointIds(vpcEndpointId))
+                .vpcEndpoints().get(0).stateAsString();
+            if ("available".equalsIgnoreCase(state)) {
+                return;
+            }
+            Thread.sleep(15_000);
+        }
+        throw new IllegalStateException("Endpoint not available: " + vpcEndpointId);
     }
 
     private void updateRouteTable(String routeTableId, String vpcEndpointId) {
         try {
+            // Fails if the table already has a 0.0.0.0/0 route; use replaceRoute in that case
             CreateRouteRequest request = CreateRouteRequest.builder()
                 .routeTableId(routeTableId)
                 .destinationCidrBlock("0.0.0.0/0")
@@ -1206,6 +1213,7 @@ public class GatewayLoadBalancerService {
 
         public GWLBConfiguration(String name, List<String> subnetIds, String vpcId) {
             this.name = name;
+            this.applicationName = name;
             this.subnetIds = subnetIds;
             this.vpcId = vpcId;
         }
@@ -1281,7 +1289,7 @@ public class GatewayLoadBalancerService {
 | **Container Support** | ✅ Excellent | ✅ Good | ✅ Good | ⚠️ Limited |
 | **Pricing Model** | Per hour + LCU | Per hour + NLCU | Per hour + GLCU | Per hour + data |
 | **Performance** | High | Ultra-High | High | Medium |
-| **Added Latency (typical)** | Single-digit ms | Sub-ms to ~1ms | Low ms | Single-digit ms |
+| **Relative Added Latency** | Higher (parses HTTP) | Lowest | Extra hop plus the appliance itself | Higher in HTTP mode |
 
 ### 🎯 Use Case Decision Matrix
 
@@ -1308,7 +1316,7 @@ graph TD
 
     E --> O[✅ Use GWLB<br/>Third-party appliances<br/>Security inspection<br/>NFV deployments]
 
-    F --> P[❌ Migrate to ALB/NLB<br/>CLB is deprecated<br/>Limited features]
+    F --> P[❌ Migrate to ALB/NLB<br/>CLB is previous generation<br/>Limited features]
 
     style H fill:#2ecc71
     style L fill:#e74c3c
@@ -1320,7 +1328,7 @@ graph TD
 
 ### 🔍 Load Balancer Monitoring Service
 
-> **Caveat:** the `LoadBalancer` dimension below is passed the load balancer *name*; CloudWatch expects the ARN suffix (`app/<name>/<id>` for ALB, `net/<name>/<id>` for NLB), so these queries return empty datapoints as written.
+The `LoadBalancer` dimension is not the load balancer's name. It is the last part of the ARN: `app/<name>/<id>` for an ALB, `net/<name>/<id>` for an NLB and `gwy/<name>/<id>` for a GWLB.
 
 ```java
 @Service
@@ -1330,6 +1338,8 @@ public class LoadBalancerMonitoringService {
     private final ElasticLoadBalancingV2Client elbClient;
     private final CloudWatchClient cloudWatchClient;
     private final MeterRegistry meterRegistry;
+    // One mutable value per gauge. Registering a gauge again does not replace its value
+    private final Map<Meter.Id, AtomicReference<Double>> gaugeValues = new ConcurrentHashMap<>();
 
     public LoadBalancerMonitoringService(MeterRegistry meterRegistry) {
         this.elbClient = ElasticLoadBalancingV2Client.builder().build();
@@ -1337,13 +1347,11 @@ public class LoadBalancerMonitoringService {
         this.meterRegistry = meterRegistry;
     }
 
-    @Scheduled(fixedRate = 60000) // Every minute
+    @Scheduled(fixedRate = 300000) // Every 5 minutes, the same as the CloudWatch period below
     public void collectLoadBalancerMetrics() {
         try {
-            // Get all load balancers
-            DescribeLoadBalancersResponse response = elbClient.describeLoadBalancers();
-
-            for (LoadBalancer lb : response.loadBalancers()) {
+            // Get all load balancers (CLBs are not included; they belong to the older ELB API)
+            for (LoadBalancer lb : elbClient.describeLoadBalancersPaginator().loadBalancers()) {
                 collectMetricsForLoadBalancer(lb);
                 collectTargetHealthMetrics(lb.loadBalancerArn());
             }
@@ -1356,28 +1364,22 @@ public class LoadBalancerMonitoringService {
     private void collectMetricsForLoadBalancer(LoadBalancer lb) {
         String lbName = lb.loadBalancerName();
         LoadBalancerTypeEnum lbType = lb.type();
+        String dimension = lb.loadBalancerArn().split(":loadbalancer/")[1];
 
         try {
-            // Request Count
-            collectCloudWatchMetric("RequestCount", lbName, lbType);
-
-            // Target Response Time
-            collectCloudWatchMetric("TargetResponseTime", lbName, lbType);
-
-            // HTTP Error Codes
             if (lbType == LoadBalancerTypeEnum.APPLICATION) {
-                collectCloudWatchMetric("HTTPCode_Target_2XX_Count", lbName, lbType);
-                collectCloudWatchMetric("HTTPCode_Target_4XX_Count", lbName, lbType);
-                collectCloudWatchMetric("HTTPCode_Target_5XX_Count", lbName, lbType);
-                collectCloudWatchMetric("HTTPCode_ELB_4XX_Count", lbName, lbType);
-                collectCloudWatchMetric("HTTPCode_ELB_5XX_Count", lbName, lbType);
-            }
-
-            // Active Connection Count (for NLB)
-            if (lbType == LoadBalancerTypeEnum.NETWORK) {
-                collectCloudWatchMetric("ActiveFlowCount", lbName, lbType);
-                collectCloudWatchMetric("NewFlowCount", lbName, lbType);
-                collectCloudWatchMetric("ProcessedBytes", lbName, lbType);
+                collectCloudWatchMetric("TargetResponseTime", dimension, lbName, lbType, Statistic.AVERAGE);
+                collectCloudWatchMetric("RequestCount", dimension, lbName, lbType, Statistic.SUM);
+                collectCloudWatchMetric("HTTPCode_Target_2XX_Count", dimension, lbName, lbType, Statistic.SUM);
+                collectCloudWatchMetric("HTTPCode_Target_4XX_Count", dimension, lbName, lbType, Statistic.SUM);
+                collectCloudWatchMetric("HTTPCode_Target_5XX_Count", dimension, lbName, lbType, Statistic.SUM);
+                collectCloudWatchMetric("HTTPCode_ELB_4XX_Count", dimension, lbName, lbType, Statistic.SUM);
+                collectCloudWatchMetric("HTTPCode_ELB_5XX_Count", dimension, lbName, lbType, Statistic.SUM);
+            } else {
+                // NLB and GWLB count flows, not requests
+                collectCloudWatchMetric("ActiveFlowCount", dimension, lbName, lbType, Statistic.AVERAGE);
+                collectCloudWatchMetric("NewFlowCount", dimension, lbName, lbType, Statistic.SUM);
+                collectCloudWatchMetric("ProcessedBytes", dimension, lbName, lbType, Statistic.SUM);
             }
 
         } catch (Exception e) {
@@ -1385,43 +1387,44 @@ public class LoadBalancerMonitoringService {
         }
     }
 
-    private void collectCloudWatchMetric(String metricName, String lbName, LoadBalancerTypeEnum lbType) {
+    private void collectCloudWatchMetric(String metricName, String dimension, String lbName,
+                                         LoadBalancerTypeEnum lbType, Statistic statistic) {
         try {
-            String namespace = getNamespaceForLBType(lbType);
-
             GetMetricStatisticsRequest request = GetMetricStatisticsRequest.builder()
-                .namespace(namespace)
+                .namespace(getNamespaceForLBType(lbType))
                 .metricName(metricName)
                 .dimensions(Dimension.builder()
                     .name("LoadBalancer")
-                    .value(lbName)
+                    .value(dimension)
                     .build())
-                .startTime(Instant.now().minus(Duration.ofMinutes(5)))
+                .startTime(Instant.now().minus(Duration.ofMinutes(10)))
                 .endTime(Instant.now())
                 .period(300) // 5 minutes
-                .statistics(Statistic.AVERAGE, Statistic.SUM, Statistic.MAXIMUM)
+                .statistics(statistic)
                 .build();
 
-            GetMetricStatisticsResponse response = cloudWatchClient.getMetricStatistics(request);
+            // The latest 5-minute datapoint. ELB publishes nothing when there was no traffic
+            double value = cloudWatchClient.getMetricStatistics(request).datapoints().stream()
+                .max(Comparator.comparing(Datapoint::timestamp))
+                .map(dp -> statistic == Statistic.SUM ? dp.sum() : dp.average())
+                .orElse(statistic == Statistic.SUM ? 0.0 : Double.NaN);
 
-            response.datapoints().forEach(datapoint -> {
-                if (datapoint.average() != null) {
-                    Gauge.builder("aws.loadbalancer." + metricName.toLowerCase() + ".average")
-                        .tag("load_balancer", lbName)
-                        .tag("type", lbType.toString())
-                        .register(meterRegistry, () -> datapoint.average());
-                }
-
-                if (datapoint.sum() != null) {
-                    meterRegistry.counter("aws.loadbalancer." + metricName.toLowerCase() + ".total",
-                        "load_balancer", lbName, "type", lbType.toString())
-                        .increment(datapoint.sum());
-                }
-            });
+            String suffix = statistic == Statistic.SUM ? ".sum5m" : ".average";
+            setGauge("aws.loadbalancer." + metricName.toLowerCase() + suffix,
+                Tags.of("load_balancer", lbName, "type", lbType.toString()), value);
 
         } catch (Exception e) {
             log.error("Failed to collect CloudWatch metric {} for LB: {}", metricName, lbName, e);
         }
+    }
+
+    private void setGauge(String name, Tags tags, double value) {
+        Meter.Id id = new Meter.Id(name, tags, null, null, Meter.Type.GAUGE);
+        gaugeValues.computeIfAbsent(id, k -> {
+            AtomicReference<Double> holder = new AtomicReference<>();
+            Gauge.builder(name, holder, AtomicReference::get).tags(tags).register(meterRegistry);
+            return holder;
+        }).set(value);
     }
 
     private void collectTargetHealthMetrics(String loadBalancerArn) {
@@ -1458,22 +1461,18 @@ public class LoadBalancerMonitoringService {
 
             String tgName = targetGroup.targetGroupName();
 
-            // Record target health metrics
-            healthCounts.forEach((state, count) ->
-                Gauge.builder("aws.loadbalancer.target.health")
-                    .tag("target_group", tgName)
-                    .tag("state", state)
-                    .register(meterRegistry, () -> count.doubleValue())
-            );
+            // Record every state, so a state that no target is in any more goes back to 0
+            for (TargetHealthStateEnum state : TargetHealthStateEnum.knownValues()) {
+                setGauge("aws.loadbalancer.target.health",
+                    Tags.of("target_group", tgName, "state", state.toString()),
+                    healthCounts.getOrDefault(state.toString(), 0L));
+            }
 
             // Calculate health percentage
             long totalTargets = response.targetHealthDescriptions().size();
             long healthyTargets = healthCounts.getOrDefault("healthy", 0L);
-            double healthPercentage = totalTargets > 0 ? (double) healthyTargets / totalTargets * 100 : 0;
-
-            Gauge.builder("aws.loadbalancer.target.health_percentage")
-                .tag("target_group", tgName)
-                .register(meterRegistry, () -> healthPercentage);
+            setGauge("aws.loadbalancer.target.health_percentage", Tags.of("target_group", tgName),
+                totalTargets > 0 ? 100.0 * healthyTargets / totalTargets : 0);
 
         } catch (Exception e) {
             log.error("Failed to collect target group health metrics for: {}", targetGroup.targetGroupName(), e);
@@ -1619,7 +1618,7 @@ AWS Load Balancers are essential components for building resilient, scalable, an
 1. **Application Load Balancer (ALB)**: Best for modern web applications requiring advanced HTTP routing and features
 2. **Network Load Balancer (NLB)**: Ideal for ultra-high performance, low latency, and TCP/UDP applications
 3. **Gateway Load Balancer (GWLB)**: Perfect for third-party security appliances and network function virtualization
-4. **Classic Load Balancer (CLB)**: Deprecated, migrate to ALB or NLB for better features and performance
+4. **Classic Load Balancer (CLB)**: Previous generation, migrate to ALB or NLB for better features and performance
 
 ### 📋 Selection Guidelines:
 

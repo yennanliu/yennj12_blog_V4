@@ -31,6 +31,8 @@ While Horizontal Pod Autoscaler (HPA) scales the number of pod replicas, Vertica
 
 ### The Cost of Misconfigured Resources
 
+The figures in this diagram are illustrative; they show the arithmetic, not a measurement.
+
 ```
 OVER-PROVISIONED SCENARIO:
 ┌─────────────────────────────────────────────────────────────┐
@@ -41,17 +43,17 @@ OVER-PROVISIONED SCENARIO:
 │                                                              │
 │  Waste: 1.7 CPU (85%), 3.2GB RAM (80%)                     │
 │  Monthly Cost: $120                                          │
-│  Wasted Cost: $102/month per pod                            │
+│  Wasted Cost: ~$100/month per pod (80-85%)                  │
 │                                                              │
-│  With 100 pods: $10,200/month wasted                        │
+│  With 100 pods: ~$10,000/month wasted                       │
 └─────────────────────────────────────────────────────────────┘
 
 UNDER-PROVISIONED SCENARIO:
 ┌─────────────────────────────────────────────────────────────┐
 │  Pod Resource Configuration                                 │
 │                                                              │
-│  Requested: 0.5 CPU, 512MB RAM                              │
-│  Actual Usage: 0.8 CPU (160%), 1.2GB RAM (240%)            │
+│  Request = limit: 0.5 CPU, 512MB RAM                        │
+│  Demand under load: 0.8 CPU, 1.2GB RAM                      │
 │                                                              │
 │  Problems:                                                   │
 │  • CPU throttling → slow response times                     │
@@ -68,7 +70,7 @@ VPA OPTIMIZED:
 │  Actual Usage: 0.35 CPU (87%), 900MB RAM (90%)             │
 │                                                              │
 │  Result:                                                     │
-│  • 80% cost savings vs over-provisioned                     │
+│  • Requests down 80% (CPU) and 75% (RAM)                    │
 │  • No throttling or OOM issues                              │
 │  • Optimal resource utilization                             │
 └─────────────────────────────────────────────────────────────┘
@@ -78,7 +80,7 @@ VPA OPTIMIZED:
 
 | Metric | Without VPA | With VPA | Impact |
 |--------|-------------|----------|--------|
-| **Resource Waste** | 40-70% (commonly cited, unsourced) | 5-15% (illustrative) | Large reduction, measure your own |
+| **Resource Waste** | Requests set once and never revisited | Requests follow observed usage | Less idle capacity reserved |
 | **OOMKilled Events** | Common | Rare | Better reliability |
 | **CPU Throttling** | Frequent | Minimal | Improved performance |
 | **Manual Tuning Time** | Hours/week | Automated | Operational efficiency |
@@ -115,7 +117,7 @@ VPA OPTIMIZED:
 │  │                   VPA UPDATER                                  │ │
 │  │                                                                 │ │
 │  │  • Checks if pods need resource updates                        │ │
-│  │  • Evicts pods with outdated resource configs                  │ │
+│  │  • Evicts (or resizes in place) pods with outdated configs     │ │
 │  │  • Triggers pod recreation with new resources                  │ │
 │  │  • Respects PodDisruptionBudgets                              │ │
 │  └────────────────┬───────────────────────────────────────────────┘ │
@@ -135,7 +137,7 @@ VPA OPTIMIZED:
 |--------|-----|-----|
 | **Scaling Direction** | Vertical (resources per pod) | Horizontal (number of pods) |
 | **What it Changes** | CPU/memory requests & limits | Replica count |
-| **Pod Disruption** | Yes in `Recreate`/`Auto`; none with `InPlaceOrRecreate` (VPA 1.4+, feature-gated) | No (gradual) |
+| **Pod Disruption** | Eviction in `Recreate`; `InPlaceOrRecreate` tries an in-place resize first | No (gradual) |
 | **Best For** | Right-sizing, cost optimization | Traffic scaling, load handling |
 | **Stateful Apps** | Suitable | Complex |
 | **Response Time** | Minutes (pod restart, or faster in-place) | Seconds to minutes |
@@ -202,24 +204,16 @@ kubectl get pods -n kube-system -l app.kubernetes.io/name=vpa
 
 ### Installation via AWS CDK (EKS Integration)
 
-Add to your CDK stack from Part 3:
+Add to the constructor of the Part 3 stack, after the node group:
 
 ```typescript
-import * as cdk from 'aws-cdk-lib';
-import * as eks from 'aws-cdk-lib/aws-eks';
-import { Construct } from 'constructs';
-
-export class EksVpaStack extends cdk.Stack {
-  constructor(scope: Construct, id: string, cluster: eks.Cluster, props?: cdk.StackProps) {
-    super(scope, id, props);
-
     // Install VPA using Helm
-    const vpa = cluster.addHelmChart('VPA', {
+    this.cluster.addHelmChart('VPA', {
       chart: 'vpa',
       repository: 'https://charts.fairwinds.com/stable',
       namespace: 'kube-system',
       release: 'vpa',
-      version: '4.4.6', // Check for latest version
+      version: '4.12.5', // VPA 1.6.0; check for latest version
 
       values: {
         // Recommender configuration
@@ -230,7 +224,8 @@ export class EksVpaStack extends cdk.Stack {
             'pod-recommendation-min-cpu-millicores': '25', // Minimum CPU recommendation
             'pod-recommendation-min-memory-mb': '100', // Minimum memory recommendation
             'recommendation-margin-fraction': '0.15', // 15% safety margin
-            'storage': 'prometheus', // Optional: Use Prometheus for history
+            // History is kept in VerticalPodAutoscalerCheckpoint objects by default.
+            // 'storage': 'prometheus' also needs 'prometheus-address' and label flags.
           },
           resources: {
             requests: {
@@ -279,9 +274,9 @@ export class EksVpaStack extends cdk.Stack {
           },
         },
 
-        // Metrics Server dependency
-        metrics: {
-          enabled: false, // Assuming already installed
+        // Metrics Server is already installed by the Part 3 stack
+        'metrics-server': {
+          enabled: false,
         },
       },
     });
@@ -291,13 +286,11 @@ export class EksVpaStack extends cdk.Stack {
       value: 'kubectl get pods -n kube-system -l app.kubernetes.io/name=vpa',
       description: 'Command to check VPA pods status',
     });
-  }
-}
 ```
 
 ## Part 2: VPA Update Modes
 
-VPA supports five update modes that control how it applies recommendations (`Off`, `Initial`, `Recreate`, `Auto` — which today behaves like `Recreate` — and `InPlaceOrRecreate`):
+Four update modes control how VPA applies recommendations: `Off`, `Initial`, `Recreate` and `InPlaceOrRecreate`. A fifth value, `Auto`, is deprecated and behaves like `Recreate`; name the mode you want instead.
 
 ### Mode 1: Off (Recommendation Only)
 
@@ -423,7 +416,7 @@ spec:
         cpu: 2
         memory: 4Gi
       controlledResources: ["cpu", "memory"]
-      mode: Auto  # VPA manages both requests and limits
+      mode: Auto  # VPA is active for this container (Off excludes it)
 
 # PodDisruptionBudget to control eviction rate
 ---
@@ -453,9 +446,9 @@ spec:
 
 ### Mode 4: InPlaceOrRecreate (In-Place Resize)
 
-**Status (updated 2026)**: This section originally described in-place updates as a future feature. That is no longer true. Kubernetes in-place pod resize (KEP-1287) reached beta, enabled by default, in 1.33 and has since graduated to GA. VPA exposes it as a separate `InPlaceOrRecreate` update mode, first added as an alpha feature in VPA 1.4 behind a feature gate. Check the VPA release notes for the maturity and feature-gate requirements of the version you run.
+Kubernetes in-place pod resize (KEP-1287) reached beta, enabled by default, in 1.33 and GA in 1.35. VPA exposes it as the `InPlaceOrRecreate` update mode: alpha in VPA 1.4 (behind a feature gate), beta in 1.5, GA in 1.6.
 
-Note that `updateMode: "Auto"` does **not** mean in-place: today it behaves like `Recreate` (evict and recreate the pod).
+`updateMode: "Auto"` does **not** mean in-place: it evicts and recreates the pod.
 
 ```yaml
 apiVersion: autoscaling.k8s.io/v1
@@ -498,7 +491,7 @@ spec:
 
   # Update policy
   updatePolicy:
-    updateMode: "Auto"  # Off, Initial, Recreate, Auto, InPlaceOrRecreate
+    updateMode: "Recreate"  # Off, Initial, Recreate, InPlaceOrRecreate
 
   # Resource policy (constraints and rules)
   resourcePolicy:
@@ -512,8 +505,8 @@ spec:
         memory: 4Gi
       controlledResources: ["cpu", "memory"]  # What VPA should manage
 
-      # Resource scaling mode
-      mode: Auto  # Auto (manage requests & limits) or Off
+      # Whether VPA is active for this container. Limits are governed by controlledValues.
+      mode: Auto  # Auto or Off
 ```
 
 ### Advanced VPA Configuration
@@ -567,9 +560,10 @@ spec:
       controlledResources: ["cpu", "memory"]
       mode: Auto
 
-  # Recommender configuration
-  recommenders:
-  - name: custom-recommender  # Use custom recommender if deployed
+  # Omit `recommenders` to use the default one. Name a custom recommender only if it is
+  # actually deployed; otherwise this VPA never receives a recommendation.
+  # recommenders:
+  # - name: custom-recommender
 ```
 
 ### Resource Policy Options Explained
@@ -639,21 +633,24 @@ resources:
 
 ### The Challenge
 
-**VPA and HPA can conflict** when both try to manage the same workload:
+**VPA and HPA conflict when both act on the same resource**, because an HPA computes utilization as usage divided by the *request*, and VPA changes the request:
 
 ```
-Conflict Scenario:
+Conflict scenario: HPA targets 70% CPU, VPA controls CPU
 ┌────────────────────────────────────────────────────────────┐
-│  Time: 10:00 - High CPU usage detected                    │
-│                                                             │
-│  HPA: "CPU is high, scale from 3 to 6 pods"               │
-│  VPA: "CPU is high, increase CPU requests from 100m to 200m"│
-│                                                             │
-│  Result: Both scale simultaneously                         │
-│  • HPA adds 3 pods with old 100m requests                 │
-│  • VPA tries to recreate all 6 pods with 200m requests    │
-│  • Cascading pod restarts                                  │
-│  • Service disruption                                      │
+│  Load rises: each pod uses 90m of a 100m request (90%)     │
+│       ↓                                                    │
+│  HPA: 90% > 70%, so scale out from 3 to 4 pods             │
+│  VPA: usage is close to the request, so raise it to 200m   │
+│       ↓                                                    │
+│  Pods are evicted and come back with a 200m request        │
+│  270m of load over 4 pods is 68m each, now 34% utilization │
+│       ↓                                                    │
+│  HPA: 34% < 70%, so scale in to 2 pods                     │
+│       ↓                                                    │
+│  Usage per pod rises again, VPA raises the request again   │
+│                                                            │
+│  Result: fewer, ever larger pods, with evictions each time │
 └────────────────────────────────────────────────────────────┘
 ```
 
@@ -661,7 +658,7 @@ Conflict Scenario:
 
 #### Strategy 1: VPA for CPU, HPA for Custom Metrics
 
-**Recommendation:** Most common and safest approach
+Keep the two controllers on different signals:
 
 ```yaml
 # VPA configuration
@@ -716,7 +713,7 @@ spec:
         type: AverageValue
         averageValue: "1000"
 
-  # Or use memory (since VPA manages CPU)
+  # Memory is safe too, because this VPA leaves the memory request alone
   - type: Resource
     resource:
       name: memory
@@ -837,10 +834,11 @@ spec:
 |----------|------------|--------|----------------|
 | **Off** | CPU | ✅ Safe | VPA provides insights, HPA scales |
 | **Initial** | Custom (requests/sec) | ✅ Safe | VPA right-sizes on scale events |
-| **Initial** | Memory | ✅ Safe | Different resources managed |
-| **Recreate** | CPU | ⚠️ Risky | Can cause thrashing |
+| **Initial** | CPU | ❌ Conflict | New pods get a different request, which shifts utilization |
+| **Initial** | Memory | ✅ Safe | Only with `controlledResources: ["cpu"]` |
+| **Recreate** | CPU | ❌ Conflict | The feedback loop shown above |
 | **Recreate** | Custom | ✅ Safe | VPA updates resources, HPA scales on different metric |
-| **Recreate** | Memory | ⚠️ Moderate | Monitor closely |
+| **Recreate** | Memory | ✅ Safe | Only with `controlledResources: ["cpu"]` |
 
 ## Part 5: Production VPA Examples
 
@@ -916,6 +914,8 @@ spec:
 
 ### Example 2: Stateful Database
 
+Only the resource settings are shown; replication, credentials and probes are omitted.
+
 ```yaml
 apiVersion: apps/v1
 kind: StatefulSet
@@ -978,8 +978,8 @@ spec:
         cpu: 1
         memory: 2Gi
       maxAllowed:
-        cpu: 8
-        memory: 32Gi
+        cpu: 4           # Not above the limit: a request larger than its limit is invalid
+        memory: 16Gi
       controlledResources: ["cpu", "memory"]
       controlledValues: RequestsOnly  # Keep original limits
 
@@ -1040,7 +1040,7 @@ spec:
     name: cache-service
 
   updatePolicy:
-    updateMode: "Recreate"
+    updateMode: "Initial"  # An eviction would empty the cache
 
   resourcePolicy:
     containerPolicies:
@@ -1067,7 +1067,7 @@ spec:
     name: api-service
 
   updatePolicy:
-    updateMode: "Initial"  # Apply on HPA scale events
+    updateMode: "Initial"  # Apply on scale events; its HPA must use request rate, not CPU/memory
 
   resourcePolicy:
     containerPolicies:
@@ -1152,6 +1152,8 @@ chmod +x analyze-vpa.sh
 ./analyze-vpa.sh
 ```
 
+The script compares the first container only. For pods with sidecars, match on container name: the two lists are not guaranteed to be in the same order.
+
 **Phase 3: Implementation (Week 3)**
 
 ```bash
@@ -1159,7 +1161,7 @@ chmod +x analyze-vpa.sh
 # Start with non-critical services
 
 # 1. Test environment first
-kubectl patch deployment my-app -n production -p '{
+kubectl patch deployment my-app -n staging -p '{
   "spec": {
     "template": {
       "spec": {
@@ -1180,108 +1182,110 @@ kubectl patch deployment my-app -n production -p '{
 }'
 
 # 2. Monitor for issues
-kubectl top pods -n production -l app=my-app --watch
+watch kubectl top pods -n staging -l app=my-app
 
 # 3. If stable, proceed with production
 ```
 
 ### Strategy 2: Cluster-Wide Optimization
 
-```yaml
-# Create VPA for all deployments using a script
-apiVersion: v1
-kind: ConfigMap
+```bash
+#!/bin/bash
+# create-vpas.sh: one recommendation-only VPA per Deployment
+NAMESPACES="production staging development"
+
+for ns in $NAMESPACES; do
+  for deployment in $(kubectl get deployments -n "$ns" -o name); do
+    deployment_name=$(basename "$deployment")
+
+    cat <<EOF | kubectl apply -f -
+apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
 metadata:
-  name: vpa-automation
-  namespace: kube-system
-data:
-  create-vpas.sh: |
-    #!/bin/bash
-
-    # Create VPA for all deployments in specific namespaces
-    NAMESPACES="production staging development"
-
-    for ns in $NAMESPACES; do
-      for deployment in $(kubectl get deployments -n $ns -o name); do
-        deployment_name=$(basename $deployment)
-
-        cat <<EOF | kubectl apply -f -
-    apiVersion: autoscaling.k8s.io/v1
-    kind: VerticalPodAutoscaler
-    metadata:
-      name: ${deployment_name}-vpa
-      namespace: $ns
-      labels:
-        managed-by: vpa-automation
-    spec:
-      targetRef:
-        apiVersion: apps/v1
-        kind: Deployment
-        name: ${deployment_name}
-      updatePolicy:
-        updateMode: "Initial"  # Safe default
-      resourcePolicy:
-        containerPolicies:
-        - containerName: '*'
-          minAllowed:
-            cpu: 50m
-            memory: 64Mi
-          maxAllowed:
-            cpu: 4
-            memory: 8Gi
-    EOF
-      done
-    done
-
-    echo "VPA objects created for all deployments"
-
----
-# CronJob to run automation weekly
-apiVersion: batch/v1
-kind: CronJob
-metadata:
-  name: vpa-optimizer
-  namespace: kube-system
+  name: ${deployment_name}-vpa
+  namespace: $ns
+  labels:
+    managed-by: vpa-automation
 spec:
-  schedule: "0 2 * * 0"  # Every Sunday at 2 AM
-  jobTemplate:
-    spec:
-      template:
-        spec:
-          serviceAccountName: vpa-automation
-          containers:
-          - name: optimizer
-            image: bitnami/kubectl:latest
-            command:
-            - /bin/bash
-            - -c
-            - |
-              # Generate cost savings report
-              echo "Weekly VPA Optimization Report"
-              echo "=============================="
-
-              total_savings=0
-
-              for ns in production staging; do
-                echo ""
-                echo "Namespace: $ns"
-                echo "---"
-
-                for vpa in $(kubectl get vpa -n $ns -o name); do
-                  deployment=$(kubectl get $vpa -n $ns -o jsonpath='{.spec.targetRef.name}')
-
-                  # Calculate potential savings
-                  # (This is simplified; real calculation would be more complex)
-
-                  echo "  $deployment: Review recommendations"
-                done
-              done
-          restartPolicy: OnFailure
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: ${deployment_name}
+  updatePolicy:
+    updateMode: "Off"  # The only safe default: some of these Deployments have a CPU HPA
+  resourcePolicy:
+    containerPolicies:
+    - containerName: '*'
+      minAllowed:
+        cpu: 50m
+        memory: 64Mi
+      maxAllowed:
+        cpu: 4
+        memory: 8Gi
+EOF
+  done
+done
 ```
 
 ### Strategy 3: Cost Attribution & Showback
 
-> **Metrics caveat:** the `kube_verticalpodautoscaler_*` series were removed from kube-state-metrics in v2.9 (2023); they only exist if you configure KSM's `customResourceState` for `autoscaling.k8s.io/v1 VerticalPodAutoscaler`. The metric `kube_verticalpodautoscaler_spec_resourcepolicy_container_policies_target` used below never existed (the recommendation lives in `..._status_recommendation_containerrecommendations_target`), and VPA metrics carry `target_name`, not `pod`, so the `on(pod, namespace)` joins below return nothing as written. Treat these rules as a sketch.
+kube-state-metrics dropped its built-in VPA metrics in v2.9, so recommendations have to be exported through `customResourceState`. Add this to the kube-prometheus-stack values from Part 4:
+
+```yaml
+kube-state-metrics:
+  rbac:
+    extraRules:
+    - apiGroups: ["autoscaling.k8s.io"]
+      resources: ["verticalpodautoscalers"]
+      verbs: ["list", "watch"]
+  customResourceState:
+    enabled: true
+    config:
+      kind: CustomResourceStateMetrics
+      spec:
+        resources:
+        - groupVersionKind:
+            group: autoscaling.k8s.io
+            version: v1
+            kind: VerticalPodAutoscaler
+          metricNamePrefix: kube
+          labelsFromPath:
+            namespace: [metadata, namespace]
+            verticalpodautoscaler: [metadata, name]
+            target_kind: [spec, targetRef, kind]
+            target_name: [spec, targetRef, name]
+          metrics:
+          - name: verticalpodautoscaler_spec_updatepolicy_updatemode
+            help: Update mode of the VerticalPodAutoscaler
+            each:
+              type: StateSet
+              stateSet:
+                labelName: update_mode
+                path: [spec, updatePolicy, updateMode]
+                list: ["Off", "Initial", "Recreate", "InPlaceOrRecreate", "Auto"]
+          - name: verticalpodautoscaler_status_recommendation_containerrecommendations_target
+            help: Recommended CPU request
+            commonLabels: {resource: cpu, unit: core}
+            each:
+              type: Gauge
+              gauge:
+                path: [status, recommendation, containerRecommendations]
+                labelsFromPath:
+                  container: [containerName]
+                valueFrom: [target, cpu]
+          - name: verticalpodautoscaler_status_recommendation_containerrecommendations_target
+            help: Recommended memory request
+            commonLabels: {resource: memory, unit: byte}
+            each:
+              type: Gauge
+              gauge:
+                path: [status, recommendation, containerRecommendations]
+                labelsFromPath:
+                  container: [containerName]
+                valueFrom: [target, memory]
+```
+
+These series name the *target* (`target_name`), not the pod. To compare them with per-pod requests, the rules below join through `namespace_workload_pod:kube_pod_owner:relabel`, a recording rule that ships with kube-prometheus-stack and maps each pod to its workload. The unit prices are assumptions; replace them with your own.
 
 ```yaml
 # Prometheus rules for cost tracking
@@ -1290,6 +1294,8 @@ kind: PrometheusRule
 metadata:
   name: resource-cost-tracking
   namespace: monitoring
+  labels:
+    release: prometheus  # Must match Prometheus release name
 spec:
   groups:
   - name: resource-costs
@@ -1318,15 +1324,44 @@ spec:
       expr: |
         namespace:cpu_cost:sum + namespace:memory_cost:sum
 
-    # VPA optimization potential
-    - record: namespace:vpa_savings_potential:sum
+    # CPU request vs VPA target, per container. Above 1 = over-requested.
+    - record: namespace_workload_pod_container:vpa_cpu_request_ratio
       expr: |
-        sum(
+        (
           kube_pod_container_resource_requests{resource="cpu"}
-          - on(pod, namespace) group_left()
-          kube_verticalpodautoscaler_spec_resourcepolicy_container_policies_target{resource="cpu"}
-        ) by (namespace)
-        * 0.04  # CPU price
+          * on(namespace, pod) group_left(workload)
+            max by (namespace, pod, workload) (
+              namespace_workload_pod:kube_pod_owner:relabel{workload_type="deployment"}
+            )
+        )
+        / on(namespace, workload, container) group_left()
+        max by (namespace, workload, container) (
+          label_replace(
+            kube_verticalpodautoscaler_status_recommendation_containerrecommendations_target{resource="cpu", target_kind="Deployment"},
+            "workload", "$1", "target_name", "(.+)"
+          )
+        )
+
+    # Hourly saving if every CPU request were moved to the VPA target.
+    # Negative where VPA wants more CPU than is requested today.
+    - record: namespace:vpa_cpu_savings_potential:sum
+      expr: |
+        sum by (namespace) (
+          (
+            kube_pod_container_resource_requests{resource="cpu"}
+            * on(namespace, pod) group_left(workload)
+              max by (namespace, pod, workload) (
+                namespace_workload_pod:kube_pod_owner:relabel{workload_type="deployment"}
+              )
+          )
+          - on(namespace, workload, container) group_left()
+          max by (namespace, workload, container) (
+            label_replace(
+              kube_verticalpodautoscaler_status_recommendation_containerrecommendations_target{resource="cpu", target_kind="Deployment"},
+              "workload", "$1", "target_name", "(.+)"
+            )
+          )
+        ) * 0.04  # CPU price per core-hour
 
 ---
 # Grafana dashboard for cost tracking (ConfigMap)
@@ -1340,29 +1375,37 @@ metadata:
 data:
   cost-dashboard.json: |
     {
-      "dashboard": {
-        "title": "Kubernetes Cost & VPA Savings",
-        "panels": [
-          {
-            "title": "Monthly Cost by Namespace",
-            "targets": [
-              {
-                "expr": "namespace:total_cost:sum * 730",
-                "legendFormat": "{{ namespace }}"
-              }
-            ]
-          },
-          {
-            "title": "VPA Potential Savings",
-            "targets": [
-              {
-                "expr": "namespace:vpa_savings_potential:sum * 730",
-                "legendFormat": "{{ namespace }}"
-              }
-            ]
-          }
-        ]
-      }
+      "title": "Kubernetes Cost & VPA Savings",
+      "uid": "k8s-cost-vpa",
+      "schemaVersion": 39,
+      "panels": [
+        {
+          "id": 1,
+          "title": "Monthly Cost by Namespace",
+          "type": "timeseries",
+          "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "namespace:total_cost:sum * 730",
+              "legendFormat": "{{ namespace }}"
+            }
+          ]
+        },
+        {
+          "id": 2,
+          "title": "VPA Potential CPU Savings (monthly)",
+          "type": "timeseries",
+          "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "namespace:vpa_cpu_savings_potential:sum * 730",
+              "legendFormat": "{{ namespace }}"
+            }
+          ]
+        }
+      ]
     }
 ```
 
@@ -1370,30 +1413,17 @@ data:
 
 ### VPA Metrics
 
-> **Metrics caveat:** the alert rules below reference `kube_verticalpodautoscaler_*` series, which kube-state-metrics dropped in v2.9 — they need a `customResourceState` config (see Strategy 3 above), and they join on `target_name`, not `pod`.
+The health alerts use Deployment status, so they need no extra scraping. The other two rely on the `customResourceState` config and recording rule from Strategy 3. To scrape the components' own metrics (such as `vpa_updater_*`), set `recommender.podMonitor.enabled` and `updater.podMonitor.enabled` in the Helm chart.
 
 ```yaml
-# ServiceMonitor for VPA components
-apiVersion: monitoring.coreos.com/v1
-kind: ServiceMonitor
-metadata:
-  name: vpa-metrics
-  namespace: kube-system
-spec:
-  selector:
-    matchLabels:
-      app: vpa
-  endpoints:
-  - port: metrics
-    interval: 30s
-
----
 # PrometheusRule for VPA alerts
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
   name: vpa-alerts
   namespace: monitoring
+  labels:
+    release: prometheus  # Must match Prometheus release name
 spec:
   groups:
   - name: vpa-health
@@ -1402,7 +1432,7 @@ spec:
 
     # VPA recommender not running
     - alert: VPARecommenderDown
-      expr: up{job="vpa-recommender"} == 0
+      expr: kube_deployment_status_replicas_available{namespace="kube-system", deployment="vpa-recommender"} == 0
       for: 5m
       labels:
         severity: critical
@@ -1412,7 +1442,7 @@ spec:
 
     # VPA updater not running
     - alert: VPAUpdaterDown
-      expr: up{job="vpa-updater"} == 0
+      expr: kube_deployment_status_replicas_available{namespace="kube-system", deployment="vpa-updater"} == 0
       for: 5m
       labels:
         severity: critical
@@ -1423,29 +1453,33 @@ spec:
     # Large discrepancy between current and recommended
     - alert: VPARecommendationMismatch
       expr: |
-        (
-          kube_pod_container_resource_requests{resource="cpu"}
-          /
-          kube_verticalpodautoscaler_status_recommendation_containerrecommendations_target{resource="cpu"}
-        ) > 2 or
-        (
-          kube_pod_container_resource_requests{resource="cpu"}
-          /
-          kube_verticalpodautoscaler_status_recommendation_containerrecommendations_target{resource="cpu"}
-        ) < 0.5
+        namespace_workload_pod_container:vpa_cpu_request_ratio > 2
+        or
+        namespace_workload_pod_container:vpa_cpu_request_ratio < 0.5
       for: 1h
       labels:
         severity: warning
       annotations:
         summary: "Pod resources deviate significantly from VPA recommendation"
-        description: "Pod {{ $labels.pod }} in {{ $labels.namespace }} has resource requests 2x different from VPA target"
+        description: "Pod {{ $labels.pod }} in {{ $labels.namespace }} requests {{ $value }}x the CPU that VPA recommends"
 
     # OOMKilled pods that VPA should have prevented
     - alert: OOMKilledDespiteVPA
       expr: |
-        increase(kube_pod_container_status_terminated_reason{reason="OOMKilled"}[1h]) > 0
-        and on(pod, namespace)
-        kube_verticalpodautoscaler_spec_updatepolicy_updatemode{update_mode!="Off"} == 1
+        (
+          increase(kube_pod_container_status_restarts_total[1h]) > 0
+          and on(namespace, pod, container)
+          kube_pod_container_status_last_terminated_reason{reason="OOMKilled"} == 1
+        )
+        * on(namespace, pod) group_left(workload)
+          max by (namespace, pod, workload) (
+            namespace_workload_pod:kube_pod_owner:relabel{workload_type="deployment"}
+          )
+        and on(namespace, workload)
+        label_replace(
+          kube_verticalpodautoscaler_spec_updatepolicy_updatemode{update_mode!="Off"} == 1,
+          "workload", "$1", "target_name", "(.+)"
+        )
       labels:
         severity: warning
       annotations:
@@ -1468,44 +1502,41 @@ metadata:
 data:
   vpa-overview.json: |
     {
-      "dashboard": {
-        "title": "VPA Overview",
-        "panels": [
-          {
-            "title": "VPA Recommendations vs Actual",
-            "type": "graph",
-            "targets": [
-              {
-                "expr": "kube_pod_container_resource_requests{resource='cpu'}",
-                "legendFormat": "Actual - {{ pod }}"
-              },
-              {
-                "expr": "kube_verticalpodautoscaler_status_recommendation_containerrecommendations_target{resource='cpu'}",
-                "legendFormat": "VPA Target - {{ target_name }}"
-              }
-            ]
-          },
-          {
-            "title": "VPA Update Events",
-            "type": "table",
-            "targets": [
-              {
-                "expr": "changes(kube_pod_container_resource_requests[1h])",
-                "format": "table"
-              }
-            ]
-          },
-          {
-            "title": "Cost Savings from VPA",
-            "type": "stat",
-            "targets": [
-              {
-                "expr": "sum(namespace:vpa_savings_potential:sum) * 730"
-              }
-            ]
-          }
-        ]
-      }
+      "title": "VPA Overview",
+      "uid": "vpa-overview",
+      "schemaVersion": 39,
+      "panels": [
+        {
+          "id": 1,
+          "title": "CPU Requests vs VPA Recommendation",
+          "type": "timeseries",
+          "gridPos": {"h": 8, "w": 24, "x": 0, "y": 0},
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "kube_pod_container_resource_requests{resource='cpu'}",
+              "legendFormat": "Request - {{ pod }}"
+            },
+            {
+              "refId": "B",
+              "expr": "kube_verticalpodautoscaler_status_recommendation_containerrecommendations_target{resource='cpu'}",
+              "legendFormat": "VPA Target - {{ target_name }}/{{ container }}"
+            }
+          ]
+        },
+        {
+          "id": 2,
+          "title": "Potential Monthly CPU Savings",
+          "type": "stat",
+          "gridPos": {"h": 8, "w": 24, "x": 0, "y": 8},
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum(namespace:vpa_cpu_savings_potential:sum) * 730"
+            }
+          ]
+        }
+      ]
     }
 EOF
 ```
@@ -1541,10 +1572,11 @@ kubectl get --raw /apis/metrics.k8s.io/v1beta1/pods
 # 1. Ensure Metrics Server is installed
 kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
 
-# 2. Wait for sufficient data collection (minimum 24 hours)
+# 2. Wait a few minutes for the first recommendation. It is based on little data at
+#    that point; let it cover at least one full traffic cycle before you act on it
 
-# 3. Verify pod has resource requests defined
-kubectl get deployment my-app -o yaml | grep -A 5 resources
+# 3. Verify that targetRef names an existing workload with running pods
+kubectl get vpa my-app-vpa -o jsonpath='{.spec.targetRef}'
 
 # 4. Restart VPA recommender
 kubectl rollout restart deployment/vpa-recommender -n kube-system
@@ -1560,7 +1592,7 @@ kubectl rollout restart deployment/vpa-recommender -n kube-system
 **Diagnosis:**
 ```bash
 # Check pod restart events
-kubectl get events --field-selector reason=Evicted -n production
+kubectl get events --field-selector reason=EvictedByVPA -n production
 
 # View VPA updater logs
 kubectl logs -n kube-system deployment/vpa-updater
@@ -1578,22 +1610,25 @@ metadata:
   name: my-app-pdb
 spec:
   minAvailable: 2  # Ensure minimum availability
+  selector:
+    matchLabels:
+      app: my-app
 
 ---
-# 2. Change VPA update mode
+# 2. Use a less disruptive update mode
 apiVersion: autoscaling.k8s.io/v1
 kind: VerticalPodAutoscaler
 metadata:
   name: my-app-vpa
 spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: my-app
   updatePolicy:
-    updateMode: "Initial"  # Less disruptive
-
----
-# 3. Increase minReplicas
-spec:
-  updatePolicy:
-    minReplicas: 3  # Don't update if less than 3 replicas
+    updateMode: "Initial"
+    # If you keep Recreate, raise the bar instead:
+    # minReplicas: 3  # Don't evict when fewer than 3 replicas are running
 ```
 
 #### Issue 3: VPA and HPA Conflict
@@ -1609,14 +1644,14 @@ spec:
 kubectl get vpa,hpa -n production
 
 # View scaling events
-kubectl get events --sort-by='.lastTimestamp' | grep -E 'Scaled|Evicted'
+kubectl get events --sort-by='.lastTimestamp' | grep -E 'SuccessfulRescale|EvictedByVPA'
 
 # Check if both manage same resources
-kubectl describe vpa my-app-vpa | grep controlledResources
-kubectl describe hpa my-app-hpa | grep metrics
+kubectl get vpa my-app-vpa -o jsonpath='{.spec.resourcePolicy}'
+kubectl get hpa my-app-hpa -o jsonpath='{.spec.metrics}'
 ```
 
-**Solutions:**
+**Solutions** (only the fields that change):
 ```yaml
 # Option 1: VPA for CPU, HPA for custom metrics
 apiVersion: autoscaling.k8s.io/v1
@@ -1720,10 +1755,10 @@ kubectl apply -f vpa-recreate-mode-prod.yaml
 
 ### VPA Value Proposition
 
-1. **Cost Optimization**: commonly cited 40-70% reduction in wasted resources (unsourced; measure your own baseline)
+1. **Cost Optimization**: requests that match usage; the saving depends on how over-provisioned you are today
 2. **Performance**: Right-sized pods perform better
 3. **Automation**: Reduces manual resource tuning effort
-4. **Reliability**: Prevents OOMKilled events
+4. **Reliability**: Fewer OOMKills caused by requests and limits set too low
 
 ### When to Use VPA
 
@@ -1767,28 +1802,6 @@ Vertical Pod Autoscaler is a powerful tool for resource optimization in Kubernet
 2. **Cost Reduction**: Eliminate over-provisioning waste
 3. **Performance Improvement**: Prevent throttling and OOMKills
 4. **Operational Efficiency**: Reduce manual tuning effort
-
-### Implementation Roadmap
-
-**Month 1: Foundation**
-- Install VPA components
-- Deploy in "Off" mode cluster-wide
-- Collect baseline recommendations
-
-**Month 2: Testing**
-- Enable "Initial" mode in test environment
-- Validate recommendations
-- Establish monitoring
-
-**Month 3: Production**
-- Gradual rollout to production
-- Start with non-critical services
-- Expand based on success
-
-**Month 4: Optimization**
-- Fine-tune min/max bounds
-- Combine with HPA where appropriate
-- Measure cost savings
 
 ### Next Steps
 
