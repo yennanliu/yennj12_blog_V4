@@ -11,7 +11,7 @@ readTime: "29 min"
 series: ["docker-complete-guide"]
 ---
 
-> 本文的指令與版本以 2025-10 為準；Docker 每季都有變動，請以官方文件為主。
+> 本文的指令與版本於 2026-12 以 Docker Engine 29 查核；Docker 每季都有變動，請以官方文件為主。
 
 ## 🎯 前言
 
@@ -23,7 +23,7 @@ series: ["docker-complete-guide"]
 - Docker Compose 完整應用
 - 網路進階配置
 - 安全性強化
-- 效能調優
+- 效能調校
 - 生產環境部署策略
 
 ## 📝 Dockerfile 深度解析
@@ -32,8 +32,8 @@ series: ["docker-complete-guide"]
 
 | 指令 | 作用 | 層級影響 | 範例 |
 |------|------|----------|------|
-| **FROM** | 指定基礎映像 | 是 | `FROM node:18-alpine` |
-| **LABEL** | 添加元資料 | 否 | `LABEL version="1.0"` |
+| **FROM** | 指定基礎映像 | 是 | `FROM node:22-alpine` |
+| **LABEL** | 新增元資料 | 否 | `LABEL version="1.0"` |
 | **RUN** | 執行指令 | 是 | `RUN npm install` |
 | **CMD** | 容器啟動指令 | 否 | `CMD ["npm", "start"]` |
 | **ENTRYPOINT** | 容器進入點 | 否 | `ENTRYPOINT ["python"]` |
@@ -48,7 +48,7 @@ series: ["docker-complete-guide"]
 | **HEALTHCHECK** | 健康檢查 | 否 | `HEALTHCHECK CMD curl -f http://localhost/` |
 | **ONBUILD** | 觸發器指令 | 否 | `ONBUILD COPY . /app` |
 | **SHELL** | 設定 Shell | 否 | `SHELL ["/bin/bash", "-c"]` |
-| **STOPSIGNAL** | 停止信號 | 否 | `STOPSIGNAL SIGTERM` |
+| **STOPSIGNAL** | 停止訊號 | 否 | `STOPSIGNAL SIGTERM` |
 
 ### Dockerfile 最佳實踐
 
@@ -59,37 +59,37 @@ series: ["docker-complete-guide"]
 FROM ubuntu:latest
 
 # ✅ 推薦：使用 Alpine 基礎映像
-FROM node:18-alpine
+FROM node:22-alpine
 
 # ✅ 推薦：使用 Distroless（最小化）
-FROM gcr.io/distroless/nodejs18-debian11
+FROM gcr.io/distroless/nodejs22-debian12
 
 # ✅ 推薦：指定確切版本
-FROM python:3.11.5-slim-bookworm
+FROM python:3.12.8-slim-bookworm
 ```
 
-**映像大小對照：**
+**映像大小對照**（linux/amd64 的壓縮後下載大小，2026-12 由各 registry 的 manifest 加總各層而得；解壓後會更大）：
 
-| 基礎映像 | 大小 | 適用場景 |
-|----------|------|----------|
-| `ubuntu:latest` | ~77 MB | 完整功能需求 |
-| `node:18` | ~900 MB | 開發環境 |
-| `node:18-slim` | ~170 MB | 較小生產映像 |
-| `node:18-alpine` | ~110 MB | 最小化生產映像 |
-| `distroless` | ~50 MB | 安全性要求高 |
+| 基礎映像 | 下載大小 | 適用場景 |
+|----------|----------|----------|
+| `ubuntu:24.04` | 約 30 MB | 需要完整發行版工具 |
+| `node:22` | 約 409 MB | 開發環境 |
+| `node:22-slim` | 約 80 MB | 較小生產映像（glibc） |
+| `node:22-alpine` | 約 62 MB | 較小生產映像（musl） |
+| `distroless/nodejs22-debian12` | 約 53 MB | 沒有 shell 與套件管理器，攻擊面最小 |
 
 #### 2. 層級優化技巧
 
 ```dockerfile
-# ❌ 不推薦：每個 RUN 創建一層
-FROM ubuntu:20.04
+# ❌ 不推薦：每個 RUN 建立一層
+FROM ubuntu:22.04
 RUN apt-get update
 RUN apt-get install -y python3
-RUN apt-get install -y pip
-RUN pip install flask
+RUN apt-get install -y python3-pip
+RUN pip3 install flask
 
 # ✅ 推薦：合併 RUN 指令
-FROM ubuntu:20.04
+FROM ubuntu:22.04
 RUN apt-get update && \
     apt-get install -y \
         python3 \
@@ -97,9 +97,11 @@ RUN apt-get update && \
     pip3 install flask && \
     rm -rf /var/lib/apt/lists/*
 
-# ✅ 更好：使用 heredoc（Docker 23.0+）
-FROM ubuntu:20.04
+# ✅ 更好讀：使用 heredoc（Docker 23.0+）
+# 要加 set -e，否則只有最後一行的結果會決定建立成敗
+FROM ubuntu:22.04
 RUN <<EOF
+set -e
 apt-get update
 apt-get install -y python3 python3-pip
 pip3 install flask
@@ -111,23 +113,21 @@ EOF
 
 ```dockerfile
 # ❌ 不推薦：先複製所有檔案
-FROM node:18-alpine
+FROM node:22-alpine
 WORKDIR /app
 COPY . .
 RUN npm install
 
-# ✅ 推薦：先複製依賴檔案，利用快取
-FROM node:18-alpine
+# ✅ 推薦：先複製相依套件清單，利用快取
+FROM node:22-alpine
 WORKDIR /app
 
-# 先複製依賴定義檔案
+# 先複製相依套件定義檔案
 COPY package*.json ./
-RUN npm ci --only=production
+RUN npm ci
 
-# 再複製程式碼
+# 再複製程式碼（只改程式碼時，上面的 npm ci 會直接用快取）
 COPY . .
-
-# 建立時快取 node_modules
 RUN npm run build
 ```
 
@@ -158,7 +158,7 @@ graph TB
 .gitignore
 .svn
 
-# 依賴目錄
+# 相依套件目錄
 node_modules
 bower_components
 __pycache__
@@ -221,14 +221,14 @@ secrets.yml
 
 ```dockerfile
 # 使用官方 Node.js 18 Alpine 映像
-FROM node:18-alpine AS base
+FROM node:22-alpine AS base
 
-# 添加元資料
+# 新增元資料
 LABEL maintainer="devops@example.com" \
       version="1.0.0" \
       description="Node.js Application"
 
-# 安裝 dumb-init（正確處理信號）
+# 安裝 dumb-init（正確處理訊號）
 RUN apk add --no-cache dumb-init
 
 # 設定工作目錄
@@ -238,24 +238,24 @@ WORKDIR /app
 ENV NODE_ENV=production \
     PORT=3000
 
-# ===== 依賴階段 =====
+# ===== 相依套件階段 =====
 FROM base AS dependencies
 
-# 複製依賴定義檔案
+# 複製相依套件定義檔案
 COPY package*.json ./
 
-# 安裝生產依賴
-RUN npm ci --only=production && \
+# 安裝正式環境套件
+RUN npm ci --omit=dev && \
     npm cache clean --force
 
 # ===== 建立階段 =====
 FROM base AS build
 
-# 複製依賴定義檔案
+# 複製相依套件定義檔案
 COPY package*.json ./
 
-# 安裝所有依賴（包含開發依賴）
-RUN npm ci && \
+# 安裝所有相依套件；base 已設 NODE_ENV=production，不加 --include=dev 會略過開發用套件
+RUN npm ci --include=dev && \
     npm cache clean --force
 
 # 複製原始碼
@@ -267,11 +267,11 @@ RUN npm run build
 # ===== 生產階段 =====
 FROM base AS production
 
-# 創建非 root 使用者
+# 建立非 root 使用者
 RUN addgroup -g 1001 -S nodejs && \
-    adduser -S nodejs -u 1001
+    adduser -S nodejs -u 1001 -G nodejs
 
-# 從依賴階段複製 node_modules
+# 從相依套件階段複製 node_modules
 COPY --from=dependencies --chown=nodejs:nodejs /app/node_modules ./node_modules
 
 # 從建立階段複製建立產物
@@ -286,7 +286,7 @@ EXPOSE 3000
 
 # 健康檢查
 HEALTHCHECK --interval=30s --timeout=3s --start-period=40s --retries=3 \
-    CMD node healthcheck.js || exit 1
+    CMD node -e "fetch('http://127.0.0.1:3000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
 # 使用 dumb-init 啟動應用
 ENTRYPOINT ["dumb-init", "--"]
@@ -297,39 +297,39 @@ CMD ["node", "dist/server.js"]
 
 ```dockerfile
 # ===== 建立階段 =====
-FROM python:3.11-slim AS builder
+FROM python:3.12-slim AS builder
 
 # 設定工作目錄
 WORKDIR /app
 
-# 安裝建立依賴
+# 安裝建置用套件
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         gcc \
         python3-dev && \
     rm -rf /var/lib/apt/lists/*
 
-# 複製依賴檔案
+# 複製相依套件清單（需包含 flask 與 gunicorn）
 COPY requirements.txt .
 
-# 安裝 Python 依賴到虛擬環境
+# 安裝 Python 套件到虛擬環境
 RUN python -m venv /opt/venv && \
     /opt/venv/bin/pip install --no-cache-dir -r requirements.txt
 
 # ===== 生產階段 =====
-FROM python:3.11-slim
+FROM python:3.12-slim
 
 # 設定標籤
 LABEL maintainer="devops@example.com"
 
-# 安裝運行時依賴
+# 安裝執行期套件
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         curl && \
     rm -rf /var/lib/apt/lists/* && \
     rm -rf /tmp/* /var/tmp/*
 
-# 創建應用使用者
+# 建立應用使用者
 RUN useradd -m -u 1000 -s /bin/bash appuser
 
 # 設定工作目錄
@@ -342,8 +342,7 @@ COPY --from=builder /opt/venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    FLASK_APP=app.py \
-    FLASK_ENV=production
+    FLASK_APP=app.py
 
 # 複製應用程式碼
 COPY --chown=appuser:appuser . .
@@ -385,7 +384,7 @@ graph LR
 
 | 項目 | 單階段建立 | 多階段建立 |
 |------|------------|------------|
-| **映像大小** | 1-2 GB | 100-300 MB |
+| **映像大小** | 大（含完整工具鏈） | 小（只含執行所需檔案） |
 | **建立工具** | 包含 | 不包含 |
 | **安全性** | 低（包含編譯器） | 高（只有執行檔） |
 | **建立時間** | 較快 | 稍慢（但可快取） |
@@ -395,7 +394,7 @@ graph LR
 
 ```dockerfile
 # ===== 建立階段 =====
-FROM golang:1.21-alpine AS builder
+FROM golang:1.26-alpine AS builder
 
 # 安裝建立工具
 RUN apk add --no-cache git ca-certificates tzdata
@@ -406,15 +405,15 @@ WORKDIR /build
 # 複製 go mod 檔案
 COPY go.mod go.sum ./
 
-# 下載依賴
+# 下載相依套件
 RUN go mod download && \
     go mod verify
 
 # 複製原始碼
 COPY . .
 
-# 建立應用
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+# 建立應用（不寫死 GOARCH，否則在 ARM 主機上會得到無法執行的映像）
+RUN CGO_ENABLED=0 GOOS=linux go build \
     -ldflags='-w -s -extldflags "-static"' \
     -a \
     -o /app/server \
@@ -441,30 +440,27 @@ USER 65534:65534
 ENTRYPOINT ["/server"]
 ```
 
-**映像大小對照：**
-- 單階段建立：~800 MB
-- 多階段建立：~10 MB
-- 減少：**98.75%**
+最終映像只有執行檔、CA 憑證與時區資料，不含 Go 工具鏈。用 `docker images` 比較 `--target builder` 與最終映像，就能看到自己專案的實際差距。
 
 ### Java Spring Boot 多階段範例
 
 ```dockerfile
 # ===== 建立階段 =====
-FROM maven:3.9-eclipse-temurin-17 AS build
+FROM maven:3.9-eclipse-temurin-21 AS build
 
 WORKDIR /build
 
-# 複製 pom.xml 並下載依賴（快取優化）
+# 複製 pom.xml 並下載相依套件（快取優化）
 COPY pom.xml .
 RUN mvn dependency:go-offline -B
 
-# 複製原始碼並建立
+# 複製原始碼並建立（分層指令需 Spring Boot 3.3+）
 COPY src ./src
 RUN mvn clean package -DskipTests && \
-    java -Djarmode=layertools -jar target/*.jar extract
+    java -Djarmode=tools -jar target/*.jar extract --layers --launcher --destination extracted
 
 # ===== 生產階段 =====
-FROM eclipse-temurin:17-jre-alpine
+FROM eclipse-temurin:21-jre-alpine
 
 # 設定標籤
 LABEL maintainer="devops@example.com"
@@ -472,20 +468,17 @@ LABEL maintainer="devops@example.com"
 # 安裝工具
 RUN apk add --no-cache curl
 
-# 創建應用使用者
+# 建立應用使用者
 RUN addgroup -g 1000 spring && \
     adduser -D -u 1000 -G spring spring
 
 WORKDIR /app
 
 # 從建立階段複製分層
-COPY --from=build /build/dependencies/ ./
-COPY --from=build /build/spring-boot-loader/ ./
-COPY --from=build /build/snapshot-dependencies/ ./
-COPY --from=build /build/application/ ./
-
-# 設定擁有者
-RUN chown -R spring:spring /app
+COPY --from=build --chown=spring:spring /build/extracted/dependencies/ ./
+COPY --from=build --chown=spring:spring /build/extracted/spring-boot-loader/ ./
+COPY --from=build --chown=spring:spring /build/extracted/snapshot-dependencies/ ./
+COPY --from=build --chown=spring:spring /build/extracted/application/ ./
 
 USER spring
 
@@ -496,7 +489,7 @@ HEALTHCHECK --interval=30s --timeout=3s --retries=3 \
     CMD curl -f http://localhost:8080/actuator/health || exit 1
 
 # 啟動應用
-ENTRYPOINT ["java", "org.springframework.boot.loader.JarLauncher"]
+ENTRYPOINT ["java", "org.springframework.boot.loader.launch.JarLauncher"]
 ```
 
 ## 🎭 Docker Compose 深入應用
@@ -511,7 +504,7 @@ services:       # 服務定義
     ports:      # 埠映射
     volumes:    # 資料卷掛載
     environment: # 環境變數
-    depends_on: # 依賴關係
+    depends_on: # 相依關係
     networks:   # 網路配置
     deploy:     # 部署配置
     healthcheck: # 健康檢查
@@ -519,7 +512,7 @@ services:       # 服務定義
 volumes:        # 資料卷定義
 networks:       # 網路定義
 configs:        # 配置定義
-secrets:        # 密鑰定義
+secrets:        # 金鑰定義
 ```
 
 ### 完整的生產級 Compose 範例
@@ -547,7 +540,7 @@ services:
     depends_on:
       - web
     healthcheck:
-      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost/health"]
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1/health"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -570,33 +563,27 @@ services:
     image: myapp:${VERSION:-latest}
     container_name: web-app
     restart: unless-stopped
-    ports:
-      - "3000:3000"
+    # 不發佈埠：外部流量一律經過 nginx
     environment:
       - NODE_ENV=production
       - PORT=3000
       - DATABASE_URL=postgres://postgres:${DB_PASSWORD}@postgres:5432/myapp
-      - REDIS_URL=redis://redis:6379
+      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379
       - LOG_LEVEL=${LOG_LEVEL:-info}
-    env_file:
-      - .env
+      - JWT_SECRET=${JWT_SECRET}
     volumes:
       - app-logs:/app/logs
       - app-uploads:/app/uploads
     networks:
       - frontend
       - backend
+      - monitoring
     depends_on:
       postgres:
         condition: service_healthy
       redis:
-        condition: service_started
-    healthcheck:
-      test: ["CMD", "node", "healthcheck.js"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 60s
+        condition: service_healthy
+    # healthcheck 沿用 Dockerfile 的 HEALTHCHECK
     deploy:
       resources:
         limits:
@@ -613,11 +600,10 @@ services:
 
   # PostgreSQL 資料庫
   postgres:
-    image: postgres:15-alpine
+    image: postgres:${POSTGRES_VERSION:-15}-alpine
     container_name: postgres-db
     restart: unless-stopped
-    ports:
-      - "5432:5432"
+    # 不發佈埠：只有 backend 網路內的服務能連線
     environment:
       - POSTGRES_USER=postgres
       - POSTGRES_PASSWORD=${DB_PASSWORD}
@@ -654,19 +640,19 @@ services:
     image: redis:7-alpine
     container_name: redis-cache
     restart: unless-stopped
-    ports:
-      - "6379:6379"
+    environment:
+      - REDISCLI_AUTH=${REDIS_PASSWORD}  # 供健康檢查的 redis-cli 使用
     volumes:
       - redis-data:/data
       - ./redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
     networks:
       - backend
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 3s
       retries: 5
-    command: redis-server /usr/local/etc/redis/redis.conf
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf", "--requirepass", "${REDIS_PASSWORD}"]
     deploy:
       resources:
         limits:
@@ -679,13 +665,13 @@ services:
       dockerfile: Dockerfile
       target: production
     image: myapp:${VERSION:-latest}
-    container_name: app-worker
+    # 不能設 container_name：有多個副本時名稱會衝突
     restart: unless-stopped
     environment:
       - NODE_ENV=production
       - WORKER_MODE=true
       - DATABASE_URL=postgres://postgres:${DB_PASSWORD}@postgres:5432/myapp
-      - REDIS_URL=redis://redis:6379
+      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379
     volumes:
       - app-logs:/app/logs
     networks:
@@ -693,7 +679,9 @@ services:
     depends_on:
       - postgres
       - redis
-    command: ["node", "worker.js"]
+    command: ["node", "dist/worker.js"]
+    healthcheck:
+      disable: true  # worker 不提供 HTTP，停用映像內建的檢查
     deploy:
       replicas: 2
       resources:
@@ -707,7 +695,7 @@ services:
     container_name: prometheus
     restart: unless-stopped
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"  # 沒有登入機制，只綁本機
     volumes:
       - ./monitoring/prometheus:/etc/prometheus:ro
       - prometheus-data:/prometheus
@@ -724,7 +712,7 @@ services:
     container_name: grafana
     restart: unless-stopped
     ports:
-      - "3001:3000"
+      - "127.0.0.1:3001:3000"
     environment:
       - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD}
       - GF_USERS_ALLOW_SIGN_UP=false
@@ -739,11 +727,6 @@ services:
 # ========== 資料卷定義 ==========
 volumes:
   postgres-data:
-    driver: local
-    driver_opts:
-      type: none
-      o: bind
-      device: ./data/postgres
   redis-data:
   app-logs:
   app-uploads:
@@ -771,7 +754,7 @@ networks:
 
 ### Compose 環境變數管理
 
-**.env 檔案範例：**
+**.env 檔案範例**（不要提交到版本控制；密碼請改成隨機值，且避開會破壞連線 URL 的 `@`、`:`、`/`）：
 
 ```bash
 # 應用版本
@@ -779,19 +762,19 @@ VERSION=1.0.0
 BUILD_DATE=2023-12-01
 
 # 資料庫設定
-DB_PASSWORD=your_secure_password_here
+DB_PASSWORD=change_me_db
 POSTGRES_VERSION=15
 
 # Redis 設定
-REDIS_PASSWORD=your_redis_password
+REDIS_PASSWORD=change_me_redis
 
 # 應用設定
 NODE_ENV=production
 LOG_LEVEL=info
-JWT_SECRET=your_jwt_secret
+JWT_SECRET=change_me_jwt
 
 # Grafana 設定
-GRAFANA_PASSWORD=admin_password
+GRAFANA_PASSWORD=change_me_grafana
 
 # 其他設定
 TZ=Asia/Taipei
@@ -800,20 +783,20 @@ TZ=Asia/Taipei
 ### Compose 實用指令
 
 ```bash
-# 啟動所有服務（背景運行）
+# 啟動所有服務（背景執行）
 docker compose up -d
 
 # 查看服務狀態
 docker compose ps
 
-# 查看日誌（實時）
+# 查看日誌（即時）
 docker compose logs -f
 
 # 查看特定服務日誌
 docker compose logs -f web
 
 # 進入服務容器
-docker compose exec web bash
+docker compose exec web sh  # Alpine 映像沒有 bash
 
 # 擴展服務
 docker compose up -d --scale worker=3
@@ -821,7 +804,7 @@ docker compose up -d --scale worker=3
 # 重新建立並啟動
 docker compose up -d --build
 
-# 停止並刪除所有資源
+# 停止並刪除容器與網路（保留資料卷）
 docker compose down
 
 # 停止並刪除（包含資料卷）
@@ -840,7 +823,7 @@ docker compose pull
 docker compose restart web
 
 # 查看資源使用
-docker compose top
+docker compose stats
 ```
 
 ## 🔐 容器安全性最佳實踐
@@ -851,8 +834,8 @@ docker compose top
 |------|----------|----------|
 | **基礎映像** | 使用最小化映像 | Alpine, Distroless |
 | **漏洞掃描** | 定期掃描映像 | `docker scout cves`, Trivy |
-| **非 root 使用者** | 不使用 root 運行 | USER 指令 |
-| **密鑰管理** | 不在映像中存儲密鑰 | Docker Secrets, 環境變數 |
+| **非 root 使用者** | 不使用 root 執行 | USER 指令 |
+| **金鑰管理** | 不在映像中儲存金鑰 | Docker Secrets |
 | **網路隔離** | 最小權限網路 | 自訂網路, 防火牆規則 |
 | **資源限制** | 限制CPU和記憶體 | deploy.resources |
 | **唯讀檔案系統** | 盡可能使用唯讀 | --read-only |
@@ -865,18 +848,10 @@ docker compose top
 FROM nginx:alpine
 COPY app /usr/share/nginx/html
 
-# ✅ 推薦：創建並使用非 root 使用者
-FROM nginx:alpine
-
-# 創建使用者和群組
-RUN addgroup -g 1001 -S appgroup && \
-    adduser -S appuser -u 1001 -G appgroup
-
-# 設定檔案權限
-COPY --chown=appuser:appgroup app /app
-
-# 切換使用者
-USER appuser
+# ✅ 推薦：改用預設就以非 root 執行的映像
+# （官方 nginx 映像直接加 USER 會因為寫不進 /var/cache/nginx 而無法啟動）
+FROM nginxinc/nginx-unprivileged:alpine
+COPY app /usr/share/nginx/html
 
 # 使用非特權埠
 EXPOSE 8080
@@ -885,66 +860,59 @@ EXPOSE 8080
 ### 2. 最小化映像攻擊面
 
 ```dockerfile
-# 使用最小化基礎映像
-FROM gcr.io/distroless/nodejs18-debian11
+# 做法一：使用最小化基礎映像
+FROM gcr.io/distroless/nodejs22-debian12
 
-# 或使用 Alpine
-FROM node:18-alpine
-
-# 移除不必要的套件
-RUN apk del apk-tools && \
-    rm -rf /var/cache/apk/*
-
-# 唯讀檔案系統
-# docker run --read-only --tmpfs /tmp myapp
+# 做法二：使用 Alpine，並在裝完所有套件後移除套件管理器
+FROM node:22-alpine
+RUN apk del --no-network apk-tools
 ```
 
-### 3. 密鑰管理
+執行時再搭配唯讀檔案系統：`docker run --read-only --tmpfs /tmp myapp`。
+
+### 3. 金鑰管理
 
 ```bash
-# 使用 Docker Secrets（Swarm 模式）
-echo "my_secret_password" | docker secret create db_password -
+# Swarm 模式：先建立 secret（從檔案讀取，避免密碼留在 shell 歷史）
+docker secret create db_password ./secrets/db_password.txt
+```
 
-# 在 Compose 中使用
+```yaml
 services:
   app:
     image: myapp
     secrets:
-      - db_password
+      - db_password  # 在容器內讀取 /run/secrets/db_password
+
 secrets:
   db_password:
-    external: true
-
-# 在應用中讀取
-# cat /run/secrets/db_password
+    external: true  # Swarm：docker stack deploy 使用上面建立的 secret
+    # 不用 Swarm 時（docker compose up）改成：
+    # file: ./secrets/db_password.txt
 ```
 
 ### 4. 映像掃描
-
-> 注意：`docker scan`（Snyk）已於 Docker Desktop 4.17（2023）移除，由 Docker Scout 取代；下方 Clair 範例使用的 `--link` 是舊版容器連結機制，現行做法是把兩個容器放在同一個使用者自訂網路並以容器名互相解析。
 
 ```bash
 # 使用 Docker Scout（取代已移除的 docker scan）
 docker scout cves myapp:latest
 
-# 使用 Trivy
+# 使用 Trivy：把映像匯出成檔案再掃描，就不必把 docker.sock 交給掃描器
+# （掛載 docker.sock 等於給容器主機的 root 權限）
+docker save -o myapp.tar myapp:latest
 docker run --rm \
-  -v /var/run/docker.sock:/var/run/docker.sock \
-  aquasec/trivy:latest \
-  image myapp:latest
-
-# 使用 Clair
-docker run -p 6060:6060 -d --name clair-db postgres:latest
-docker run -p 6061:6061 --link clair-db:postgres -d quay.io/coreos/clair:latest
+  -v "$PWD":/work:ro \
+  aquasec/trivy:0.69.3 \
+  image --input /work/myapp.tar
 ```
 
-### 5. 容器運行時安全
+### 5. 容器執行階段安全
 
 ```bash
 # 限制容器能力
 docker run --cap-drop=ALL --cap-add=NET_BIND_SERVICE myapp
 
-# 使用安全選項
+# 使用安全選項（apparmor 選項只適用於啟用 AppArmor 的 Linux 主機）
 docker run \
   --security-opt=no-new-privileges:true \
   --security-opt=apparmor=docker-default \
@@ -973,53 +941,53 @@ graph TB
     A --> E[清理快取與臨時檔案]
     A --> F[使用 .dockerignore]
 
-    B --> B1[Alpine: ~5-10MB<br/>Distroless: ~20-50MB]
-    C --> C1[只保留執行時檔案<br/>減少 80-95%]
+    B --> B1[Alpine、slim<br/>Distroless]
+    C --> C1[只保留執行時檔案]
     D --> D1[減少層數<br/>優化快取]
-    E --> E1[減少 10-30%]
+    E --> E1[需與安裝指令<br/>放在同一個 RUN]
     F --> F1[加快建立速度<br/>減少內容]
 
     style A fill:#4ecdc4
 ```
 
-**優化前後對照：**
-
-| 項目 | 優化前 | 優化後 | 改善 |
-|------|--------|--------|------|
-| **映像大小** | 1.5 GB | 150 MB | 90% |
-| **建立時間** | 10 分鐘 | 2 分鐘 | 80% |
-| **層數** | 25 層 | 8 層 | 68% |
-| **啟動時間** | 30 秒 | 3 秒 | 90% |
-
 ### 建立優化技巧
 
 ```dockerfile
-# 1. 使用 BuildKit（Docker Engine 23.0 起已是預設建置器，無須再設定）
-# 舊版 Docker 才需要：export DOCKER_BUILDKIT=1
+# BuildKit 自 Docker Engine 23.0 起已是預設建置器，無須再設定
+# 以下是三個各自獨立的片段
 
-# 2. 使用快取掛載（BuildKit）
-FROM golang:1.21-alpine
+# 1. 使用快取掛載
+FROM golang:1.26-alpine
+WORKDIR /src
+COPY . .
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    go build -o app
+    go build -o /app .
 
-# 3. 使用秘密掛載
+# 2. 使用秘密掛載：docker build --secret id=npmrc,src=$HOME/.npmrc .
+FROM node:22-alpine
+WORKDIR /app
+COPY package*.json ./
 RUN --mount=type=secret,id=npmrc,target=/root/.npmrc \
-    npm install
+    npm ci
 
-# 4. 並行化建立步驟
-FROM base AS deps-stage1
-RUN npm install package1
+# 3. 並行化建立步驟：互不依賴的階段會同時執行
+FROM node:22-alpine AS frontend
+WORKDIR /src
+COPY frontend/ ./
+RUN npm ci && npm run build
 
-FROM base AS deps-stage2
-RUN npm install package2
+FROM golang:1.26-alpine AS backend
+WORKDIR /src
+COPY backend/ ./
+RUN CGO_ENABLED=0 go build -o /server .
 
-FROM base AS final
-COPY --from=deps-stage1 /app/node_modules ./
-COPY --from=deps-stage2 /app/node_modules ./
+FROM alpine:3.22
+COPY --from=frontend /src/dist /public
+COPY --from=backend /server /server
 ```
 
-### 容器運行時優化
+### 容器執行階段優化
 
 ```yaml
 # docker-compose.yml 效能配置
@@ -1034,12 +1002,9 @@ services:
         reservations:
           cpus: '1.0'
           memory: 1G
-    # 使用主機網路（效能最佳）
+    # 主機網路（省去 NAT，但失去網路隔離；不能與 networks 同時設定）
     network_mode: "host"
-    # 或使用自訂網路
-    networks:
-      - app-network
-    # IPC 模式
+    # IPC 模式：允許其他容器共用此容器的 IPC 命名空間
     ipc: "shareable"
     # 日誌配置
     logging:
@@ -1056,10 +1021,10 @@ services:
 # 1. 使用主機網路（最佳效能）
 docker run --network host myapp
 
-# 2. 自訂 MTU
+# 2. 自訂 MTU（只有整條路徑都支援 jumbo frame 時才設 9000）
 docker network create --opt com.docker.network.driver.mtu=9000 mynetwork
 
-# 3. 禁用 iptables（內部網路）
+# 3. 內部網路：不提供對外連線（隔離用途，不是效能優化）
 docker network create --internal mynetwork
 
 # 4. 使用 overlay 網路（Swarm）
@@ -1072,7 +1037,7 @@ docker network create --driver overlay --attachable mynetwork
 
 ```mermaid
 graph TB
-    subgraph "負載均衡層"
+    subgraph "負載平衡層"
         LB[Load Balancer<br/>Nginx/HAProxy]
     end
 
@@ -1115,7 +1080,7 @@ graph TB
     PROM --> REDIS
 
     GRAF --> PROM
-    ALERT --> PROM
+    PROM --> ALERT
 
     style LB fill:#4ecdc4
     style DB fill:#ff6b6b
@@ -1124,13 +1089,14 @@ graph TB
 
 ### 高可用性配置
 
-> 注意：下例的 `deploy.replicas` / `update_config` / `placement` 只有 Docker Swarm（`docker stack deploy`）會處理，`docker compose up` 會忽略它們；而 `POSTGRES_REPLICATION_MODE` / `POSTGRES_MASTER_HOST` 是 `bitnami/postgresql` 映像的環境變數，官方 `postgres:15` 映像完全不認得，照抄會得到兩個互不相干的獨立資料庫而不是主從複製。
+**應用服務（Docker Swarm）**：下例以 `docker stack deploy -c docker-stack.yml myapp` 部署。`docker compose up` 會採用 `replicas`，但忽略 `update_config`、`rollback_config` 與 `placement`。
 
 ```yaml
+# docker-stack.yml
 services:
   # 應用服務（多實例）
   app:
-    image: myapp:${VERSION}
+    image: registry.example.com/myapp:${VERSION}
     deploy:
       replicas: 3
       update_config:
@@ -1151,38 +1117,66 @@ services:
           - node.role == worker
         preferences:
           - spread: node.labels.zone
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 60s
+    # healthcheck 沿用映像內的 HEALTHCHECK
+```
 
-  # 資料庫（主從複製）
+**資料庫（PostgreSQL 主從複製）**：官方 `postgres` 映像沒有「開啟複製」的環境變數，要自己建立複製帳號，再讓從庫以 `pg_basebackup` 取得初始資料。
+
+```bash
+#!/bin/bash
+# init-replication.sh：只在主庫資料目錄為空時執行一次（先在主機上 chmod +x，否則主庫會啟動失敗）
+set -e
+psql -v ON_ERROR_STOP=1 -v pw="$REPLICATION_PASSWORD" --username "$POSTGRES_USER" <<'SQL'
+CREATE ROLE replicator WITH REPLICATION LOGIN PASSWORD :'pw';
+SQL
+echo "host replication replicator all scram-sha-256" >> "$PGDATA/pg_hba.conf"
+```
+
+```yaml
+# docker-compose.yml
+services:
   postgres-primary:
-    image: postgres:15
+    image: postgres:17
     environment:
-      - POSTGRES_REPLICATION_MODE=master
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?}
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:?}
     volumes:
       - postgres-primary-data:/var/lib/postgresql/data
-    deploy:
-      placement:
-        constraints:
-          - node.labels.database == primary
+      - ./init-replication.sh:/docker-entrypoint-initdb.d/init-replication.sh:ro
+    healthcheck:
+      # 指定 -h：初始化期間的暫時伺服器只聽 Unix socket，不會被誤判為就緒
+      test: ["CMD-SHELL", "pg_isready -U postgres -h 127.0.0.1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   postgres-replica:
-    image: postgres:15
+    image: postgres:17
+    user: postgres
     environment:
-      - POSTGRES_REPLICATION_MODE=slave
-      - POSTGRES_MASTER_HOST=postgres-primary
+      PGPASSWORD: ${REPLICATION_PASSWORD:?}
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
     volumes:
       - postgres-replica-data:/var/lib/postgresql/data
-    deploy:
-      replicas: 2
-      placement:
-        constraints:
-          - node.labels.database == replica
+    command:
+      - bash
+      - -c
+      - |
+        if [ ! -s "$$PGDATA/PG_VERSION" ]; then
+          # -R 會寫入 standby.signal 與連線設定，啟動後即為唯讀從庫
+          pg_basebackup -h postgres-primary -U replicator -D "$$PGDATA" -X stream -R
+        fi
+        chmod 700 "$$PGDATA"
+        exec postgres
+
+volumes:
+  postgres-primary-data:
+  postgres-replica-data:
 ```
+
+這只提供資料副本與讀取分流，**主庫故障時不會自動切換**；需要自動容錯移轉時，請用 Patroni 之類的工具或託管資料庫，並把主從放在不同主機。
 
 ### 滾動更新策略
 
@@ -1195,7 +1189,7 @@ docker service update \
   --update-failure-action rollback \
   myapp
 
-# 使用 Compose
+# 使用 Compose（會先停舊容器再起新容器，有短暫中斷，不是滾動更新）
 docker compose up -d --no-deps --build app
 
 # 藍綠部署
@@ -1225,7 +1219,7 @@ services:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.retention.time=30d'
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
 
   # 應用暴露 metrics
   app:
@@ -1234,7 +1228,8 @@ services:
       - METRICS_ENABLED=true
     ports:
       - "3000:3000"
-      - "9100:9100"  # Metrics 埠
+    expose:
+      - "9100"  # Metrics 埠：Prometheus 走容器網路抓取，不必發佈到主機
 
   # Node Exporter
   node-exporter:
@@ -1246,18 +1241,19 @@ services:
     command:
       - '--path.procfs=/host/proc'
       - '--path.sysfs=/host/sys'
+      - '--path.rootfs=/rootfs'
       - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
 
-  # cAdvisor（容器監控）
+  # cAdvisor（容器監控；/var/run 內含 docker.sock，不要對外公開這個服務）
   cadvisor:
-    image: gcr.io/cadvisor/cadvisor:latest
+    image: ghcr.io/google/cadvisor:latest
     volumes:
       - /:/rootfs:ro
       - /var/run:/var/run:ro
       - /sys:/sys:ro
       - /var/lib/docker/:/var/lib/docker:ro
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
 ```
 
 ## 🎯 CI/CD 整合實踐
@@ -1279,7 +1275,7 @@ variables:
 # 測試階段
 test:
   stage: test
-  image: node:18-alpine
+  image: node:22-alpine
   script:
     - npm ci
     - npm run test
@@ -1294,11 +1290,11 @@ test:
 # 建立映像
 build:
   stage: build
-  image: docker:24
+  image: docker:29
   services:
-    - docker:24-dind
+    - docker:29-dind
   before_script:
-    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
   script:
     - docker build --pull -t $IMAGE_NAME .
     - docker tag $IMAGE_NAME ${CI_REGISTRY_IMAGE}:latest
@@ -1309,17 +1305,17 @@ build:
     - develop
 
 # 部署到開發環境
-# 注意：docker/compose:latest 是已停止維護的 Compose V1 映像，實務上請改用內含 compose plugin 的 docker:cli 映像
+# SSH_KNOWN_HOSTS 是事先用 ssh-keyscan 取得並核對過的主機金鑰，存成 CI 變數
 deploy-dev:
   stage: deploy
-  image: docker/compose:latest
+  image: alpine:3.22
   before_script:
     - apk add --no-cache openssh-client
     - eval $(ssh-agent -s)
     - echo "$SSH_PRIVATE_KEY" | tr -d '\r' | ssh-add -
     - mkdir -p ~/.ssh
     - chmod 700 ~/.ssh
-    - ssh-keyscan $DEV_SERVER_IP >> ~/.ssh/known_hosts
+    - echo "$SSH_KNOWN_HOSTS" >> ~/.ssh/known_hosts
   script:
     - ssh $DEV_USER@$DEV_SERVER_IP "
         cd /app &&
@@ -1335,11 +1331,14 @@ deploy-dev:
 # 部署到生產環境
 deploy-prod:
   stage: deploy
-  image: docker/compose:latest
+  image: alpine:3.22
   before_script:
     - apk add --no-cache openssh-client
     - eval $(ssh-agent -s)
     - echo "$SSH_PRIVATE_KEY" | tr -d '\r' | ssh-add -
+    - mkdir -p ~/.ssh
+    - chmod 700 ~/.ssh
+    - echo "$SSH_KNOWN_HOSTS" >> ~/.ssh/known_hosts
   script:
     - ssh $PROD_USER@$PROD_SERVER_IP "
         cd /app &&
@@ -1363,6 +1362,7 @@ name: Docker Build and Push
 on:
   push:
     branches: [main, develop]
+    tags: ['v*']  # semver 標籤需要
   pull_request:
     branches: [main]
 
@@ -1374,12 +1374,12 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
 
       - name: Setup Node.js
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v4
         with:
-          node-version: '18'
+          node-version: '22'
           cache: 'npm'
 
       - name: Install dependencies
@@ -1399,13 +1399,14 @@ jobs:
       packages: write
 
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v2
+        uses: docker/setup-buildx-action@v3
 
       - name: Log in to Container Registry
-        uses: docker/login-action@v2
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -1413,7 +1414,7 @@ jobs:
 
       - name: Extract metadata
         id: meta
-        uses: docker/metadata-action@v4
+        uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
@@ -1421,13 +1422,14 @@ jobs:
             type=ref,event=pr
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha
 
       - name: Build and push
-        uses: docker/build-push-action@v4
+        uses: docker/build-push-action@v6
         with:
           context: .
-          push: true
+          push: ${{ github.event_name != 'pull_request' }}  # PR 只驗證能否建立
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
@@ -1440,7 +1442,7 @@ jobs:
 
     steps:
       - name: Deploy to production
-        uses: appleboy/ssh-action@master
+        uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.PROD_HOST }}
           username: ${{ secrets.PROD_USER }}
@@ -1449,31 +1451,10 @@ jobs:
             cd /app
             docker compose pull
             docker compose up -d --no-deps app
-            docker system prune -f
+            docker image prune -f
 ```
 
 ## 📊 總結與最佳實踐清單
-
-### 核心知識回顧
-
-本系列文章涵蓋了 Docker 從入門到實戰的完整內容：
-
-**第一篇：基礎概念**
-- Docker 架構與核心元件
-- 容器 vs 虛擬機
-- 安裝與配置
-
-**第二篇：指令操作**
-- 容器生命週期管理
-- 映像操作技巧
-- 網路與儲存配置
-
-**第三篇：進階實踐**（本篇）
-- Dockerfile 優化
-- 多階段建立
-- Docker Compose 編排
-- 安全性與效能
-- 生產環境部署
 
 ### Docker 最佳實踐檢查清單
 
@@ -1482,7 +1463,7 @@ jobs:
 - [ ] 使用 .dockerignore 排除不必要的檔案
 - [ ] 利用建立快取優化建立速度
 - [ ] 使用 Bind Mount 實現程式碼熱重載
-- [ ] 為映像添加明確的標籤版本
+- [ ] 為映像新增明確的標籤版本
 - [ ] 使用 Docker Compose 管理多容器應用
 
 #### 🏗️ 映像建立
@@ -1491,16 +1472,16 @@ jobs:
 - [ ] 使用多階段建立減少映像大小
 - [ ] 合併 RUN 指令減少層數
 - [ ] 在每個 RUN 末尾清理快取和臨時檔案
-- [ ] 先複製依賴檔案，再複製原始碼（快取優化）
-- [ ] 使用非 root 使用者運行容器
-- [ ] 添加健康檢查（HEALTHCHECK）
-- [ ] 使用 LABEL 添加元資料
+- [ ] 先複製相依套件清單，再複製原始碼（快取優化）
+- [ ] 使用非 root 使用者執行容器
+- [ ] 新增健康檢查（HEALTHCHECK）
+- [ ] 使用 LABEL 新增元資料
 
 #### 🔐 安全性
 
 - [ ] 定期掃描映像漏洞
-- [ ] 不在映像中存儲敏感資訊
-- [ ] 使用 Docker Secrets 管理密鑰
+- [ ] 不在映像中儲存敏感資訊
+- [ ] 使用 Docker Secrets 管理金鑰
 - [ ] 限制容器能力（--cap-drop）
 - [ ] 使用唯讀檔案系統
 - [ ] 設定資源限制（CPU、記憶體）
@@ -1520,7 +1501,7 @@ jobs:
 - [ ] 使用 Volume 而非 Bind Mount 持久化資料
 - [ ] 為 Volume 使用有意義的命名
 - [ ] 定期備份重要資料
-- [ ] 避免在容器內存儲狀態
+- [ ] 避免在容器內儲存狀態
 - [ ] 使用外部儲存服務（S3, NFS）
 
 #### 🚀 生產部署
@@ -1565,7 +1546,7 @@ jobs:
 **進階學習**
 - Docker 認證考試（DCA）
 - Kubernetes（容器編排）
-- Docker Swarm（集群管理）
+- Docker Swarm（叢集管理）
 - Helm（Kubernetes 套件管理）
 
 **社群與工具**
@@ -1573,22 +1554,3 @@ jobs:
 - GitHub Docker 範例專案
 - Play with Docker（線上實驗環境）
 - Portainer（容器管理 UI）
-
-## 🎉 結語
-
-Docker 容器技術已經成為現代軟體開發和部署的標準工具。透過本系列三篇文章的學習，您已經掌握了：
-
-1. **基礎知識**：理解容器化的概念和 Docker 架構
-2. **實務操作**：熟練使用 Docker CLI 管理容器和映像
-3. **進階技能**：掌握 Dockerfile 優化、Compose 編排和生產部署
-
-### 下一步建議
-
-- **實踐專案**：將現有專案容器化
-- **學習編排**：深入學習 Kubernetes 或 Docker Swarm
-- **持續優化**：關注效能和安全性
-- **社群參與**：貢獻開源專案，分享經驗
-
-Docker 的學習是一個持續的過程，隨著實踐經驗的累積，您將能夠構建更高效、更安全、更可靠的容器化應用。
-
-祝您在容器化技術的道路上不斷進步！🚀

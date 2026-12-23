@@ -11,11 +11,11 @@ readTime: "30 min"
 series: ["kubernetes-complete-guide"]
 ---
 
-> 本文的指令與版本以 2025-10 為準；Kubernetes 每季都有變動，請以官方文件為主。
+> 本文的指令與版本於 2026-12 查核；Kubernetes 每季都有變動，請以官方文件為主。
 
 ## 🎯 前言
 
-經過前兩篇的學習，我們已經掌握了 Kubernetes 的基礎概念與核心資源操作。本文將深入探討進階功能與生產環境實踐，幫助你構建企業級的容器平台。
+經過前兩篇的學習，我們已經掌握了 Kubernetes 的基礎概念與核心資源操作。本文將深入探討進階功能與生產環境實踐，幫助你建置企業級的容器平台。
 
 **本文重點：**
 - 自動擴展（HPA/VPA/CA）
@@ -71,13 +71,13 @@ spec:
   # 擴展行為
   behavior:
     scaleDown:
-      stabilizationWindowSeconds: 300  # 縮容穩定視窗
+      stabilizationWindowSeconds: 300  # 縮減穩定視窗
       policies:
       - type: Percent
-        value: 50  # 每次最多縮容 50%
+        value: 50  # 每次最多縮減 50%
         periodSeconds: 60
       - type: Pods
-        value: 2   # 每次最多縮容 2 個 Pod
+        value: 2   # 每次最多縮減 2 個 Pod
         periodSeconds: 60
       selectPolicy: Min  # 選擇最小值
 
@@ -85,10 +85,10 @@ spec:
       stabilizationWindowSeconds: 0
       policies:
       - type: Percent
-        value: 100  # 每次最多擴容 100%
+        value: 100  # 每次最多擴展 100%
         periodSeconds: 30
       - type: Pods
-        value: 4    # 每次最多擴容 4 個 Pod
+        value: 4    # 每次最多擴展 4 個 Pod
         periodSeconds: 30
       selectPolicy: Max  # 選擇最大值
 
@@ -110,7 +110,7 @@ spec:
         type: Utilization
         averageUtilization: 80  # 目標記憶體使用率 80%
 
-  # 自訂指標（Prometheus）
+  # 自訂指標：需先安裝 custom.metrics.k8s.io 的 adapter（如 Prometheus Adapter、KEDA）
   - type: Pods
     pods:
       metric:
@@ -119,7 +119,7 @@ spec:
         type: AverageValue
         averageValue: "1000"
 
-  # 外部指標
+  # 外部指標：同樣需要 external.metrics.k8s.io 的 adapter
   - type: External
     external:
       metric:
@@ -132,13 +132,15 @@ spec:
         averageValue: "30"
 ```
 
+HPA 依 `requests` 計算使用率，因此目標 Deployment 必須設定 `resources.requests`，叢集也要安裝 metrics-server。更完整的實作見 [Kubernetes Autoscaling 系列](/posts/kubernetes-autoscaling-complete-guide-part1-horizontal-pod-autoscaler/)。
+
 ### HPA 操作指令
 
 ```bash
-# 創建 HPA（簡單版）
-kubectl autoscale deployment nginx --min=2 --max=10 --cpu-percent=70
+# 建立 HPA（簡單版）
+kubectl autoscale deployment nginx --min=2 --max=10 --cpu=70%  # kubectl 1.34 之前用 --cpu-percent=70
 
-# 創建 HPA（YAML）
+# 建立 HPA（YAML）
 kubectl apply -f hpa.yaml
 
 # 查看 HPA
@@ -149,7 +151,7 @@ kubectl describe hpa nginx-hpa
 kubectl get hpa --watch
 
 # 手動測試（產生負載）
-kubectl run -it --rm load-generator --image=busybox -- /bin/sh
+kubectl run -it --rm load-generator --restart=Never --image=busybox -- /bin/sh
 while true; do wget -q -O- http://nginx-service; done
 
 # 刪除 HPA
@@ -157,6 +159,8 @@ kubectl delete hpa nginx-hpa
 ```
 
 ### VPA (Vertical Pod Autoscaler)
+
+VPA 不是 Kubernetes 內建元件，要另外安裝。不要讓 VPA 與依 CPU／記憶體擴展的 HPA 同時調整同一個 Deployment，兩者會互相拉扯；下例的對象與前面的 HPA 相同，所以設為 `Off`，只取得建議值。
 
 ```yaml
 apiVersion: autoscaling.k8s.io/v1
@@ -171,7 +175,7 @@ spec:
 
   # 更新策略
   updatePolicy:
-    updateMode: "Auto"  # Auto, Recreate, Initial, Off
+    updateMode: "Off"  # Off, Initial, Recreate, InPlaceOrRecreate
 
   # 資源策略
   resourcePolicy:
@@ -191,14 +195,16 @@ spec:
 | 模式 | 說明 | 行為 |
 |------|------|------|
 | **Off** | 僅提供建議 | 不自動調整 |
-| **Initial** | 創建時設定 | 只在創建時應用 |
+| **Initial** | 建立時設定 | 只在建立時應用 |
 | **Recreate** | 重建 Pod | 刪除並重建 Pod |
-| **Auto** | 自動調整 | 目前等同 Recreate（驅逐重建） |
-| **InPlaceOrRecreate** | 就地更新優先 | VPA 1.4+ 配合 K8s 1.33+ in-place resize；不行才重建 |
+| **InPlaceOrRecreate** | 就地更新優先 | 需 K8s 1.33+ 的 in-place resize；無法就地調整才重建 |
+| **Auto** | 已棄用 | 等同 Recreate（驅逐重建） |
 
-> 註：`Auto` 從未真正「就地更新」，它一直是 Recreate 的別名；真正的就地調整要用 `InPlaceOrRecreate`（VPA 1.4 起為 alpha，需開啟 feature gate）。
+`InPlaceOrRecreate` 在 VPA 1.4 是 alpha（需開啟 feature gate），1.5 為 beta，1.6 起正式可用。
 
 ### Cluster Autoscaler
+
+以下只列出 Deployment。實際安裝還需要 ServiceAccount、RBAC 與雲端 IAM 權限，建議使用官方 Helm chart。
 
 ```yaml
 apiVersion: apps/v1
@@ -218,8 +224,8 @@ spec:
     spec:
       serviceAccountName: cluster-autoscaler
       containers:
-      # k8s.gcr.io 已凍結，請改用 registry.k8s.io；CA 的次版本號必須與叢集版本一致
-      - image: registry.k8s.io/autoscaling/cluster-autoscaler:v1.27.0
+      # CA 的次版本號要與叢集版本一致，此處以 1.34 叢集為例
+      - image: registry.k8s.io/autoscaling/cluster-autoscaler:v1.34.1
         name: cluster-autoscaler
         command:
         - ./cluster-autoscaler
@@ -309,23 +315,18 @@ rules:
 # Pod 日誌
 - apiGroups: [""]
   resources: ["pods/log"]
-  verbs: ["get", "list"]
-
-# ConfigMap 與 Secret
-- apiGroups: [""]
-  resources: ["configmaps", "secrets"]
   verbs: ["get"]
 
-# Deployment
+# Deployment 與 Service（唯讀）
 - apiGroups: ["apps"]
   resources: ["deployments"]
-  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-
-# Service
+  verbs: ["get", "watch", "list"]
 - apiGroups: [""]
   resources: ["services"]
-  verbs: ["get", "list", "create", "delete"]
+  verbs: ["get", "watch", "list"]
 ```
+
+讀取 Secret 與寫入 Deployment 的權限不要放進唯讀角色。能建立或修改 Deployment 的人，可以讓 Pod 掛載同一個 namespace 內的任何 Secret，等於能讀到它們。
 
 **ClusterRole（叢集級別）：**
 
@@ -333,17 +334,22 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: cluster-admin-custom
+  name: node-metrics-reader
 rules:
-# 所有資源的完整權限
-- apiGroups: ["*"]
-  resources: ["*"]
-  verbs: ["*"]
+# 叢集級別資源
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get", "watch", "list"]
+- apiGroups: ["metrics.k8s.io"]
+  resources: ["nodes", "pods"]
+  verbs: ["get", "list"]
 
 # 非資源 URL
-- nonResourceURLs: ["*"]
-  verbs: ["*"]
+- nonResourceURLs: ["/metrics", "/healthz"]
+  verbs: ["get"]
 ```
+
+避免在 `apiGroups`、`resources`、`verbs` 使用 `"*"`：那等同再造一個 `cluster-admin`，還會自動涵蓋日後新增的資源。
 
 ### RoleBinding 與 ClusterRoleBinding
 
@@ -386,7 +392,7 @@ metadata:
   name: read-all-pods
 subjects:
 - kind: Group
-  name: system:authenticated
+  name: platform-viewers  # 不要綁定 system:authenticated，那包含所有通過驗證的使用者與 ServiceAccount
   apiGroup: rbac.authorization.k8s.io
 roleRef:
   kind: ClusterRole
@@ -402,20 +408,10 @@ kind: ServiceAccount
 metadata:
   name: my-app-sa
   namespace: default
-automountServiceAccountToken: true
-secrets:
-- name: my-app-token
-
----
-apiVersion: v1
-kind: Secret
-metadata:
-  name: my-app-token
-  namespace: default
-  annotations:
-    kubernetes.io/service-account.name: my-app-sa
-type: kubernetes.io/service-account-token
+automountServiceAccountToken: false  # 應用程式需要呼叫 Kubernetes API 時才開啟
 ```
+
+不需要建立長效的 Token Secret。Pod 內的 Token 由 kubelet 自動掛載並輪替；叢集外臨時使用則以 `kubectl create token` 取得有期限的 Token。
 
 ### RBAC 操作指令
 
@@ -444,7 +440,7 @@ kubectl auth can-i '*' '*' --all-namespaces
 kubectl auth can-i list pods --as=jane
 kubectl auth can-i create deployments --as=system:serviceaccount:default:my-app-sa
 
-# 創建 ServiceAccount Token
+# 建立 ServiceAccount Token
 kubectl create token my-app-sa --duration=24h
 
 # 查看當前使用者
@@ -496,6 +492,10 @@ graph TB
 
 ### Network Policy 完整範例
 
+NetworkPolicy 由 CNI 外掛執行。Calico、Cilium 等支援；若 CNI 不支援（例如單獨使用 Flannel），政策可以建立成功，但完全不會生效。
+
+`kubernetes.io/metadata.name` 是 Kubernetes 自動加在每個 namespace 上的標籤，不必自行標記。
+
 ```yaml
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -520,7 +520,7 @@ spec:
   - from:
     - namespaceSelector:
         matchLabels:
-          name: frontend
+          kubernetes.io/metadata.name: frontend
       podSelector:
         matchLabels:
           app: web
@@ -544,7 +544,7 @@ spec:
   - to:
     - namespaceSelector:
         matchLabels:
-          name: database
+          kubernetes.io/metadata.name: database
       podSelector:
         matchLabels:
           app: postgres
@@ -565,12 +565,14 @@ spec:
   - to:
     - namespaceSelector:
         matchLabels:
-          name: kube-system
+          kubernetes.io/metadata.name: kube-system
       podSelector:
         matchLabels:
           k8s-app: kube-dns
     ports:
     - protocol: UDP
+      port: 53
+    - protocol: TCP
       port: 53
 
   # 規則 4: 允許存取外部 API
@@ -588,7 +590,7 @@ spec:
 
 ### Network Policy 常見模式
 
-**1. 預設拒絕所有流量：**
+**1. 預設拒絕所有流量（連 DNS 也會被擋，需搭配第 3 項）：**
 
 ```yaml
 apiVersion: networking.k8s.io/v1
@@ -614,16 +616,18 @@ spec:
   podSelector:
     matchLabels:
       app: backend
+  policyTypes:
+  - Ingress
   ingress:
   - from:
     - namespaceSelector:
         matchLabels:
-          environment: production
+          environment: production  # 需自行為 namespace 加上此標籤
 ```
 
 **3. 允許 DNS：**
 
-> 注意：下例把 `namespaceSelector` 與 `podSelector` 寫成 `to:` 底下的兩個項目，語意是 **OR**（kube-system 內所有 Pod，或本 namespace 內任何 `k8s-app=kube-dns` 的 Pod）。要限制為「kube-system 內的 kube-dns」必須像前面規則 3 一樣，把兩個 selector 放在同一個 `to:` 項目裡（AND）。
+兩個 selector 必須寫在同一個 `to:` 項目裡，語意才是 AND（kube-system 內的 kube-dns）；若 `podSelector` 前多一個 `-`，就變成 OR，範圍會大得多。
 
 ```yaml
 apiVersion: networking.k8s.io/v1
@@ -632,23 +636,27 @@ metadata:
   name: allow-dns
 spec:
   podSelector: {}
+  policyTypes:
+  - Egress  # 必須明寫；省略時預設含 Ingress，會連帶擋掉所有入站流量
   egress:
   - to:
     - namespaceSelector:
         matchLabels:
-          name: kube-system
-    - podSelector:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
         matchLabels:
           k8s-app: kube-dns
     ports:
     - protocol: UDP
+      port: 53
+    - protocol: TCP
       port: 53
 ```
 
 ### Network Policy 操作指令
 
 ```bash
-# 創建 Network Policy
+# 建立 Network Policy
 kubectl apply -f network-policy.yaml
 
 # 查看 Network Policy
@@ -657,7 +665,7 @@ kubectl get netpol  # 簡寫
 kubectl describe networkpolicy api-network-policy
 
 # 測試網路連通性（從 Pod A 測試連到 Pod B）
-kubectl exec -it pod-a -- curl http://pod-b-service
+kubectl exec -it pod-a -- curl -m 5 http://pod-b-service  # 被擋下時會逾時，而不是立即拒絕
 
 # 刪除 Network Policy
 kubectl delete networkpolicy api-network-policy
@@ -670,7 +678,7 @@ kubectl delete networkpolicy api-network-policy
 ```mermaid
 graph TB
     H[Helm CLI] --> CHART[Chart<br/>套件定義]
-    CHART --> TEMPLATE[Templates<br/>YAML 模板]
+    CHART --> TEMPLATE[Templates<br/>YAML 範本]
     CHART --> VALUES[values.yaml<br/>配置值]
     CHART --> CHART_YAML[Chart.yaml<br/>元資料]
 
@@ -693,18 +701,18 @@ my-app/
 ├── values.yaml         # 預設值
 ├── values-dev.yaml     # 開發環境值
 ├── values-prod.yaml    # 生產環境值
-├── templates/          # K8s 資源模板
+├── templates/          # K8s 資源範本
 │   ├── deployment.yaml
 │   ├── service.yaml
 │   ├── ingress.yaml
 │   ├── configmap.yaml
 │   ├── secret.yaml
 │   ├── hpa.yaml
-│   ├── _helpers.tpl   # 輔助函數
+│   ├── _helpers.tpl   # 輔助函式
 │   ├── NOTES.txt      # 安裝說明
 │   └── tests/         # 測試
 │       └── test-connection.yaml
-├── charts/            # 依賴 Chart
+├── charts/            # 相依 Chart
 ├── .helmignore        # 忽略檔案
 └── README.md
 ```
@@ -729,14 +737,16 @@ maintainers:
     email: devops@example.com
 dependencies:
   - name: postgresql
-    version: "12.1.0"
+    version: "18.12.34"
     repository: "https://charts.bitnami.com/bitnami"
     condition: postgresql.enabled
   - name: redis
-    version: "17.0.0"
+    version: "28.3.20"
     repository: "https://charts.bitnami.com/bitnami"
     condition: redis.enabled
 ```
+
+Bitnami 自 2025 年 8 月起，免費目錄只保留 `latest` 標籤的映像，舊版 chart 引用的固定版本映像已無法拉取。上面的版本可用於開發；生產環境請改用自己鏡像的映像、付費目錄，或其他維護中的 chart／operator。
 
 ### values.yaml 範例
 
@@ -775,7 +785,7 @@ securityContext:
   capabilities:
     drop:
     - ALL
-  readOnlyRootFilesystem: true
+  readOnlyRootFilesystem: true  # 應用程式若要寫暫存檔，需另掛 emptyDir
   allowPrivilegeEscalation: false
 
 # Service 配置
@@ -840,13 +850,13 @@ configMap:
       server.port=8080
       server.host=0.0.0.0
 
-# Secret
+# Secret：真實值不要寫進 values 檔，部署時由 CI 或 External Secrets 注入
 secret:
   data:
     database-password: ""
     api-key: ""
 
-# PostgreSQL 依賴
+# PostgreSQL 相依 Chart
 postgresql:
   enabled: true
   auth:
@@ -858,7 +868,7 @@ postgresql:
       enabled: true
       size: 10Gi
 
-# Redis 依賴
+# Redis 相依 Chart
 redis:
   enabled: true
   auth:
@@ -871,6 +881,8 @@ redis:
 ```
 
 ### templates/deployment.yaml 範例
+
+`my-app.fullname` 等輔助範本定義在 `_helpers.tpl`，`helm create` 會自動產生；此範本也假設 `templates/configmap.yaml` 存在。
 
 ```yaml
 apiVersion: apps/v1
@@ -949,22 +961,21 @@ spec:
 # 安裝 Helm
 curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
 
-# 添加倉庫（stable 倉庫已於 2020 年封存，僅能讀取舊 chart；新 chart 請用 Artifact Hub 搜尋）
-helm repo add stable https://charts.helm.sh/stable
-helm repo add bitnami https://charts.bitnami.com/bitnami
+# 新增儲存庫（其他 chart 可在 Artifact Hub 搜尋）
+helm repo add podinfo https://stefanprodan.github.io/podinfo
 helm repo update
 
 # 搜尋 Chart
-helm search repo nginx
+helm search repo podinfo
 helm search hub wordpress
 
 # 查看 Chart 資訊
-helm show chart bitnami/nginx
-helm show values bitnami/nginx
-helm show readme bitnami/nginx
+helm show chart podinfo/podinfo
+helm show values podinfo/podinfo
+helm show readme podinfo/podinfo
 
 # 安裝 Chart
-helm install my-release bitnami/nginx
+helm install my-release podinfo/podinfo
 helm install my-app ./my-app-chart
 helm install my-app ./my-app-chart -f values-prod.yaml
 helm install my-app ./my-app-chart --set replicaCount=5
@@ -1001,10 +1012,10 @@ helm install --dry-run --debug my-app ./my-app-chart
 helm package ./my-app-chart
 helm package ./my-app-chart --version 1.0.1
 
-# 創建 Chart
+# 建立 Chart
 helm create my-new-chart
 
-# 依賴管理
+# 相依管理
 helm dependency update ./my-app-chart
 helm dependency build ./my-app-chart
 helm dependency list ./my-app-chart
@@ -1052,17 +1063,17 @@ graph TB
 ### Prometheus 安裝（Helm）
 
 ```bash
-# 添加 Prometheus 社群 Helm 倉庫
+# 新增 Prometheus 社群 Helm 儲存庫
 helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
 helm repo update
 
-# 安裝 kube-prometheus-stack
+# 安裝 kube-prometheus-stack（先在 shell 設定 GRAFANA_ADMIN_PASSWORD；未指定儲存類別時使用叢集預設值）
 helm install prometheus prometheus-community/kube-prometheus-stack \
   --namespace monitoring \
   --create-namespace \
   --set prometheus.prometheusSpec.retention=30d \
   --set prometheus.prometheusSpec.storageSpec.volumeClaimTemplate.spec.resources.requests.storage=50Gi \
-  --set grafana.adminPassword=admin123
+  --set grafana.adminPassword="$GRAFANA_ADMIN_PASSWORD"
 
 # 查看安裝的資源
 kubectl get all -n monitoring
@@ -1075,6 +1086,8 @@ kubectl port-forward -n monitoring svc/prometheus-grafana 3000:80
 ```
 
 ### ServiceMonitor 配置
+
+`selector` 比對的是 **Service** 的標籤，`port` 則是 Service 埠的名稱（不是數字）。`release` 標籤要與 Helm release 名稱相同，Prometheus 才會採用。
 
 ```yaml
 apiVersion: monitoring.coreos.com/v1
@@ -1099,7 +1112,7 @@ spec:
 
 ### PrometheusRule 告警規則
 
-> 注意：下例 `HighCPUUsage` 的 `rate(container_cpu_usage_seconds_total)` 單位是 **CPU 核心數**，`> 0.8` 代表 0.8 核，不是 80%；要以百分比告警需除以 `kube_pod_container_resource_limits{resource="cpu"}`，否則 `humanizePercentage` 會把 0.8 核顯示成 80%。
+CPU 與記憶體都以「用量 ÷ limit」計算，因此沒有設定 limit 的 Pod 不會觸發這兩條告警。門檻值是起點，請依服務調整。
 
 ```yaml
 apiVersion: monitoring.coreos.com/v1
@@ -1117,18 +1130,18 @@ spec:
     # Pod 重啟過多
     - alert: PodRestarting
       expr: |
-        rate(kube_pod_container_status_restarts_total[15m]) > 0
-      for: 5m
+        increase(kube_pod_container_status_restarts_total[15m]) > 3
       labels:
         severity: warning
       annotations:
         summary: "Pod {{ $labels.namespace }}/{{ $labels.pod }} restarting"
-        description: "Pod has restarted {{ $value }} times in the last 15 minutes"
+        description: "Pod has restarted about {{ $value | humanize }} times in the last 15 minutes"
 
     # CPU 使用率過高
     - alert: HighCPUUsage
       expr: |
-        sum(rate(container_cpu_usage_seconds_total{namespace="default"}[5m])) by (pod) > 0.8
+        sum(rate(container_cpu_usage_seconds_total{namespace="default", container!=""}[5m])) by (pod) /
+        sum(kube_pod_container_resource_limits{namespace="default", resource="cpu"}) by (pod) > 0.8
       for: 5m
       labels:
         severity: warning
@@ -1139,8 +1152,8 @@ spec:
     # 記憶體使用率過高
     - alert: HighMemoryUsage
       expr: |
-        sum(container_memory_working_set_bytes{namespace="default"}) by (pod) /
-        sum(container_spec_memory_limit_bytes{namespace="default"}) by (pod) > 0.9
+        sum(container_memory_working_set_bytes{namespace="default", container!=""}) by (pod) /
+        sum(kube_pod_container_resource_limits{namespace="default", resource="memory"}) by (pod) > 0.9
       for: 5m
       labels:
         severity: critical
@@ -1212,6 +1225,8 @@ graph TB
 
 ### Fluent Bit 配置
 
+以下只有設定檔；還需要一個掛載 `/var/log` 的 DaemonSet，以及能讀取 Pod 與 namespace 資訊的 ServiceAccount。
+
 ```yaml
 apiVersion: v1
 kind: ConfigMap
@@ -1253,11 +1268,12 @@ data:
     [OUTPUT]
         Name            es
         Match           *
+        # Elasticsearch 8 起預設啟用 TLS 與認證，需另外加上 tls、HTTP_User、HTTP_Passwd
         Host            elasticsearch.logging.svc.cluster.local
         Port            9200
         Logstash_Format On
         Retry_Limit     False
-        Type            _doc
+        Suppress_Type_Name On
 
   parsers.conf: |
     [PARSER]
@@ -1288,10 +1304,9 @@ data:
 ```yaml
 # .gitlab-ci.yml
 variables:
-  DOCKER_REGISTRY: registry.example.com
-  IMAGE_NAME: ${DOCKER_REGISTRY}/myapp
+  IMAGE_NAME: $CI_REGISTRY_IMAGE  # GitLab 內建的 Container Registry
   KUBE_NAMESPACE: production
-  KUBECONFIG: /etc/deploy/config
+  # KUBECONFIG 請在 Settings → CI/CD → Variables 設為 File 類型的變數，不要放進儲存庫
 
 stages:
   - test
@@ -1301,7 +1316,7 @@ stages:
 # 測試階段
 test:
   stage: test
-  image: node:18
+  image: node:22
   script:
     - npm ci
     - npm run lint
@@ -1321,11 +1336,11 @@ test:
 # 建立映像
 build:
   stage: build
-  image: docker:24
+  image: docker:29
   services:
-    - docker:24-dind
+    - docker:29-dind
   before_script:
-    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $DOCKER_REGISTRY
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
   script:
     - docker build
         --build-arg VERSION=${CI_COMMIT_SHORT_SHA}
@@ -1341,7 +1356,7 @@ build:
 # 部署到開發環境
 deploy:dev:
   stage: deploy
-  image: bitnami/kubectl:latest
+  image: alpine/k8s:1.34.1  # 內含 kubectl 與 helm
   script:
     - kubectl config use-context dev-cluster
     - kubectl set image deployment/myapp myapp=${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA} -n development
@@ -1355,7 +1370,7 @@ deploy:dev:
 # 部署到生產環境
 deploy:prod:
   stage: deploy
-  image: bitnami/kubectl:latest
+  image: alpine/k8s:1.34.1  # 內含 kubectl 與 helm
   script:
     - kubectl config use-context prod-cluster
     - |
@@ -1395,12 +1410,12 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
 
       - name: Setup Node.js
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v4
         with:
-          node-version: '18'
+          node-version: '22'
           cache: 'npm'
 
       - name: Install dependencies
@@ -1413,24 +1428,26 @@ jobs:
           npm run test:coverage
 
       - name: Upload coverage
-        uses: codecov/codecov-action@v3
+        uses: codecov/codecov-action@v5
         with:
+          token: ${{ secrets.CODECOV_TOKEN }}
           files: ./coverage/lcov.info
 
   build:
     needs: test
+    if: github.event_name == 'push'  # PR 只跑測試，不推送映像
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v2
+        uses: docker/setup-buildx-action@v3
 
       - name: Log in to Container Registry
-        uses: docker/login-action@v2
+        uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -1438,15 +1455,15 @@ jobs:
 
       - name: Extract metadata
         id: meta
-        uses: docker/metadata-action@v4
+        uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
             type=ref,event=branch
-            type=sha,prefix={{branch}}-
+            type=sha,format=long,prefix={{branch}}-
 
       - name: Build and push
-        uses: docker/build-push-action@v4
+        uses: docker/build-push-action@v6
         with:
           context: .
           push: true
@@ -1459,18 +1476,23 @@ jobs:
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main'
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
 
       - name: Setup kubectl
-        uses: azure/setup-kubectl@v3
+        uses: azure/setup-kubectl@v4
 
       - name: Configure kubectl
         run: |
-          echo "${{ secrets.KUBECONFIG }}" | base64 -d > kubeconfig
-          export KUBECONFIG=kubeconfig
+          echo "$KUBECONFIG_B64" | base64 -d > "$RUNNER_TEMP/kubeconfig"
+          chmod 600 "$RUNNER_TEMP/kubeconfig"
+          # export 只在同一個 step 有效，要寫入 GITHUB_ENV 才能給後續 step 使用
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+        env:
+          KUBECONFIG_B64: ${{ secrets.KUBECONFIG }}
 
       - name: Deploy to Kubernetes
         run: |
+          # 標籤需與 build job 的 type=sha,format=long 一致；映像名稱必須全小寫
           kubectl set image deployment/myapp \
             myapp=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:main-${{ github.sha }} \
             -n production
@@ -1498,8 +1520,8 @@ jobs:
 | | 使用服務網格 | Istio, Linkerd |
 | **資源** | 設定資源限制 | requests/limits |
 | | 使用 LimitRange | 預設限制 |
-| **密鑰** | 加密 Secrets | KMS, Sealed Secrets |
-| | 輪換密鑰 | 定期更新 |
+| **金鑰** | 加密 Secrets | KMS, Sealed Secrets |
+| | 輪換金鑰 | 定期更新 |
 | **審計** | 啟用審計日誌 | Audit Policy |
 | | 監控異常行為 | Falco |
 
@@ -1514,13 +1536,23 @@ metadata:
   name: critical-app
 spec:
   replicas: 5
+  selector:
+    matchLabels:
+      app: critical-app
   strategy:
     rollingUpdate:
       maxSurge: 2
       maxUnavailable: 1
   template:
+    metadata:
+      labels:
+        app: critical-app
     spec:
-      # Pod 反親和性
+      containers:
+      - name: app
+        image: critical-app:1.0.0
+      # Pod 反親和性：required 代表每個節點最多一個副本，至少需要 5 個可用節點，
+      # 滾動更新多出的 Pod 還需要更多；節點不足時請改用 preferred
       affinity:
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -1531,9 +1563,9 @@ spec:
                 values:
                 - critical-app
             topologyKey: kubernetes.io/hostname
-      # 優先級
+      # 優先級：需先建立同名的 PriorityClass
       priorityClassName: high-priority
-      # 中斷預算
+      # 終止寬限期（中斷預算由下方的 PDB 設定）
       terminationGracePeriodSeconds: 60
 ```
 
@@ -1614,18 +1646,18 @@ spec:
 **Velero 備份：**
 
 ```bash
-# 安裝 Velero
+# 安裝 Velero（<VERSION> 依外掛 README 的相容表，選擇與 Velero 對應的版本）
 velero install \
   --provider aws \
-  --plugins velero/velero-plugin-for-aws:v1.7.0 \
+  --plugins velero/velero-plugin-for-aws:<VERSION> \
   --bucket velero-backups \
   --backup-location-config region=us-west-2 \
   --snapshot-location-config region=us-west-2 \
   --secret-file ./credentials-velero
 
-# 創建備份
+# 建立備份
 velero backup create full-backup --include-namespaces production
-velero backup create daily-backup --schedule="0 2 * * *"
+velero schedule create daily-backup --schedule="0 2 * * *"
 
 # 還原備份
 velero restore create --from-backup full-backup
@@ -1636,30 +1668,6 @@ velero restore get
 ```
 
 ## 📊 總結與檢查清單
-
-### 核心知識回顧
-
-本系列三篇文章完整涵蓋了 Kubernetes 從入門到生產：
-
-**第一篇：基礎概念**
-- K8s 架構與元件
-- 核心資源概念
-- 安裝與配置
-
-**第二篇：核心資源操作**
-- kubectl 指令大全
-- Pod、Deployment、Service
-- Ingress、Volume、ConfigMap
-
-**第三篇：進階功能**（本篇）
-- 自動擴展（HPA/VPA/CA）
-- RBAC 權限管理
-- Network Policy
-- Helm 套件管理
-- 監控告警
-- 日誌收集
-- CI/CD 整合
-- 生產最佳實踐
 
 ### 生產環境檢查清單
 
@@ -1681,7 +1689,7 @@ velero restore get
 - [ ] 限制特權容器
 - [ ] 配置安全上下文
 - [ ] 啟用審計日誌
-- [ ] 定期輪換密鑰
+- [ ] 定期輪換金鑰
 - [ ] 使用私有 Registry
 
 #### 📊 監控與日誌
@@ -1712,22 +1720,3 @@ velero restore get
 - Operator Pattern
 - GitOps（ArgoCD、Flux）
 - Serverless（Knative）
-
-## 🎉 結語
-
-Kubernetes 是一個功能強大但複雜的平台。透過本系列三篇文章的學習，您已經掌握了：
-
-1. **基礎知識**：理解 K8s 架構與核心概念
-2. **實務操作**：熟練使用 kubectl 管理資源
-3. **進階技能**：掌握生產環境部署與最佳實踐
-
-### 下一步建議
-
-- **實踐專案**：在實際項目中應用 K8s
-- **深入學習**：探索 Service Mesh、Operator
-- **社群參與**：參與開源項目，分享經驗
-- **持續優化**：關注效能、安全性、成本
-
-Kubernetes 的學習是持續的過程，隨著實踐經驗的累積，您將能夠構建更強大、更可靠的雲原生應用平台！
-
-祝您在雲原生技術的道路上不斷進步！🚀

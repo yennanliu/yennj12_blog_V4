@@ -9,7 +9,7 @@ authors: ["yen"]
 readTime: "28 min"
 ---
 
-> Commands and versions in this guide are as of 2025-10; check the official Docker docs for changes.
+> Commands and versions in this guide were checked against Docker Engine 29 in 2026-12; check the official Docker docs for changes.
 
 ## Introduction
 
@@ -56,7 +56,7 @@ graph TD
 | Feature | Docker Volume | Bind Mount | tmpfs Mount |
 |---------|--------------|------------|-------------|
 | **Management** | Docker-managed | User-managed | Docker-managed |
-| **Storage Location** | /var/lib/docker/volumes | Anywhere on host | Memory (RAM) |
+| **Storage Location** | /var/lib/docker/volumes (default `local` driver, Linux) | Anywhere on host | Memory (RAM) |
 | **Portability** | High | Low | N/A |
 | **Performance** | Good | Good | Excellent |
 | **Persistence** | Yes | Yes | No (volatile) |
@@ -120,7 +120,7 @@ docker volume inspect my-volume
 # Remove a volume
 docker volume rm my-volume
 
-# Remove all unused volumes
+# Remove unused anonymous volumes (add -a to include unused named volumes)
 docker volume prune
 ```
 
@@ -137,6 +137,7 @@ docker run -v /app/data nginx:latest
 
 # Multiple volumes
 docker run \
+  -e MYSQL_ROOT_PASSWORD="$MYSQL_ROOT_PASSWORD" \
   -v db-data:/var/lib/mysql \
   -v config-data:/etc/mysql/conf.d \
   mysql:8.0
@@ -160,7 +161,7 @@ docker run \
 ```yaml
 services:
   app:
-    image: node:18
+    image: myapp:latest
     volumes:
       # Named volume
       - app-data:/app/data
@@ -169,14 +170,15 @@ services:
       - NODE_ENV=production
 
   database:
-    image: postgres:15
+    image: postgres:17
     volumes:
       # Named volume for database persistence
       - postgres-data:/var/lib/postgresql/data
-      # Named volume for initialization scripts
-      - postgres-init:/docker-entrypoint-initdb.d
+      # Initialization scripts come from the project, so bind mount them read-only
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
     environment:
-      - POSTGRES_PASSWORD=secret
+      # Fails fast if the variable is not set in the shell or in .env
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
 
 # Volume definitions
 volumes:
@@ -185,8 +187,6 @@ volumes:
   app-logs:
     driver: local
   postgres-data:
-    driver: local
-  postgres-init:
     driver: local
 ```
 
@@ -202,23 +202,14 @@ docker volume create \
   --opt o=addr=192.168.1.100,rw \
   --opt device=:/path/to/dir \
   nfs-volume
-
-# Use AWS EFS driver (requires plugin)
-docker volume create \
-  --driver rexray/efs \
-  --name efs-volume
-
-# Azure File Storage
-docker volume create \
-  --driver azure_file \
-  --name azure-volume \
-  -o share=myshare
 ```
 
-**2. Volume with Specific Permissions**
+AWS EFS speaks NFS and Azure Files speaks SMB, so the `local` driver can usually mount both with the right `type` and `o` options. Check that a third-party volume plugin is still maintained before relying on it.
+
+**2. RAM-Backed Volume with Specific Ownership**
 
 ```bash
-# Create volume with specific user/group
+# type=tmpfs keeps this volume in RAM: its data is lost once no container is using it
 docker volume create \
   --opt type=tmpfs \
   --opt device=tmpfs \
@@ -244,12 +235,12 @@ docker run \
 
 #### Pros
 
-- **Easy to backup and migrate**: Can be backed up using `docker cp` or volume plugins
+- **Easy to backup and migrate**: Can be archived from a temporary container (see the backup example below)
 - **Cross-platform**: Works on Linux, Windows, and macOS
 - **Managed lifecycle**: Docker handles creation and cleanup
 - **Better performance on Docker Desktop**: Optimized for macOS and Windows
 - **Volume drivers**: Can store volumes on remote hosts or cloud providers
-- **Safe sharing**: Multiple containers can safely share volumes
+- **Sharing**: Multiple containers can mount the same volume (the applications must still coordinate concurrent writes)
 - **Pre-populated content**: New volumes can be pre-filled from container content
 
 #### Cons
@@ -292,7 +283,7 @@ docker run \
 
 ### What Are Bind Mounts?
 
-Bind Mounts directly map a **host directory or file** to a container path. The host path must exist before creating the container.
+Bind Mounts directly map a **host directory or file** to a container path. With `--mount`, the host path must already exist or the container fails to start; with `-v`, Docker silently creates a missing path as a directory.
 
 ```mermaid
 graph LR
@@ -323,7 +314,7 @@ graph LR
 - **Path Dependency**: Requires specific host directory structure
 - **Two-Way Sync**: Changes reflect immediately in both directions
 - **No Docker Management**: Docker doesn't manage the host directory
-- **Full Host Access**: Container has same permissions as mounted directory
+- **Host Permissions Apply**: File access is decided by the numeric UID/GID of the container process, and the default is root
 
 ### Using Bind Mounts
 
@@ -337,14 +328,14 @@ docker run -v /host/path:/container/path nginx:latest
 docker run -v /host/path:/container/path:ro nginx:latest
 
 # Current directory
-docker run -v $(pwd):/app node:18
+docker run --rm -v $(pwd):/app -w /app node:22 npm test
 
 # Multiple bind mounts
 docker run \
   -v $(pwd)/src:/app/src \
   -v $(pwd)/logs:/app/logs \
   -v $(pwd)/config.json:/app/config.json \
-  node:18
+  myapp:latest
 ```
 
 **2. Long Syntax (--mount flag) - More Explicit**
@@ -359,11 +350,6 @@ docker run \
 docker run \
   --mount type=bind,source=/host/path,target=/container/path,readonly \
   nginx:latest
-
-# With consistency options (macOS/Windows)
-docker run \
-  --mount type=bind,source=$(pwd),target=/app,consistency=cached \
-  node:18
 ```
 
 ### Docker Compose Example
@@ -383,7 +369,7 @@ services:
       - ENVIRONMENT=development
 
   app:
-    image: node:18
+    image: node:22
     working_dir: /app
     volumes:
       # Sync entire project directory
@@ -392,29 +378,32 @@ services:
       - /app/node_modules
       # Mount specific config file
       - ./app/config/development.json:/app/config/config.json
-    command: npm run dev
+    # The anonymous node_modules volume starts empty, so install first
+    command: sh -c "npm install && npm run dev"
     ports:
       - "3000:3000"
 ```
 
 ### Development Workflow Example
 
-```bash
-# Complete development setup with hot reload
+Project structure:
 
-# 1. Project structure
-# project/
-# ├── src/
-# │   ├── index.js
-# │   └── utils/
-# ├── tests/
-# ├── config/
-# └── docker-compose.yml
+```
+project/
+├── src/
+│   ├── index.js
+│   └── utils/
+├── tests/
+├── package.json
+└── docker-compose.yml
+```
 
-# 2. Docker Compose configuration
+Docker Compose configuration:
+
+```yaml
 services:
   dev:
-    image: node:18
+    image: node:22
     working_dir: /app
     volumes:
       # Mount source code for hot reload
@@ -423,41 +412,21 @@ services:
       - ./package.json:/app/package.json
       # Use anonymous volume for node_modules
       - /app/node_modules
-    command: npm run dev
+    command: sh -c "npm install && npm run dev"
     ports:
       - "3000:3000"
     environment:
       - NODE_ENV=development
-      - CHOKIDAR_USEPOLLING=true  # For file watching
-
-# 3. Start development
-docker compose up
-
-# Now changes to ./src/* are immediately reflected in container!
+      - CHOKIDAR_USEPOLLING=true  # Only if file events do not arrive; polling costs CPU
 ```
+
+Run `docker compose up`. Changes under `./src` are then visible in the container immediately.
 
 ### Advanced Bind Mount Features
 
 **1. Consistency Modes (macOS/Windows)**
 
-> **Note (2026):** Current Docker Desktop uses VirtioFS file sharing by default and ignores the `cached` / `delegated` / `consistent` flags; they are accepted only for backward compatibility. For faster bind mounts on macOS/Windows, use VirtioFS (default), Docker Desktop's synchronized file shares, or keep heavy directories such as `node_modules` in a named volume.
-
-```bash
-# Cached: prioritize container performance
-docker run \
-  --mount type=bind,source=$(pwd),target=/app,consistency=cached \
-  node:18
-
-# Delegated: prioritize host performance
-docker run \
-  --mount type=bind,source=$(pwd),target=/app,consistency=delegated \
-  node:18
-
-# Consistent: perfect sync (default, slowest)
-docker run \
-  --mount type=bind,source=$(pwd),target=/app,consistency=consistent \
-  node:18
-```
+Older guides recommend `consistency=cached` or `delegated`. Current Docker Desktop uses VirtioFS file sharing by default and ignores these flags; they are accepted only for backward compatibility. For faster bind mounts on macOS/Windows, use VirtioFS (default), Docker Desktop's synchronized file shares, or keep heavy directories such as `node_modules` in a named volume.
 
 **2. Bind Propagation**
 
@@ -486,6 +455,7 @@ docker run \
 # With SELinux label
 docker run -v /host/path:/container/path:z nginx:latest  # Shared label (several containers may use the path)
 docker run -v /host/path:/container/path:Z nginx:latest  # Private label (only this container may use it)
+# Both options relabel the files on the host: never use them on system paths such as /home or /usr
 ```
 
 ### Pros and Cons
@@ -514,10 +484,10 @@ docker run -v /host/path:/container/path:Z nginx:latest  # Private label (only t
    ```bash
    # Hot reload for web development
    docker run \
-     -v $(pwd)/src:/app/src \
-     -v $(pwd)/public:/app/public \
+     -v $(pwd):/app \
+     -w /app \
      -p 3000:3000 \
-     node:18 npm run dev
+     node:22 sh -c "npm install && npm run dev"
    ```
 
 2. **Configuration Files**
@@ -542,7 +512,7 @@ docker run -v /host/path:/container/path:Z nginx:latest  # Private label (only t
    docker run \
      -v $(pwd):/app \
      -w /app \
-     node:18 npm test
+     node:22 sh -c "npm ci && npm test"
    ```
 
 5. **Database Configuration**
@@ -551,14 +521,16 @@ docker run -v /host/path:/container/path:Z nginx:latest  # Private label (only t
    docker run \
      -v $(pwd)/postgresql.conf:/etc/postgresql/postgresql.conf:ro \
      -v postgres-data:/var/lib/postgresql/data \
-     postgres:15
+     -e POSTGRES_PASSWORD="$POSTGRES_PASSWORD" \
+     postgres:17 -c config_file=/etc/postgresql/postgresql.conf
+   # The file needs listen_addresses = '*', or other containers cannot connect
    ```
 
 ## 3. tmpfs Mounts (For Temporary Data)
 
 ### What Are tmpfs Mounts?
 
-tmpfs mounts store data **in the host's memory (RAM)**. Data exists only while the container runs and is never written to disk.
+tmpfs mounts store data **in the host's memory (RAM)**. Data exists only while the container runs. It is not written to the container filesystem, although the kernel may move tmpfs pages to swap if the host has swap enabled.
 
 ```mermaid
 graph TD
@@ -589,9 +561,9 @@ graph TD
 - **Memory Storage**: Data stored in RAM, not disk
 - **Volatile**: Data lost when container stops
 - **Fast Performance**: No disk I/O overhead
-- **Secure**: No data leakage to disk
+- **Not Written to the Container Layer**: Can still reach disk through swap
 - **Linux Only**: Not available on Windows containers
-- **Size Limited**: Limited by available memory
+- **Size Limited**: Unbounded unless you set a size, and usage counts toward the container memory limit
 
 ### Using tmpfs Mounts
 
@@ -644,14 +616,14 @@ services:
         target: /app/cache
         tmpfs:
           size: 100m
-          mode: 1770
+          mode: 01770  # Leading 0 = octal; plain 1770 is read as decimal
       - type: tmpfs
         target: /tmp
         tmpfs:
           size: 50m
 
   database:
-    image: postgres:15
+    image: postgres:17
     volumes:
       # Persistent data on volume
       - db-data:/var/lib/postgresql/data
@@ -667,28 +639,24 @@ volumes:
 ### Advanced tmpfs Options
 
 ```bash
-# With all options
+# Size, permissions, and ownership
 docker run \
-  --mount type=tmpfs,target=/app/tmp,\
-tmpfs-size=100m,\
-tmpfs-mode=1777,\
-tmpfs-uid=1000,\
-tmpfs-gid=1000 \
+  --tmpfs /app/tmp:size=100m,mode=1777,uid=1000,gid=1000 \
   myapp:latest
-
-# Options explained:
-# - tmpfs-size: Maximum size (100MB)
-# - tmpfs-mode: Unix permissions (1777 = sticky bit + rwx)
-# - tmpfs-uid: Owner user ID
-# - tmpfs-gid: Owner group ID
 ```
+
+- `size`: maximum size (100 MB)
+- `mode`: Unix permissions (1777 = sticky bit + rwx for everyone)
+- `uid` / `gid`: owner of the mount point
+
+`--mount type=tmpfs` only accepts `tmpfs-size` and `tmpfs-mode`. To set the owner, use `--tmpfs` as above.
 
 ### Pros and Cons
 
 #### Pros
 
 - **Excellent performance**: In-memory operations are extremely fast
-- **Secure**: Sensitive data never written to disk
+- **Keeps secrets off the container layer**: Disable or encrypt swap if they must never reach disk
 - **No disk wear**: Reduces SSD/HDD wear for temporary files
 - **Automatic cleanup**: Data automatically removed when container stops
 - **No persistence overhead**: No need to manage cleanup
@@ -716,7 +684,7 @@ tmpfs-gid=1000 \
 
 2. **Sensitive Data**
    ```bash
-   # Handle sensitive credentials in memory
+   # The application fetches its token at startup and writes it to the tmpfs
    docker run \
      --tmpfs /secrets:size=10m,mode=0700 \
      -e SECRET_FILE=/secrets/token \
@@ -730,15 +698,15 @@ tmpfs-gid=1000 \
      --tmpfs /tmp:size=2g \
      -v $(pwd):/app \
      -w /app \
-     node:18 npm run build
+     node:22 sh -c "npm ci && npm run build"
    ```
 
 4. **Session Storage**
    ```bash
-   # Web server with in-memory sessions
+   # Application that stores session files in /tmp/sessions
    docker run \
-     --tmpfs /var/lib/nginx/sessions:size=200m \
-     nginx:latest
+     --tmpfs /tmp/sessions:size=200m \
+     myapp:latest
    ```
 
 5. **Testing Environment**
@@ -748,6 +716,7 @@ tmpfs-gid=1000 \
      --tmpfs /tmp:size=500m \
      --tmpfs /var/tmp:size=500m \
      -v $(pwd):/app \
+     -w /app \
      test-runner npm test
    ```
 
@@ -773,23 +742,7 @@ tmpfs-gid=1000 \
 
 ### Performance Comparison
 
-```mermaid
-graph LR
-    A[Performance by Platform] --> B[Linux Host]
-    A --> C[macOS/Windows]
-
-    B --> B1[Volume: ★★★★☆]
-    B --> B2[Bind Mount: ★★★★☆]
-    B --> B3[tmpfs: ★★★★★]
-
-    C --> C1[Volume: ★★★★★]
-    C --> C2[Bind Mount: ★★☆☆☆]
-    C --> C3[tmpfs: ★★★★★]
-
-    style B3 fill:#4ecdc4
-    style C1 fill:#4ecdc4
-    style C3 fill:#4ecdc4
-```
+On a Linux host, volumes and bind mounts both go straight to the host filesystem, so expect similar speed. On macOS and Windows, bind mounts cross a file-sharing layer between the host and the Linux VM, while volumes and tmpfs live inside the VM; that is why bind mounts are usually the slowest option there. Measure with your own workload before choosing on performance alone.
 
 ### Use Case Decision Tree
 
@@ -799,13 +752,13 @@ graph TD
     B -->|No| C[tmpfs Mount]
     B -->|Yes| D{Production or Development?}
 
-    D -->|Production| E[Docker Volume]
+    D -->|Production data| E[Docker Volume]
     D -->|Development| F{Need Direct File Access?}
 
     F -->|Yes| G[Bind Mount]
     F -->|No| H[Docker Volume]
 
-    C --> I[Fast, Secure, Volatile]
+    C --> I[Fast, Volatile]
     E --> J[Managed, Portable, Backupable]
     G --> K[Direct Access, Hot Reload]
     H --> L[Isolated, Performance]
@@ -823,7 +776,7 @@ graph TD
 # Good: Named volumes with clear purpose
 services:
   db:
-    image: postgres:15
+    image: postgres:17
     volumes:
       - postgres-data:/var/lib/postgresql/data
       - postgres-backup:/backup
@@ -839,7 +792,7 @@ volumes:
 - Use named volumes instead of anonymous volumes
 - Add meaningful volume names
 - Regular backup strategy
-- Use volume drivers for production
+- Use a remote volume driver when data must outlive or move between hosts
 - Document volume contents and purpose
 
 ### 2. Bind Mount Best Practices
@@ -848,13 +801,13 @@ volumes:
 # Good: Clear separation of concerns
 services:
   dev:
-    image: node:18
+    image: myapp:dev  # Your dev image, with dependencies already installed in /app/node_modules
     volumes:
       # Source code - read/write
       - ./src:/app/src
       # Configuration - read-only
       - ./config/development.json:/app/config/config.json:ro
-      # Logs - write only
+      # Logs - read/write
       - ./logs:/app/logs
       # Exclude node_modules
       - /app/node_modules
@@ -866,7 +819,7 @@ services:
 - Use absolute paths or `$(pwd)`
 - Document required host directory structure
 - Be careful with permissions
-- Avoid bind mounts in production
+- Avoid bind mounts for application data in production; read-only config files are fine
 
 ### 3. tmpfs Best Practices
 
@@ -902,19 +855,19 @@ docker run \
   --tmpfs /run:size=50m \
   myapp:latest
 
-# User namespaces to avoid root access
-# (--userns-remap is a dockerd daemon flag / daemon.json key, not a docker run option;
-#  once the daemon runs with it, containers are remapped automatically)
-docker run \
-  --userns-remap=default \
-  -v my-volume:/app/data \
-  myapp:latest
-
-# Specific user/group
+# Specific user/group (the volume's files must be writable by this UID)
 docker run \
   --user 1000:1000 \
   -v my-volume:/app/data \
   myapp:latest
+```
+
+To map container root to an unprivileged host user, set user namespace remapping on the daemon in `/etc/docker/daemon.json`, then restart Docker. It applies to every container, and existing images and volumes are hidden until you switch it off again:
+
+```json
+{
+  "userns-remap": "default"
+}
 ```
 
 ### 5. Production Recommendations
@@ -925,7 +878,7 @@ services:
   app:
     image: myapp:1.2.3
     volumes:
-      # Named volumes for persistent data
+      # Named volumes for persistent data (all 3 replicas share them, so the app must tolerate that)
       - app-data:/var/lib/app
       - app-logs:/var/log/app
       # Read-only bind mounts for config
@@ -940,7 +893,7 @@ services:
           memory: 512M
 
   db:
-    image: postgres:15
+    image: postgres:17
     volumes:
       # Volume with backup strategy
       - postgres-data:/var/lib/postgresql/data
@@ -953,23 +906,17 @@ services:
 
 volumes:
   app-data:
-    driver: local
-    driver_opts:
-      type: none
-      o: bind
-      device: /mnt/app-data
   app-logs:
-    driver: local
   postgres-data:
     driver: local
     driver_opts:
       type: none
       o: bind
-      device: /mnt/postgres-data
+      device: /mnt/postgres-data  # Must exist on the host before "up"
 
 secrets:
   db_password:
-    external: true
+    file: ./secrets/db_password.txt  # Keep out of Git; "external: true" only works in Swarm
 ```
 
 ## Real-World Examples
@@ -980,9 +927,9 @@ secrets:
 services:
   # Frontend (Development)
   frontend:
-    image: node:18
+    image: node:22
     working_dir: /app
-    command: npm run dev
+    command: sh -c "npm install && npm run dev"
     ports:
       - "3000:3000"
     volumes:
@@ -1020,7 +967,7 @@ services:
 
   # Database (Production)
   database:
-    image: postgres:15
+    image: postgres:17
     volumes:
       # Persistent data storage
       - postgres-data:/var/lib/postgresql/data
@@ -1030,7 +977,7 @@ services:
       # PostgreSQL runtime files
       - /run/postgresql:size=100m
     environment:
-      - POSTGRES_PASSWORD=secret
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
       - POSTGRES_DB=myapp
 
   # Cache (Production)
@@ -1055,7 +1002,7 @@ services:
       - ./nginx/conf.d:/etc/nginx/conf.d:ro
       # SSL certificates
       - ./nginx/ssl:/etc/nginx/ssl:ro
-      # Static files
+      # Static files (fill this volume from your frontend build step; the dev server above does not)
       - frontend-build:/usr/share/nginx/html:ro
       # Logs
       - nginx-logs:/var/log/nginx
@@ -1088,7 +1035,7 @@ services:
       # Processed files output
       - processed-files:/app/output
     tmpfs:
-      # Fast processing workspace
+      # Processing workspace
       - /tmp/workspace:size=1g
 
   # Service 2: File Analyzer
@@ -1135,9 +1082,8 @@ services:
     volumes:
       # Full source code mount
       - .:/app
-      # Exclude specific directories
+      # Keep the image's node_modules and dist instead of the host's
       - /app/node_modules
-      - /app/.git
       - /app/dist
     tmpfs:
       # Fast test cache
@@ -1149,9 +1095,9 @@ services:
       - DEBUG=app:*
 
   db:
-    image: postgres:15
+    image: postgres:17
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"  # Local access only
     volumes:
       # Development database
       - dev-db-data:/var/lib/postgresql/data
@@ -1179,12 +1125,7 @@ docker run \
   -v $(pwd):/app \
   myapp:latest
 
-# Solution 2: Change ownership in Dockerfile
-FROM node:18
-RUN useradd -u 1000 -m appuser
-USER appuser
-
-# Solution 3: Use init container to fix permissions
+# Solution 2: Use a one-off container to fix permissions
 docker run \
   --rm \
   -v my-volume:/data \
@@ -1192,10 +1133,18 @@ docker run \
   chown -R 1000:1000 /data
 ```
 
+Solution 3: create the directory with the right owner in the Dockerfile. A new, empty named volume mounted there inherits that ownership. The `node` image already has a `node` user with UID 1000:
+
+```dockerfile
+FROM node:22
+RUN mkdir -p /app/data && chown -R node:node /app
+USER node
+```
+
 **2. Data Not Persisting**
 
 ```bash
-# Problem: Data disappears after container restart
+# Problem: Data disappears after the container is removed and recreated
 # Wrong: Using container path only
 docker run myapp:latest  # No volume specified!
 
@@ -1211,9 +1160,9 @@ docker run -v my-data:/app/data myapp:latest
 # consistency=cached/delegated are ignored on current versions.
 # Or add polling for file watchers
 docker run \
-  -v $(pwd):/app \
+  -v $(pwd):/app -w /app \
   -e CHOKIDAR_USEPOLLING=true \
-  node:18 npm run dev
+  node:22 npm run dev
 ```
 
 **4. Volume Taking Too Much Space**
@@ -1222,13 +1171,13 @@ docker run \
 # Check volume sizes
 docker system df -v
 
-# Remove unused volumes
+# Remove unused anonymous volumes; -a also deletes unused named volumes and their data
 docker volume prune
 
 # Remove specific volume
 docker volume rm volume-name
 
-# Clean everything (careful!)
+# Remove stopped containers, unused networks and images, build cache, and anonymous volumes (careful!)
 docker system prune -a --volumes
 ```
 
@@ -1262,21 +1211,27 @@ docker run --rm \
   -v my-app-data:/dest \
   alpine:latest \
   sh -c "cp -av /source/. /dest/"
+```
 
-# Step 3: Update docker-compose.yml
-# Before:
-volumes:
-  - /host/path:/app/data
+Step 3: update `docker-compose.yml`. `external: true` makes Compose use the volume created above instead of a new, project-prefixed one:
 
-# After:
+```yaml
+services:
+  app:
+    volumes:
+      # Before: - /host/path:/app/data
+      - my-app-data:/app/data
+
 volumes:
-  - my-app-data:/app/data
+  my-app-data:
+    external: true
 ```
 
 ### Backing Up and Restoring Volumes
 
 ```bash
-# Backup volume to tar file
+# Backup volume to tar file (stop the containers that write to it first;
+# for databases, prefer the native dump tool)
 docker run --rm \
   -v my-volume:/source:ro \
   -v $(pwd):/backup \
@@ -1302,17 +1257,15 @@ docker run --rm \
 ### 1. Volume Performance Tips
 
 ```yaml
-# Use local driver with optimal options
+# Place volumes on a specific fast disk (the directories must already exist)
 volumes:
   fast-volume:
     driver: local
     driver_opts:
       type: none
       o: bind
-      device: /mnt/fast-ssd/data  # Use SSD storage
+      device: /mnt/fast-ssd/data
 
-# For databases, use direct mount
-volumes:
   postgres-data:
     driver: local
     driver_opts:
@@ -1367,7 +1320,7 @@ Choosing the right Docker mount type is crucial for application performance, dev
   - Need real-time file synchronization
   - Want to edit files directly on host
   - Mounting configuration files
-  - CI/CD pipelines needing access to build artifacts
+  - Giving CI/CD jobs access to the workspace
 
 - **Use tmpfs Mounts when:**
   - Handling sensitive temporary data
@@ -1380,7 +1333,7 @@ Choosing the right Docker mount type is crucial for application performance, dev
 
 1. **Volumes are preferred for production** - Docker-managed, portable, and easy to backup
 2. **Bind mounts excel in development** - Direct access, hot reload, familiar workflow
-3. **tmpfs provides security and speed** - Perfect for temporary, sensitive data
+3. **tmpfs keeps temporary data in RAM** - Fast, and gone when the container stops
 4. **Mix approaches when appropriate** - Different needs require different solutions
 5. **Consider platform differences** - Performance varies between Linux, macOS, and Windows
 
@@ -1388,8 +1341,8 @@ Understanding these mount types and their trade-offs enables you to build more e
 
 ## Additional Resources
 
-- [Docker Official Documentation - Volumes](https://docs.docker.com/storage/volumes/)
-- [Docker Official Documentation - Bind Mounts](https://docs.docker.com/storage/bind-mounts/)
-- [Docker Official Documentation - tmpfs](https://docs.docker.com/storage/tmpfs/)
-- [Docker Compose File Reference](https://docs.docker.com/compose/compose-file/)
-- [Best Practices for Writing Dockerfiles](https://docs.docker.com/develop/dev-best-practices/)
+- [Docker Official Documentation - Volumes](https://docs.docker.com/engine/storage/volumes/)
+- [Docker Official Documentation - Bind Mounts](https://docs.docker.com/engine/storage/bind-mounts/)
+- [Docker Official Documentation - tmpfs](https://docs.docker.com/engine/storage/tmpfs/)
+- [Docker Compose File Reference](https://docs.docker.com/reference/compose-file/)
+- [Best Practices for Writing Dockerfiles](https://docs.docker.com/build/building/best-practices/)

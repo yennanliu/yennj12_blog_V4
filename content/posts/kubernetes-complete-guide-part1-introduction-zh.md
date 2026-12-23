@@ -11,7 +11,7 @@ readTime: "23 min"
 series: ["kubernetes-complete-guide"]
 ---
 
-> 本文的指令與版本以 2025-10 為準；Kubernetes 每季都有變動，請以官方文件為主。
+> 本文的指令與版本於 2026-12 查核；Kubernetes 每季都有變動，請以官方文件為主。
 
 ## 🎯 前言
 
@@ -33,7 +33,7 @@ graph TB
     A[Kubernetes] --> B[容器編排]
     A --> C[自動化部署]
     A --> D[服務發現]
-    A --> E[負載均衡]
+    A --> E[負載平衡]
     A --> F[自動擴展]
     A --> G[自我修復]
 
@@ -41,7 +41,7 @@ graph TB
     C --> C1[滾動更新<br/>零停機部署]
     D --> D1[DNS 與服務註冊]
     E --> E1[流量分發<br/>健康檢查]
-    F --> F1[水平/垂直擴展<br/>自動調度]
+    F --> F1[水平/垂直擴展<br/>自動排程]
     G --> G1[故障恢復<br/>重啟容器]
 
     style A fill:#326ce5
@@ -57,13 +57,13 @@ graph TB
 
 | 挑戰 | 傳統方式 | Kubernetes 解決方案 |
 |------|----------|---------------------|
-| **容器管理** | 手動管理每個容器 | 聲明式配置，自動管理 |
+| **容器管理** | 手動管理每個容器 | 宣告式配置，自動管理 |
 | **服務發現** | 硬編碼 IP 位址 | 內建 DNS 與服務發現 |
-| **負載均衡** | 外部負載均衡器 | 內建 Service 負載均衡 |
-| **擴展性** | 手動添加實例 | 自動水平擴展（HPA） |
+| **負載平衡** | 外部負載平衡器 | 內建 Service 負載平衡 |
+| **擴展性** | 手動新增實例 | 自動水平擴展（HPA） |
 | **故障恢復** | 人工介入 | 自我修復，自動重啟 |
 | **更新部署** | 停機維護 | 滾動更新，零停機 |
-| **資源利用** | 低效分配 | 智慧調度，資源優化 |
+| **資源利用** | 低效分配 | 智慧排程，資源優化 |
 | **配置管理** | 散落各處 | 統一的 ConfigMap/Secret |
 
 ## 🔄 為什麼需要 Kubernetes？
@@ -93,7 +93,7 @@ graph LR
 graph TB
     subgraph "Docker 生態"
         D1[Docker Engine]
-        D2[容器運行]
+        D2[容器執行]
         D3[映像管理]
         D4[Docker Compose<br/>單機編排]
     end
@@ -102,14 +102,14 @@ graph TB
         K1[容器編排]
         K2[叢集管理]
         K3[服務發現]
-        K4[負載均衡]
+        K4[負載平衡]
         K5[自動擴展]
         K6[自我修復]
         K7[配置管理]
         K8[儲存編排]
     end
 
-    D1 -.->|運行時| K1
+    D1 -.->|執行環境| K1
     D3 -.->|映像| K1
 
     style D1 fill:#0db7ed
@@ -122,10 +122,10 @@ graph TB
 |------|--------|----------------|------------|
 | **適用範圍** | 單容器 | 單機多容器 | 叢集多容器 |
 | **擴展性** | 手動 | 有限 | 自動（HPA） |
-| **負載均衡** | 需外部 | 基本支援 | 內建 Service |
+| **負載平衡** | 需外部 | 基本支援 | 內建 Service |
 | **服務發現** | 手動配置 | 容器名稱 | DNS + Service |
-| **故障恢復** | 手動 | 重啟策略 | 自動修復 |
-| **滾動更新** | 不支援 | 基本支援 | 完整支援 |
+| **故障恢復** | 重啟策略（同一台主機） | 重啟策略（同一台主機） | 自動修復，可在其他節點重建 |
+| **滾動更新** | 不支援 | 不支援（`up` 會先停舊容器再建新容器） | 完整支援 |
 | **多主機** | 不支援 | 不支援 | 原生支援 |
 | **配置管理** | 環境變數 | .env 檔案 | ConfigMap/Secret |
 | **儲存編排** | Volume | Volume | PV/PVC/StorageClass |
@@ -144,7 +144,7 @@ graph TB
 graph TB
     subgraph "Control Plane 控制平面"
         API[API Server<br/>kube-apiserver]
-        ETCD[(etcd<br/>資料存儲)]
+        ETCD[(etcd<br/>資料儲存)]
         SCHED[Scheduler<br/>kube-scheduler]
         CM[Controller Manager<br/>kube-controller-manager]
         CCM[Cloud Controller<br/>cloud-controller-manager]
@@ -198,18 +198,18 @@ graph TB
 | 元件 | 作用 | 功能說明 |
 |------|------|----------|
 | **API Server** | 前端介面 | • 接收所有 REST 請求<br/>• 驗證和處理請求<br/>• 更新 etcd<br/>• 叢集的唯一入口 |
-| **etcd** | 資料存儲 | • 分散式鍵值存儲<br/>• 儲存叢集所有狀態<br/>• 強一致性保證<br/>• 支援 watch 機制 |
-| **Scheduler** | 調度器 | • 為新 Pod 選擇節點<br/>• 考慮資源需求<br/>• 硬體約束<br/>• 親和性規則 |
+| **etcd** | 資料儲存 | • 分散式鍵值儲存<br/>• 儲存叢集所有狀態<br/>• 強一致性保證<br/>• 支援 watch 機制 |
+| **Scheduler** | 排程器 | • 為新 Pod 選擇節點<br/>• 考慮資源需求<br/>• 硬體約束<br/>• 親和性規則 |
 | **Controller Manager** | 控制器管理器 | • Node Controller<br/>• Replication Controller<br/>• Endpoints Controller<br/>• Service Account Controller |
-| **Cloud Controller** | 雲端控制器 | • 雲端服務整合<br/>• 負載均衡器<br/>• 儲存卷<br/>• 路由管理 |
+| **Cloud Controller** | 雲端控制器 | • 雲端服務整合<br/>• 負載平衡器<br/>• 儲存卷<br/>• 路由管理 |
 
 ### 工作節點元件（Node）
 
 | 元件 | 作用 | 功能說明 |
 |------|------|----------|
 | **Kubelet** | 節點代理 | • 管理 Pod 生命週期<br/>• 執行容器健康檢查<br/>• 回報節點狀態<br/>• 掛載 Volume |
-| **Kube-proxy** | 網路代理 | • 維護網路規則<br/>• 實現 Service 抽象<br/>• 負載均衡<br/>• 支援 iptables/IPVS |
-| **Container Runtime** | 容器運行時 | • 運行容器<br/>• 拉取映像<br/>• 支援 CRI 介面<br/>• containerd、CRI-O（Docker Engine 需透過 cri-dockerd，dockershim 已於 1.24 移除） |
+| **Kube-proxy** | 網路代理 | • 維護網路規則<br/>• 實現 Service 抽象<br/>• 負載平衡<br/>• 支援 iptables/nftables/IPVS |
+| **Container Runtime** | 容器執行環境 | • 執行容器<br/>• 拉取映像<br/>• 支援 CRI 介面<br/>• containerd、CRI-O（Docker Engine 需透過 cri-dockerd，dockershim 已於 1.24 移除） |
 
 ### 元件通訊流程
 
@@ -222,18 +222,18 @@ sequenceDiagram
     participant KUBELET as Kubelet
     participant RUNTIME as Container Runtime
 
-    U->>API: 1. 創建 Pod 請求
+    U->>API: 1. 建立 Pod 請求
     API->>ETCD: 2. 儲存 Pod 規格
     ETCD->>API: 3. 確認儲存
-    API->>U: 4. 返回成功
+    API->>U: 4. 回傳成功
 
-    SCHED->>API: 5. Watch 未調度 Pod
+    SCHED->>API: 5. Watch 未排程 Pod
     SCHED->>API: 6. 選擇節點並綁定
     API->>ETCD: 7. 更新 Pod 綁定資訊
 
     KUBELET->>API: 8. Watch 分配到本節點的 Pod
     KUBELET->>RUNTIME: 9. 啟動容器
-    RUNTIME->>KUBELET: 10. 容器運行
+    RUNTIME->>KUBELET: 10. 容器執行
     KUBELET->>API: 11. 回報 Pod 狀態
     API->>ETCD: 12. 更新狀態
 ```
@@ -277,17 +277,17 @@ graph TB
 |------|------|------|
 | **共享網路** | 同一 Pod 內容器共享 IP | 容器間透過 localhost 通訊 |
 | **共享儲存** | 可掛載相同的 Volume | 日誌收集、資料共享 |
-| **生命週期** | 作為一個整體管理 | 同時創建、刪除 |
-| **調度單元** | 總是被調度到同一節點 | 保證容器位置關係 |
+| **生命週期** | 作為一個整體管理 | 同時建立、刪除 |
+| **排程單元** | 總是被排程到同一節點 | 保證容器位置關係 |
 | **臨時性** | Pod 是短暫的 | IP 會變動，需要 Service |
 
 ### 2. Deployment - 應用部署
 
 **Deployment 是什麼？**
 - 管理無狀態應用的控制器
-- 聲明式更新 Pod 和 ReplicaSet
+- 宣告式更新 Pod 和 ReplicaSet
 - 支援滾動更新和回滾
-- 確保指定數量的 Pod 運行
+- 確保指定數量的 Pod 執行
 
 ```mermaid
 graph TB
@@ -312,25 +312,25 @@ graph TB
 
 | 功能 | 說明 | 指令範例 |
 |------|------|----------|
-| **創建** | 部署應用 | `kubectl create deployment` |
+| **建立** | 部署應用 | `kubectl create deployment` |
 | **擴展** | 調整副本數 | `kubectl scale deployment` |
 | **更新** | 滾動更新 | `kubectl set image` |
-| **回滾** | 返回舊版本 | `kubectl rollout undo` |
+| **回滾** | 回到舊版本 | `kubectl rollout undo` |
 | **暫停/恢復** | 控制更新流程 | `kubectl rollout pause/resume` |
 | **查看歷史** | 版本記錄 | `kubectl rollout history` |
 
-### 3. Service - 服務發現與負載均衡
+### 3. Service - 服務發現與負載平衡
 
 **Service 是什麼？**
 - 為一組 Pod 提供穩定的網路端點
-- 內建負載均衡
+- 內建負載平衡
 - 支援服務發現（DNS）
 - 解決 Pod IP 不穩定的問題
 
 ```mermaid
 graph TB
     subgraph "外部存取"
-        CLIENT[客戶端]
+        CLIENT[用戶端]
     end
 
     subgraph "Service Layer"
@@ -344,9 +344,9 @@ graph TB
     end
 
     CLIENT --> SVC
-    SVC -.->|負載均衡| P1
-    SVC -.->|負載均衡| P2
-    SVC -.->|負載均衡| P3
+    SVC -.->|負載平衡| P1
+    SVC -.->|負載平衡| P2
+    SVC -.->|負載平衡| P3
 
     DNS[CoreDNS<br/>my-service.default.svc.cluster.local]
     DNS -.-> SVC
@@ -363,7 +363,7 @@ graph TB
 |------|------|----------|----------|
 | **ClusterIP** | 叢集內部存取 | ClusterIP + Port | 後端服務 |
 | **NodePort** | 透過節點 IP 存取 | NodeIP:NodePort | 開發測試 |
-| **LoadBalancer** | 雲端負載均衡器 | 外部 IP | 生產環境（雲端） |
+| **LoadBalancer** | 雲端負載平衡器 | 外部 IP | 生產環境（雲端） |
 | **ExternalName** | DNS CNAME 映射 | DNS 名稱 | 外部服務整合 |
 
 ### 4. Volume - 資料持久化
@@ -372,16 +372,16 @@ graph TB
 
 ```mermaid
 graph TB
-    A[Volume 類型] --> B[臨時存儲]
-    A --> C[持久存儲]
-    A --> D[配置存儲]
-    A --> E[投影存儲]
+    A[Volume 類型] --> B[臨時儲存]
+    A --> C[持久儲存]
+    A --> D[配置儲存]
+    A --> E[投影儲存]
 
     B --> B1[emptyDir<br/>Pod 生命週期]
     B --> B2[hostPath<br/>節點本地路徑]
 
     C --> C1[PersistentVolume<br/>持久卷]
-    C --> C2[PersistentVolumeClaim<br/>持久卷聲明]
+    C --> C2[PersistentVolumeClaim<br/>持久卷宣告]
 
     D --> D1[ConfigMap<br/>配置資料]
     D --> D2[Secret<br/>敏感資料]
@@ -401,9 +401,9 @@ graph TB
 |------|----------|--------|----------|
 | **emptyDir** | Pod | 否 | 臨時資料、快取 |
 | **hostPath** | 節點 | 是 | 系統級存取、測試 |
-| **PV/PVC** | 獨立 | 是 | 資料庫、檔案存儲 |
+| **PV/PVC** | 獨立 | 是 | 資料庫、檔案儲存 |
 | **ConfigMap** | 獨立 | 是 | 配置檔案 |
-| **Secret** | 獨立 | 是 | 密鑰、證書 |
+| **Secret** | 獨立 | 是 | 金鑰、憑證 |
 | **NFS** | 獨立 | 是 | 共享檔案系統 |
 | **CSI** | 獨立 | 是 | 雲端儲存（EBS, Azure Disk） |
 
@@ -411,7 +411,7 @@ graph TB
 
 **Namespace 是什麼？**
 - 虛擬叢集劃分
-- 資源隔離
+- 名稱與權限的隔離範圍（網路預設互通，要靠 NetworkPolicy 限制）
 - 多租戶支援
 - 資源配額管理
 
@@ -456,7 +456,7 @@ graph LR
     subgraph "Pod 使用方式"
         ENV[環境變數]
         VOL[Volume 掛載]
-        CMD[命令行參數]
+        CMD[命令列參數]
     end
 
     CM --> ENV
@@ -477,8 +477,8 @@ graph LR
 | **用途** | 一般配置資料 | 敏感資料（密碼、金鑰） |
 | **編碼** | 明文 | Base64 編碼 |
 | **大小限制** | 1MB | 1MB |
-| **典型內容** | 配置檔、環境變數 | 密碼、API Token、TLS 證書 |
-| **安全性** | 低 | 中（需額外加密） |
+| **典型內容** | 配置檔、環境變數 | 密碼、API Token、TLS 憑證 |
+| **安全性** | 低 | Base64 不是加密；需啟用 etcd 靜態加密並以 RBAC 限制讀取 |
 
 ## 🔧 Kubernetes 安裝與設定
 
@@ -518,7 +518,7 @@ minikube start --driver=docker --cpus=2 --memory=4096
 kubectl cluster-info
 kubectl get nodes
 
-# 啟用插件
+# 啟用外掛
 minikube addons enable dashboard
 minikube addons enable metrics-server
 minikube addons enable ingress
@@ -556,7 +556,7 @@ choco install kubernetes-cli
 winget install Kubernetes.minikube
 winget install Kubernetes.kubectl
 
-# 啟動
+# 啟動（以系統管理員執行；Home 版沒有 Hyper-V，請改用 --driver=docker）
 minikube start --driver=hyperv
 
 # 驗證
@@ -607,17 +607,17 @@ kubectl config view
 # 設定命名空間
 kubectl config set-context --current --namespace=development
 
-# 添加叢集
+# 新增叢集
 kubectl config set-cluster my-cluster \
   --server=https://k8s.example.com:6443 \
   --certificate-authority=/path/to/ca.crt
 
-# 添加使用者
+# 新增使用者
 kubectl config set-credentials my-user \
   --client-certificate=/path/to/client.crt \
   --client-key=/path/to/client.key
 
-# 添加 context
+# 新增 context
 kubectl config set-context my-context \
   --cluster=my-cluster \
   --user=my-user \
@@ -625,8 +625,6 @@ kubectl config set-context my-context \
 ```
 
 ### 3. 驗證叢集健康狀態
-
-> 注意：`kubectl get componentstatuses`（`cs`）自 Kubernetes 1.19 起已棄用，新版叢集只會回傳空結果或警告；請改用 API Server 的健康端點 `kubectl get --raw /livez?verbose` 與 `/readyz?verbose`。
 
 ```bash
 # 查看叢集資訊
@@ -636,10 +634,9 @@ kubectl cluster-info
 kubectl get nodes
 kubectl describe node <node-name>
 
-# 查看元件狀態
-kubectl get componentstatuses
-# 或
-kubectl get cs
+# 查看 API Server 健康狀態（componentstatuses 自 1.19 起已棄用）
+kubectl get --raw '/livez?verbose'
+kubectl get --raw '/readyz?verbose'
 
 # 查看系統 Pod
 kubectl get pods -n kube-system
@@ -653,10 +650,10 @@ kubectl get events --all-namespaces --sort-by='.lastTimestamp'
 
 ### 4. 第一個 Kubernetes 應用
 
-**創建 Nginx Deployment：**
+**建立 Nginx Deployment：**
 
 ```bash
-# 創建 Deployment
+# 建立 Deployment
 kubectl create deployment nginx --image=nginx:latest
 
 # 查看 Deployment
@@ -672,10 +669,14 @@ kubectl expose deployment nginx --port=80 --type=NodePort
 kubectl get services
 
 # 取得服務 URL（Minikube）
+# macOS/Windows 使用 docker driver 時，此指令會佔住終端機以維持通道
 minikube service nginx --url
 
-# 測試服務
-curl $(minikube service nginx --url)
+# 測試服務（另開終端機，貼上前一步印出的 URL）
+curl http://127.0.0.1:<port>
+
+# 清除，避免與下一個範例的標籤 app=nginx 衝突
+kubectl delete deployment,service nginx
 ```
 
 **使用 YAML 檔案部署：**
@@ -700,7 +701,7 @@ spec:
     spec:
       containers:
       - name: nginx
-        image: nginx:1.24
+        image: nginx:1.28
         ports:
         - containerPort: 80
         resources:
@@ -729,10 +730,10 @@ spec:
 **部署應用：**
 
 ```bash
-# 應用 YAML
+# 套用 YAML
 kubectl apply -f nginx-deployment.yaml
 
-# 查看資源
+# 查看資源（Minikube 的 LoadBalancer 需另開終端機執行 minikube tunnel 才會有 EXTERNAL-IP）
 kubectl get deployments,pods,services
 
 # 查看詳細資訊
@@ -777,7 +778,7 @@ graph TB
 
 | 特性 | 命令式（Imperative） | 宣告式（Declarative） |
 |------|---------------------|---------------------|
-| **命令方式** | `kubectl create`, `run` | `kubectl apply` |
+| **指令方式** | `kubectl create`, `run` | `kubectl apply` |
 | **配置檔案** | 不需要 | YAML/JSON |
 | **版本控制** | 困難 | 容易（Git） |
 | **可重複性** | 低 | 高 |
@@ -865,7 +866,7 @@ graph TB
 ```mermaid
 graph TB
     A[第一階段<br/>基礎概念] --> B[第二階段<br/>核心資源]
-    B --> C[第三階段<br/>網路與存儲]
+    B --> C[第三階段<br/>網路與儲存]
     C --> D[第四階段<br/>配置與安全]
     D --> E[第五階段<br/>進階功能]
     E --> F[第六階段<br/>生產實踐]
@@ -894,7 +895,6 @@ graph TB
 
 **互動式學習：**
 - [Play with Kubernetes](https://labs.play-with-k8s.com/)
-- Katacoda Kubernetes Scenarios（已於 2022 年關站，僅供參考舊教材名稱）
 - [Kubernetes by Example](https://kubernetesbyexample.com/)
 
 **認證考試：**
@@ -910,8 +910,8 @@ graph TB
 
 | 層級 | Docker | Kubernetes |
 |------|--------|------------|
-| **定位** | 容器運行時 | 容器編排平台 |
-| **作用** | 運行單個容器 | 管理多個容器 |
+| **定位** | 容器建置與執行工具 | 容器編排平台 |
+| **作用** | 執行單個容器 | 管理多個容器 |
 | **範圍** | 單機 | 叢集 |
 | **關係** | Docker 建置的 OCI 映像檔可直接部署到 K8s；K8s 執行時使用 containerd / CRI-O，而非 Docker Engine | |
 
@@ -922,11 +922,11 @@ graph TB
 - 需要自動擴展
 - 多環境部署（dev/staging/prod）
 - 需要高可用性
-- 容器數量超過 10 個
+- 服務需要跨多台主機執行
 
 **不需要 K8s：**
 - 單體應用
-- 小型專案（<5 個容器）
+- 一台主機就足夠的小型專案
 - 學習階段（可用 Docker Compose）
 - 資源有限（管理開銷大）
 
@@ -943,12 +943,12 @@ graph TB
 
 **學習難度分析：**
 
-| 階段 | 難度 | 時間 | 內容 |
-|------|------|------|------|
-| **基礎** | ⭐⭐ | 1-2週 | Pod, Deployment, Service |
-| **中級** | ⭐⭐⭐ | 1-2月 | Volume, ConfigMap, Ingress |
-| **進階** | ⭐⭐⭐⭐ | 3-6月 | StatefulSet, Operator, CRD |
-| **專家** | ⭐⭐⭐⭐⭐ | 6月+ | 叢集管理、調優、安全 |
+| 階段 | 難度 | 內容 |
+|------|------|------|
+| **基礎** | ⭐⭐ | Pod, Deployment, Service |
+| **中級** | ⭐⭐⭐ | Volume, ConfigMap, Ingress |
+| **進階** | ⭐⭐⭐⭐ | StatefulSet, Operator, CRD |
+| **專家** | ⭐⭐⭐⭐⭐ | 叢集管理、調校、安全 |
 
 **學習建議：**
 1. 先掌握 Docker 基礎
@@ -959,15 +959,11 @@ graph TB
 
 ### Q5: 生產環境需要多少資源？
 
-**最小叢集配置（小型）：**
-- **Control Plane**：2 CPU, 4GB RAM
-- **Worker Node** × 3：2 CPU, 4GB RAM each
-- **總計**：8 CPU, 16GB RAM
+沒有通用的數字，要依工作負載估算。規劃時先確認三件事：
 
-**推薦配置（中型）：**
-- **Control Plane**：4 CPU, 8GB RAM
-- **Worker Node** × 5：4 CPU, 8GB RAM each
-- **總計**：24 CPU, 48GB RAM
+- **Control Plane**：kubeadm 的最低要求是每台 2 CPU、2GB RAM。單一 Control Plane 節點不是高可用，生產環境通常用 3 台（etcd 需要過半數存活），或直接使用雲端託管的控制平面。
+- **Worker Node**：把所有 Pod 的 `requests` 加總，再加上系統元件與 DaemonSet 的用量，並預留至少一台節點故障時的容量。
+- **驗證**：上線後用 `kubectl top nodes` 與監控資料校正，而不是沿用初始估計。
 
 ## 🎉 總結
 
@@ -988,7 +984,7 @@ graph TB
 3. **核心概念**
    - Pod：最小部署單元
    - Deployment：應用部署管理
-   - Service：服務發現與負載均衡
+   - Service：服務發現與負載平衡
    - Volume：資料持久化
    - Namespace：資源隔離
    - ConfigMap/Secret：配置管理
@@ -1001,7 +997,7 @@ graph TB
 ### 關鍵要點
 
 - Kubernetes 是容器編排的事實標準
-- 聲明式配置是最佳實踐
+- 宣告式配置是最佳實踐
 - 標籤與選擇器是資源管理的核心
 - 從簡單開始，循序漸進
 
@@ -1013,5 +1009,3 @@ graph TB
 - 儲存管理（PV、PVC、StorageClass）
 - ConfigMap 與 Secret 實務應用
 - kubectl 進階操作與技巧
-
-掌握這些基礎概念後，您將能夠理解 Kubernetes 的運作原理，為後續深入學習打下堅實的基礎！

@@ -9,7 +9,7 @@ description: "完整的 Claude Code 最佳實踐指南：從基礎使用到進�
 readTime: "24 min"
 ---
 
-本文對 Claude Code 功能的描述以 2026-01 的文件為準，產品每月更新。
+本文對 Claude Code 功能的描述於 2026-12 對照官方文件查核，產品更新頻繁，指令與工具名稱請以[官方文件](https://code.claude.com/docs/)為準。
 
 Claude Code 作為 Anthropic 官方推出的 AI 驅動開發工具，正在改變軟體開發的工作方式。然而，要充分發揮其潛力，需要掌握正確的使用方法和最佳實踐。本文彙整了 20 個實用技巧，幫助開發者更有效地使用 Claude Code。
 
@@ -34,43 +34,40 @@ Claude: [讀取後發現需要其他檔案]
 Claude: [一次性理解問題背景，高效解決]
 ```
 
-**效率差異：**
-- 錯誤方式：5-10 次對話來回，耗時 10-15 分鐘
-- 最佳實踐：1-2 次對話，耗時 2-3 分鐘
-- **效率提升：以上述情境粗估約 5 倍**（示意估算，非實測數據，實際依任務而異）
+差別在於來回次數：第一次就給足檔案、行號、錯誤訊息與懷疑的方向，Claude 可以直接開始診斷，不必先花幾輪釐清問題。
 
 ## 📋 最佳實踐總覽
 
 本文將最佳實踐分為五大類別：
 
 ```
-┌─────────────────────────────────────────────────────┐
-│           Claude Code 最佳實踐架構                  │
-│                                                     │
-│  ┌────────────────┐      ┌────────────────┐       │
-│  │  溝通技巧      │      │  專案管理      │       │
-│  │                │      │                │       │
-│  │ • 清晰指令     │      │ • 檔案組織     │       │
-│  │ • 提供背景     │      │ • 版本控制     │       │
-│  │ • 分步驟       │      │ • 文檔維護     │       │
-│  └────────────────┘      └────────────────┘       │
-│                                                     │
-│  ┌────────────────┐      ┌────────────────┐       │
-│  │  效率優化      │      │  品質保證      │       │
-│  │                │      │                │       │
-│  │ • Context 管理 │      │ • 程式碼審查   │       │
-│  │ • 工具使用     │      │ • 測試策略     │       │
-│  │ • 批次處理     │      │ • 安全檢查     │       │
-│  └────────────────┘      └────────────────┘       │
-│                                                     │
-│  ┌────────────────┐                                │
-│  │  團隊協作      │                                │
-│  │                │                                │
-│  │ • 共享規範     │                                │
-│  │ • 知識傳承     │                                │
-│  │ • 工作流程     │                                │
-│  └────────────────┘                                │
-└─────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────┐
+│             Claude Code 最佳實踐架構             │
+│                                                  │
+│  ┌────────────────┐      ┌────────────────┐      │
+│  │  溝通技巧      │      │  專案管理      │      │
+│  │                │      │                │      │
+│  │ • 清晰指令     │      │ • 檔案組織     │      │
+│  │ • 提供背景     │      │ • 版本控制     │      │
+│  │ • 分步驟       │      │ • 文件維護     │      │
+│  └────────────────┘      └────────────────┘      │
+│                                                  │
+│  ┌────────────────┐      ┌────────────────┐      │
+│  │  效率優化      │      │  品質保證      │      │
+│  │                │      │                │      │
+│  │ • Context 管理 │      │ • 程式碼審查   │      │
+│  │ • 工具使用     │      │ • 測試策略     │      │
+│  │ • 批次處理     │      │ • 安全檢查     │      │
+│  └────────────────┘      └────────────────┘      │
+│                                                  │
+│  ┌────────────────┐                              │
+│  │  團隊協作      │                              │
+│  │                │                              │
+│  │ • 共享規範     │                              │
+│  │ • 知識傳承     │                              │
+│  │ • 工作流程     │                              │
+│  └────────────────┘                              │
+└──────────────────────────────────────────────────┘
 ```
 
 ## 🗣️ 類別一：有效溝通技巧
@@ -208,36 +205,36 @@ the same email address
 ```markdown
 任務：實作使用者認證系統
 
-【Step 1: 資料庫設計】（15 分鐘）
+【Step 1: 資料庫設計】
 - 設計 User schema（Prisma）
 - 包含必要欄位：email, password hash, roles
 - 建立 migration
 
-【Step 2: 註冊功能】（20 分鐘）
+【Step 2: 註冊功能】
 - POST /api/auth/register endpoint
 - Email 驗證
 - 密碼雜湊（bcrypt）
 - 寫入資料庫
 - 單元測試
 
-【Step 3: 登入功能】（20 分鐘）
+【Step 3: 登入功能】
 - POST /api/auth/login endpoint
 - 驗證憑證
 - 產生 JWT token
 - 單元測試
 
-【Step 4: JWT 中介層】（15 分鐘）
+【Step 4: JWT 中介層】
 - 建立 authenticateToken middleware
 - 驗證 token 有效性
 - 將 user 資訊附加到 request
 
-【Step 5: 保護路由】（10 分鐘）
+【Step 5: 保護路由】
 - 套用 middleware 到需要認證的路由
 - 測試保護機制
 
-【Step 6: 前端整合】（30 分鐘）
+【Step 6: 前端整合】
 - 登入/註冊表單
-- Token 儲存（localStorage）
+- Token 儲存（httpOnly + Secure + SameSite cookie；放 localStorage 會被 XSS 直接讀走）
 - API 呼叫攔截器
 - 錯誤處理
 
@@ -270,7 +267,7 @@ export async function getProducts(req: Request, res: Response) {
 }
 
 請建立類似的 getUsers endpoint，但需要：
-1. 只返回 active users
+1. 只回傳 active users
 2. Include user's roles 和 profile
 3. 支援 pagination（page, limit 參數）
 4. 加入 search 功能（by email or name）"
@@ -320,7 +317,7 @@ src/
 └── config/            # 設定檔
 
 【原則】
-✓ 按功能分組，而非檔案類型
+✓ 沿用專案既有的分組方式，並保持一致
 ✓ 每個資料夾有明確的職責
 ✓ 避免巢狀超過 3 層
 ✓ 相關檔案放在一起
@@ -372,7 +369,7 @@ const userCount = ...
 
 ### 8. 用 permissions.deny 排除不需讀取的檔案
 
-Claude Code 沒有 `.claudeignore` 這種檔案；要阻止 Claude 讀取特定檔案（尤其是機密），請在專案的 `.claude/settings.json` 設定 `permissions.deny`：
+Claude Code 沒有 `.claudeignore` 這種檔案；要阻止 Claude 讀取特定檔案（尤其是機密），請在專案的 `.claude/settings.json` 設定 `permissions.deny`。規則會套用到 Read 等檔案工具，以及 Claude Code 能辨識的 Bash 讀檔指令（例如 `cat .env`），但擋不住自行開檔的腳本，因此不是完整的安全邊界。真正的機密應放在專案目錄之外，或再啟用 [sandbox](https://code.claude.com/docs/en/sandboxing)：
 
 **範例 `.claude/settings.json`：**
 
@@ -407,73 +404,45 @@ Claude Code 沒有 `.claudeignore` 這種檔案；要阻止 Claude 讀取特定�
 - 原始碼檔案
 - 設定檔（tsconfig.json, package.json）
 - 測試檔案
-- 文檔檔案
+- 文件檔案
 ```
 
-### 9. 保持程式碼庫的文檔更新
+### 9. 保持程式碼庫的文件更新
 
-**必要的文檔類型：**
+先建立 `CLAUDE.md`：它放在專案根目錄，Claude Code 每次開啟 session 都會自動載入。執行 `/init` 可以產生初稿，再補上建置與測試指令、程式碼慣例、不可修改的區域。README 不會自動載入，內容要由 Claude 自行讀取或在 `CLAUDE.md` 裡以 `@README.md` 引用。
+
+**常見的文件類型：**
 
 ```markdown
 專案根目錄/
+├── CLAUDE.md              # 給 Claude Code 的專案說明（自動載入）
 ├── README.md              # 專案概述、快速開始
 ├── CONTRIBUTING.md        # 貢獻指南
 ├── ARCHITECTURE.md        # 架構說明
 └── docs/
-    ├── API.md            # API 文檔
+    ├── API.md            # API 文件
     ├── DEPLOYMENT.md     # 部署指南
     └── DEVELOPMENT.md    # 開發指南
 ```
 
-**README.md 範本：**
+**CLAUDE.md 範本：**
 
 ```markdown
 # 專案名稱
 
-簡短的專案描述（1-2 句話）
+React 18 + TypeScript 前端，REST API，狀態管理用 Zustand。
 
-## 🚀 快速開始
+## 指令
+- 啟動開發伺服器：`npm run dev`
+- 執行單一測試：`npm test -- <檔名>`
+- 提交前必跑：`npm run lint && npm test`
 
-\`\`\`bash
-# 安裝依賴
-npm install
+## 慣例
+- API 呼叫一律透過 `src/services/`，元件內不直接用 axios
+- 新元件要附測試
 
-# 啟動開發伺服器
-npm run dev
-
-# 執行測試
-npm test
-\`\`\`
-
-## 📁 專案結構
-
-\`\`\`
-src/
-├── components/    # React 元件
-├── services/      # API 服務
-└── utils/         # 工具函式
-\`\`\`
-
-## 🔧 技術棧
-
-- **前端**: React 18 + TypeScript
-- **狀態管理**: Zustand
-- **樣式**: Tailwind CSS
-- **API**: REST + Axios
-
-## 📝 主要功能
-
-1. 使用者認證（JWT）
-2. 資料視覺化（Chart.js）
-3. 即時通知（WebSocket）
-
-## 🤝 貢獻指南
-
-請參閱 `CONTRIBUTING.md`
-
-## 📄 授權
-
-MIT License
+## 不要修改
+- `src/generated/`（由 schema 自動產生）
 ```
 
 ### 10. 定期進行程式碼審查（Code Review）
@@ -481,8 +450,8 @@ MIT License
 **使用 Claude Code 進行 Code Review：**
 
 ```bash
-# 使用 /review-pr 技能
-/review-pr 123
+# 使用內建的 /code-review，後面接 PR 編號
+/code-review 123
 
 # 或明確指示審查重點
 "審查 Pull Request #123，重點檢查：
@@ -490,14 +459,12 @@ MIT License
 2. 效能問題（N+1 queries, 記憶體洩漏）
 3. 程式碼品質（複雜度、可讀性）
 4. 測試覆蓋率
-5. 文檔完整性"
+5. 文件完整性"
 ```
 
-**自動化 Code Review 檢查清單：**
+**PR 檢查清單範本（`.github/PULL_REQUEST_TEMPLATE.md`）：**
 
-```typescript
-// 建立 .github/PULL_REQUEST_TEMPLATE.md
-
+```markdown
 ## 變更描述
 <!-- 描述這次 PR 的變更內容 -->
 
@@ -505,14 +472,14 @@ MIT License
 - [ ] Bug 修復
 - [ ] 新功能
 - [ ] 重構
-- [ ] 文檔更新
+- [ ] 文件更新
 - [ ] 效能優化
 
 ## 檢查清單
 - [ ] 程式碼遵循專案風格指南
 - [ ] 已新增/更新相關測試
 - [ ] 所有測試通過
-- [ ] 已更新文檔
+- [ ] 已更新文件
 - [ ] 無安全性疑慮
 - [ ] 已執行 ESLint/Prettier
 - [ ] PR 標題清楚描述變更
@@ -538,19 +505,19 @@ date-fns 而非 moment.js"
 // 4. Bash Tool - 執行命令
 "執行 npm test 檢查測試結果"
 
-// 5. Grep Tool - 搜尋程式碼
+// 5. 搜尋程式碼與檔案
 "在整個專案中搜尋所有使用 'localStorage' 的地方"
-
-// 6. Glob Tool - 尋找檔案
 "找出所有 .test.ts 檔案"
 ```
+
+不需要指定工具名稱，Claude 會自行挑選。以搜尋為例，Windows 上使用 Grep 與 Glob 工具，macOS 與 Linux 預設則透過 Bash 執行搜尋指令。重點是把目標與範圍說清楚。
 
 **工具使用最佳實踐：**
 
 ```
 ✅ 有效使用：
-"使用 Grep 找出所有包含 'TODO' 的檔案，然後逐一處理"
-"用 Glob 列出所有 React 元件，檢查哪些缺少 PropTypes"
+"找出所有包含 'TODO' 的檔案，然後逐一處理"
+"列出 src/components 下的 React 元件，檢查哪些沒有測試檔"
 
 ❌ 無效使用：
 "搜尋整個專案" （太模糊）
@@ -576,7 +543,7 @@ OrderCard, CommentCard），統一：
 3. 套用統一的樣式結構
 4. 加入 data-testid 屬性
 
-請使用 Glob 找出所有 *Card.tsx 檔案並逐一處理"
+請找出所有 *Card.tsx 檔案並逐一處理"
 ```
 
 **批次任務規劃：**
@@ -587,7 +554,7 @@ OrderCard, CommentCard），統一：
 任務：將所有 API 呼叫從 fetch 遷移到 axios
 
 Step 1: 掃描識別
-- 使用 Grep 找出所有包含 'fetch(' 的檔案
+- 找出所有包含 'fetch(' 的檔案
 - 列出受影響的檔案清單
 
 Step 2: 建立遷移計畫
@@ -607,10 +574,9 @@ Step 4: 驗證
 
 **建立自訂 Skill 範例：**
 
-Skill 是放在 `.claude/skills/<name>/` 的資料夾，核心是一份帶 YAML front matter 的 `SKILL.md`；Claude 會依 `description` 判斷何時載入：
+Skill 是放在 `.claude/skills/<name>/` 的資料夾，核心是一份帶 YAML front matter 的 `SKILL.md`；Claude 會依 `description` 判斷何時載入。下例是 `.claude/skills/create-react-component/SKILL.md`，front matter 的 `---` 必須在檔案第一行：
 
 ```markdown
-<!-- .claude/skills/create-react-component/SKILL.md -->
 ---
 name: create-react-component
 description: 建立標準的 React 元件（含測試和 Storybook 故事）。當使用者要求新增 React 元件時使用。
@@ -632,6 +598,7 @@ description: 建立標準的 React 元件（含測試和 Storybook 故事）。�
 
 ```text
 使用者: 幫我建立一個有狀態的 UserAvatar 元件
+# 也可以直接輸入 /create-react-component UserAvatar
 
 # 結果：Claude 載入 create-react-component Skill，自動產生
 # - UserAvatar.tsx
@@ -644,20 +611,20 @@ description: 建立標準的 React 元件（含測試和 Storybook 故事）。�
 
 **VS Code 設定範例：**
 
-```json
+```jsonc
 // .vscode/settings.json
 {
   // 編輯器設定
   "editor.formatOnSave": true,
   "editor.codeActionsOnSave": {
-    "source.fixAll.eslint": true
+    "source.fixAll.eslint": "explicit"
   },
 
   // TypeScript 設定
   "typescript.tsdk": "node_modules/typescript/lib",
   "typescript.enablePromptUseWorkspaceTsdk": true,
 
-  // 檔案排除（與 .claude/settings.json 的 permissions.deny 同步）
+  // 只影響 VS Code 檔案總管的顯示，不會限制 Claude Code 讀取
   "files.exclude": {
     "**/node_modules": true,
     "**/dist": true,
@@ -668,13 +635,13 @@ description: 建立標準的 React 元件（含測試和 Storybook 故事）。�
 
 **推薦的 VS Code 擴充套件：**
 
-```json
+```jsonc
+// .vscode/extensions.json
 {
   "recommendations": [
     "anthropic.claude-code",         // Claude Code 官方擴充
     "dbaeumer.vscode-eslint",        // ESLint
     "esbenp.prettier-vscode",        // Prettier
-    "ms-vscode.vscode-typescript-next", // TypeScript
     "bradlc.vscode-tailwindcss",     // Tailwind CSS
     "formulahendry.auto-rename-tag", // HTML 標籤重命名
     "streetsidesoftware.code-spell-checker" // 拼字檢查
@@ -682,12 +649,14 @@ description: 建立標準的 React 元件（含測試和 Storybook 故事）。�
 }
 ```
 
-### 15. 使用 Todo List 追蹤進度
+### 15. 使用任務清單追蹤進度
 
-**何時使用 TodoWrite 工具：**
+任務清單由 `TaskCreate`、`TaskUpdate` 等工具維護（舊版是 `TodoWrite`，現已預設停用）。是否預設提供依模型而定，見[官方說明](https://code.claude.com/docs/en/tools-reference)。沒有提供時，直接請 Claude 把計畫寫成一份 Markdown checklist，效果相同。
+
+**何時使用任務清單：**
 
 ```typescript
-// ✅ 應該使用 Todo List 的情況：
+// ✅ 應該使用任務清單的情況：
 
 // 1. 複雜的多步驟任務
 "實作使用者認證系統（包含註冊、登入、JWT、密碼重設）"
@@ -698,7 +667,7 @@ description: 建立標準的 React 元件（含測試和 Storybook 故事）。�
 // 3. 有多個子任務的重構工作
 "重構整個資料層以使用 TypeScript"
 
-// ❌ 不需要 Todo List 的情況：
+// ❌ 不需要任務清單的情況：
 
 // 1. 簡單的單一修改
 "修正 Button 元件的樣式"
@@ -710,10 +679,10 @@ description: 建立標準的 React 元件（含測試和 Storybook 故事）。�
 "解釋這個函式的作用"
 ```
 
-**Todo List 使用範例：**
+**任務清單範例（示意）：**
 
 ```typescript
-// Claude 會自動建立並管理 Todo List
+// 請 Claude 建立任務清單並隨進度更新
 
 任務：實作使用者認證系統
 
@@ -755,7 +724,7 @@ description: 建立標準的 React 元件（含測試和 Storybook 故事）。�
 - 資料庫查詢
 - 快取機制
 
-【期望覆蓋率】
+【期望覆蓋率】（門檻依專案調整）
 - 語句覆蓋率 > 90%
 - 分支覆蓋率 > 85%
 - 函式覆蓋率 = 100%"
@@ -796,7 +765,7 @@ description: 建立標準的 React 元件（含測試和 Storybook 故事）。�
 ✓ Content Security Policy
 
 【認證與授權】
-✓ 密碼雜湊（bcrypt, 不是 MD5）
+✓ 密碼雜湊（Argon2id 或 bcrypt，不是 MD5/SHA-256）
 ✓ JWT token 驗證
 ✓ 角色權限檢查
 ✓ Rate limiting
@@ -808,7 +777,7 @@ description: 建立標準的 React 元件（含測試和 Storybook 故事）。�
 
 【依賴套件】
 ✓ 無已知漏洞的套件
-✓ 套件版本為最新穩定版"
+✓ 套件版本仍在維護期內，並有 lockfile"
 ```
 
 **常見安全漏洞範例：**
@@ -822,8 +791,8 @@ app.get('/user/:id', (req, res) => {
 
 // ✅ 安全的程式碼
 app.get('/user/:id', async (req, res) => {
-  const userId = parseInt(req.params.id);
-  if (isNaN(userId)) {
+  const userId = Number(req.params.id);  // parseInt('12abc') 會得到 12，所以不用它
+  if (!Number.isInteger(userId) || userId <= 0) {
     return res.status(400).json({ error: 'Invalid user ID' });
   }
 
@@ -831,13 +800,14 @@ app.get('/user/:id', async (req, res) => {
     'SELECT * FROM users WHERE id = ?',
     [userId]
   );
+  res.json(user);  // 正式環境還要檢查登入者是否有權讀取這位使用者
 });
 
 // 請 Claude Code 檢查
 "審查上述程式碼的安全性，並提供改善建議"
 ```
 
-### 18. 要求性能優化說明
+### 18. 要求效能優化說明
 
 **效能分析要求：**
 
@@ -850,9 +820,9 @@ app.get('/user/:id', async (req, res) => {
 - 每次篩選都重新渲染整個表格
 
 【請執行】
-1. 使用 React DevTools Profiler 識別瓶頸
+1. 根據我附上的 React DevTools Profiler 匯出檔識別瓶頸
 2. 列出效能問題清單
-3. 提供優化方案（含預期改善幅度）
+3. 提供優化方案，並說明如何量測每項改善
 4. 實作最有效的 3 個優化
 5. 測試優化後的效能
 
@@ -882,12 +852,20 @@ function DataTable({ data }) {
   );
 }
 
-// ✅ 效能優化
+// ✅ 效能優化（react-window 1.x API；2.x 改為 List 元件，寫法不同）
 import { memo, useMemo, useCallback } from 'react';
 import { FixedSizeList } from 'react-window';
 
-const Row = memo(({ data, onEdit }) => {
-  return <tr>{/* ... */}</tr>;
+// 定義在元件外並用 memo 包起來；style 決定每列的位置，一定要套用。
+// 虛擬清單以 div 絕對定位，因此不能使用 <tr>
+const Row = memo(({ index, style, data }) => {
+  const item = data.items[index];
+  return (
+    <div style={style}>
+      {item.name}
+      <button onClick={() => data.onEdit(item)}>編輯</button>
+    </div>
+  );
 });
 
 function DataTable({ data }) {
@@ -895,23 +873,19 @@ function DataTable({ data }) {
     // 處理編輯
   }, []);
 
-  const sortedData = useMemo(() => {
-    return data.sort((a, b) => a.id - b.id);
-  }, [data]);
+  // 先複製再排序：sort() 會直接改動傳入的 props
+  const items = useMemo(() => [...data].sort((a, b) => a.id - b.id), [data]);
+  const itemData = useMemo(() => ({ items, onEdit: handleEdit }), [items, handleEdit]);
 
   return (
     <FixedSizeList
       height={600}
-      itemCount={sortedData.length}
+      width="100%"
+      itemCount={items.length}
       itemSize={50}
+      itemData={itemData}
     >
-      {({ index, style }) => (
-        <Row
-          style={style}
-          data={sortedData[index]}
-          onEdit={handleEdit}
-        />
-      )}
+      {Row}
     </FixedSizeList>
   );
 }
@@ -926,9 +900,8 @@ function DataTable({ data }) {
 
 【輸入驗證】
 - 金額必須 > 0
-- 信用卡號碼格式檢查
-- CVV 長度檢查
-- 過期日期驗證
+- 只接收支付服務商前端 SDK 產生的 payment token，
+  卡號與 CVV 不經過我們的伺服器
 
 【錯誤情境處理】
 - 網路逾時（30 秒）
@@ -939,14 +912,15 @@ function DataTable({ data }) {
 - 信用卡被拒
 
 【重試策略】
+- 每筆交易帶 idempotency key，避免重試造成重複扣款
 - 網路錯誤：重試 3 次，指數退避
 - 5xx 錯誤：重試 2 次
-- 4xx 錯誤：不重試，直接返回錯誤
+- 4xx 錯誤：不重試，直接回傳錯誤
 
 【日誌記錄】
 - 成功交易：記錄金額、時間
 - 失敗交易：記錄錯誤原因、重試次數
-- 敏感資訊：遮罩信用卡號（只顯示後 4 碼）"
+- 敏感資訊：不記錄 token 與完整卡號（最多後 4 碼）"
 ```
 
 **邊界測試範例：**
@@ -984,22 +958,22 @@ describe('calculateDiscount', () => {
 });
 ```
 
-### 20. 要求程式碼文檔
+### 20. 要求程式碼文件
 
-**文檔要求範例：**
+**文件要求範例：**
 
 ```typescript
-"為 src/services/emailService.ts 新增完整的 JSDoc 文檔：
+"為 src/services/emailService.ts 新增完整的 JSDoc 文件：
 
 【要求】
 - 每個 public 函式都要有 JSDoc
-- 描述函式用途、參數、返回值
+- 描述函式用途、參數、回傳值
 - 包含使用範例
 - 說明可能拋出的錯誤
 - 標註 @since 版本資訊"
 ```
 
-**良好的文檔範例：**
+**良好的文件範例：**
 
 ```typescript
 /**
@@ -1065,7 +1039,7 @@ export async function sendWelcomeEmail(
 - 使用 Prettier 格式化
 - 優先使用 TypeScript
 
-### 文檔要求
+### 文件要求
 - 所有 public API 必須有 JSDoc
 - 複雜邏輯需要註解說明
 - README 保持更新
@@ -1076,7 +1050,7 @@ export async function sendWelcomeEmail(
 feat: 新增使用者認證功能
 fix: 修復登入按鈕樣式
 refactor: 重構資料處理邏輯
-docs: 更新 API 文檔
+docs: 更新 API 文件
 test: 新增單元測試
 
 ### Branch 命名
@@ -1090,7 +1064,7 @@ docs/api-documentation
 - 安全性檢查
 - 效能考量
 - 測試覆蓋率
-- 文檔完整性
+- 文件完整性
 - 程式碼可讀性
 
 ## 4. 使用 Claude Code 的時機
@@ -1099,7 +1073,7 @@ docs/api-documentation
 - 實作新功能
 - 重構舊程式碼
 - 撰寫測試
-- 文檔生成
+- 文件生成
 - Bug 診斷
 
 ⚠️ 謹慎使用：
@@ -1126,7 +1100,7 @@ docs/api-documentation
 ☐ 專案結構清晰且合邏輯
 ☐ 檔案命名具描述性
 ☐ `.claude/settings.json` 的 permissions.deny 已排除機密與產物
-☐ README 文檔完整
+☐ CLAUDE.md 已建立並保持簡短、正確
 ☐ 編輯器整合已設定
 ```
 
@@ -1137,7 +1111,7 @@ docs/api-documentation
 ☐ 進行安全性審查
 ☐ 效能已優化
 ☐ 錯誤處理完整
-☐ 文檔齊全
+☐ 文件齊全
 ```
 
 ## 🎯 實戰範例：完整開發流程
@@ -1176,11 +1150,10 @@ src/
 【要求】
 1. 包含完整的錯誤處理
 2. 撰寫單元測試（Jest）
-3. 加入 JSDoc 文檔
+3. 加入 JSDoc 文件
 4. 遵循 RESTful API 慣例"
 
-// Step 2: 使用 Todo List 追蹤進度
-// Claude Code 會自動建立：
+// Step 2: 使用任務清單追蹤進度（示意）
 // ✓ 建立 User type 定義
 // ✓ 實作 auth validator
 // 🔄 實作 userService.createUser()
@@ -1192,13 +1165,13 @@ src/
 // 每個步驟完成後執行測試
 
 // Step 4: Code Review
-"/review-pr --focus=security,performance,tests"
+"/code-review high"  // 審查目前的 diff；安全性可另外執行 /security-review
 
-// Step 5: 文檔更新
-"更新 API.md，新增註冊 endpoint 的文檔"
+// Step 5: 文件更新
+"更新 API.md，新增註冊 endpoint 的文件"
 
 // Step 6: Commit
-"/commit"
+"把這次的變更 commit，訊息遵循 Conventional Commits"
 ```
 
 ## 🚀 結論：持續改進
@@ -1208,24 +1181,24 @@ src/
 ### **進階技巧學習路徑：**
 
 ```
-初級（1-2 週）
+初級
 ├─ 基本指令使用
 ├─ 檔案讀寫操作
 └─ 簡單的程式碼修改
 
-中級（1 個月）
+中級
 ├─ 複雜任務分解
 ├─ 多檔案協調
-├─ 測試與文檔
+├─ 測試與文件
 └─ Sub-agent 使用
 
-高級（2-3 個月）
+進階
 ├─ 自訂 Skills
 ├─ MCP 整合
 ├─ 工作流程優化
 └─ 團隊協作規範
 
-專家級（持續）
+專家級
 ├─ 架構設計諮詢
 ├─ 效能深度優化
 ├─ 安全審計
@@ -1237,13 +1210,13 @@ src/
 1. **Claude Code 是助手，不是替代品** - 仍需人工判斷和決策
 2. **明確溝通比速度重要** - 花時間寫清楚需求可節省後續時間
 3. **持續驗證和測試** - 不要盲目信任 AI 生成的程式碼
-4. **文檔和註解很重要** - 幫助 Claude 理解專案背景
+4. **文件和註解很重要** - 幫助 Claude 理解專案背景
 5. **從錯誤中學習** - 記錄有效和無效的提示方式
 
 ### **下一步行動：**
 
 ```markdown
-☐ 檢視並更新專案的 README.md
+☐ 執行 `/init` 建立 CLAUDE.md，並補上專案慣例
 ☐ 在 `.claude/settings.json` 設定 permissions.deny
 ☐ 設定編輯器整合
 ☐ 與團隊分享使用規範
@@ -1259,5 +1232,3 @@ src/
 - [深入理解 Claude Code Context Window](/posts/claude-code-context-window-deep-dive-zh/)
 - [Claude Code 開發工作流程完整指南](/posts/claude-code-development-workflow-zh/)
 - [深入理解 Claude Code 架構](/posts/claude-code-architecture-explained-zh/)
-
-**標籤**: #claude-code #最佳實踐 #AI開發 #提示工程 #開發效率 #程式設計

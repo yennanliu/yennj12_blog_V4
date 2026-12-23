@@ -119,6 +119,8 @@ graph TD
 # Redis Master Configuration
 port 6379
 bind 0.0.0.0
+# Name other nodes and clients use to reach this one (see the address trap below)
+replica-announce-ip redis-master
 
 # Persistence
 save 900 1
@@ -128,18 +130,20 @@ save 60 10000
 # Replication
 replica-serve-stale-data yes
 replica-read-only yes
+min-replicas-to-write 1
+min-replicas-max-lag 10
 
-# Security
-requirepass "redis_master_password"
-masterauth "redis_master_password"
+# Security: every node may become master, so all nodes share one password
+requirepass "change_me_redis"
+masterauth "change_me_redis"
 
 # Memory management
 maxmemory 2gb
 maxmemory-policy allkeys-lru
 
-# Logging
+# Logging (empty = stdout, read it with docker logs)
 loglevel notice
-logfile "/var/log/redis/redis-master.log"
+logfile ""
 
 # Network
 timeout 0
@@ -148,12 +152,12 @@ tcp-keepalive 300
 # Persistence tuning
 rdbcompression yes
 rdbchecksum yes
-dbfilename "dump-master.rdb"
-dir "/data/redis"
+dbfilename "dump.rdb"
+dir "/data"
 
 # AOF
 appendonly yes
-appendfilename "appendonly-master.aof"
+appendfilename "appendonly.aof"
 appendfsync everysec
 no-appendfsync-on-rewrite no
 auto-aof-rewrite-percentage 100
@@ -166,62 +170,71 @@ auto-aof-rewrite-min-size 64mb
 # Redis Replica Configuration
 port 6380
 bind 0.0.0.0
+replica-announce-ip redis-replica-1
 
 # Replication
 replicaof redis-master 6379
 replica-serve-stale-data yes
 replica-read-only yes
+min-replicas-to-write 1
+min-replicas-max-lag 10
 
-# Security
-requirepass "redis_replica_password"
-masterauth "redis_master_password"
+# Security: must match the master
+requirepass "change_me_redis"
+masterauth "change_me_redis"
 
-# Memory management
-maxmemory 1gb
+# Memory management: same as the master, because this node may be promoted
+maxmemory 2gb
 maxmemory-policy allkeys-lru
 
 # Logging
 loglevel notice
-logfile "/var/log/redis/redis-replica-1.log"
+logfile ""
 
 # Persistence
 save 900 1
 save 300 10
 save 60 10000
 
-dbfilename "dump-replica-1.rdb"
-dir "/data/redis"
+dbfilename "dump.rdb"
+dir "/data"
 
 # AOF
 appendonly yes
-appendfilename "appendonly-replica-1.aof"
+appendfilename "appendonly.aof"
 appendfsync everysec
 ```
 
+`redis-replica-2.conf` is the same file with `port 6381` and `replica-announce-ip redis-replica-2`.
+
 ### 2. Sentinel Configuration
 
-**Sentinel Configuration (`sentinel-1.conf`):**
+**Sentinel Configuration (`sentinel.conf`, shared by all three Sentinels):**
 
 The last argument of `sentinel monitor` is the **quorum**: the number of Sentinels that must agree the master is unreachable before it is flagged objectively down (ODOWN). Quorum does not authorise the failover itself — the Sentinel that wants to run it must still win a leader election backed by a **majority of all known Sentinels** (2 of 3 here, regardless of the quorum value). With quorum 2 and three Sentinels the two thresholds coincide; with quorum 1 a single Sentinel could declare ODOWN but still could not fail over alone.
 
-Sentinel cannot prevent a partitioned old master from accepting writes that are later discarded. The guard for that lives on the Redis side: `min-replicas-to-write 1` and `min-replicas-max-lag 10` make a master refuse writes once it has fewer than one replica acknowledging within 10 seconds, which bounds the window of lost writes during a split-brain.
+Sentinel cannot prevent a partitioned old master from accepting writes that are later discarded. The guard for that lives on the Redis side: `min-replicas-to-write 1` and `min-replicas-max-lag 10` make a master refuse writes once it has fewer than one replica acknowledging within 10 seconds, which bounds the window of lost writes during a split-brain. The price is availability: if both replicas are down, the master stops accepting writes.
 
 ```bash
 # Redis Sentinel Configuration
 port 26379
 bind 0.0.0.0
 
-# Sentinel specific settings
+# Use hostnames instead of IPs: container IPs change on restart
+sentinel resolve-hostnames yes
+sentinel announce-hostnames yes
+
+# Do not let SENTINEL SET change the scripts at runtime
 sentinel deny-scripts-reconfig yes
 
 # Monitor master - quorum 2: two Sentinels must agree before ODOWN is declared
 sentinel monitor mymaster redis-master 6379 2
 
-# Master password
-sentinel auth-pass mymaster redis_master_password
+# Password for the master and all of its replicas (a single value)
+sentinel auth-pass mymaster change_me_redis
 
-# Failover timeout (30 seconds)
-sentinel down-after-milliseconds mymaster 30000
+# Mark a node subjectively down after 5 seconds without a valid reply
+sentinel down-after-milliseconds mymaster 5000
 
 # How many replicas can be reconfigured simultaneously during failover
 sentinel parallel-syncs mymaster 1
@@ -229,164 +242,151 @@ sentinel parallel-syncs mymaster 1
 # Failover timeout (3 minutes)
 sentinel failover-timeout mymaster 180000
 
-# Notification scripts
-sentinel notification-script mymaster /usr/local/bin/redis-notify.sh
-
-# Client reconfig script
-sentinel client-reconfig-script mymaster /usr/local/bin/redis-reconfig.sh
+# Scripts must exist and be executable, or Sentinel refuses to start
+sentinel notification-script mymaster /opt/redis-scripts/redis-notify.sh
+sentinel client-reconfig-script mymaster /opt/redis-scripts/redis-reconfig.sh
 
 # Logging
-logfile "/var/log/redis/sentinel-1.log"
+logfile ""
 loglevel notice
 
-# Security (Redis 6.0+)
-requirepass "sentinel_password"
-
-# Performance tuning
-sentinel resolve-hostnames yes
-sentinel announce-hostnames yes
+# Password for clients and for the other Sentinels (same on all three)
+requirepass "change_me_sentinel"
 ```
 
 ### 3. Docker Compose Setup
 
+Redis and Sentinel **rewrite their own config file** during a failover (`replicaof`, the current master, known peers). A single file bind-mounted from the host cannot be replaced that way, so each container copies the read-only template into its `/data` volume on first start and runs from the copy. After editing a template, delete the copy (`/data/node.conf`) for the change to take effect.
+
+Put the two passwords in a `.env` file next to the Compose file. They must match the values in the config templates, because they are only used for the health checks here:
+
+```bash
+# .env
+REDIS_PASSWORD=change_me_redis
+SENTINEL_PASSWORD=change_me_sentinel
+```
+
 **Complete Docker Compose Configuration:**
 
 ```yaml
-version: '3.8'
+x-redis-node: &redis-node
+  image: redis:7-alpine
+  user: redis
+  command:
+    - sh
+    - -c
+    - |
+      [ -f /data/node.conf ] || cat /etc/redis-template/node.conf > /data/node.conf
+      exec redis-server /data/node.conf
+  networks:
+    - redis-network
+  healthcheck:
+    test: ["CMD-SHELL", "redis-cli -p $$REDIS_PORT ping | grep -q PONG"]
+    interval: 10s
+    timeout: 5s
+    retries: 3
+
+x-sentinel-node: &sentinel-node
+  image: redis:7-alpine
+  user: redis
+  command:
+    - sh
+    - -c
+    - |
+      [ -f /data/node.conf ] || cat /etc/redis-template/node.conf > /data/node.conf
+      exec redis-sentinel /data/node.conf
+  environment:
+    REDISCLI_AUTH: ${SENTINEL_PASSWORD}
+  depends_on:
+    redis-master:
+      condition: service_healthy
+    redis-replica-1:
+      condition: service_healthy
+    redis-replica-2:
+      condition: service_healthy
+  networks:
+    - redis-network
+  healthcheck:
+    test: ["CMD-SHELL", "redis-cli -p 26379 ping | grep -q PONG"]
+    interval: 10s
+    timeout: 5s
+    retries: 3
 
 services:
   redis-master:
-    image: redis:7-alpine
+    <<: *redis-node
     container_name: redis-master
     ports:
-      - "6379:6379"
-    command: redis-server /usr/local/etc/redis/redis.conf
+      - "127.0.0.1:6379:6379"
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+      REDIS_PORT: 6379
     volumes:
-      - ./config/redis-master.conf:/usr/local/etc/redis/redis.conf
+      - ./config/redis-master.conf:/etc/redis-template/node.conf:ro
       - redis-master-data:/data
-      - ./logs:/var/log/redis
-    networks:
-      - redis-network
-    healthcheck:
-      test: ["CMD", "redis-cli", "-p", "6379", "ping"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
 
   redis-replica-1:
-    image: redis:7-alpine
+    <<: *redis-node
     container_name: redis-replica-1
     ports:
-      - "6380:6380"
-    command: redis-server /usr/local/etc/redis/redis.conf
+      - "127.0.0.1:6380:6380"
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+      REDIS_PORT: 6380
     volumes:
-      - ./config/redis-replica-1.conf:/usr/local/etc/redis/redis.conf
+      - ./config/redis-replica-1.conf:/etc/redis-template/node.conf:ro
       - redis-replica-1-data:/data
-      - ./logs:/var/log/redis
-    depends_on:
-      - redis-master
-    networks:
-      - redis-network
-    healthcheck:
-      test: ["CMD", "redis-cli", "-p", "6380", "ping"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
 
   redis-replica-2:
-    image: redis:7-alpine
+    <<: *redis-node
     container_name: redis-replica-2
     ports:
-      - "6381:6381"
-    command: redis-server /usr/local/etc/redis/redis.conf
+      - "127.0.0.1:6381:6381"
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+      REDIS_PORT: 6381
     volumes:
-      - ./config/redis-replica-2.conf:/usr/local/etc/redis/redis.conf
+      - ./config/redis-replica-2.conf:/etc/redis-template/node.conf:ro
       - redis-replica-2-data:/data
-      - ./logs:/var/log/redis
-    depends_on:
-      - redis-master
-    networks:
-      - redis-network
-    healthcheck:
-      test: ["CMD", "redis-cli", "-p", "6381", "ping"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
 
   redis-sentinel-1:
-    image: redis:7-alpine
+    <<: *sentinel-node
     container_name: redis-sentinel-1
     ports:
-      - "26379:26379"
-    command: redis-sentinel /usr/local/etc/redis/sentinel.conf
+      - "127.0.0.1:26379:26379"
     volumes:
-      - ./config/sentinel-1.conf:/usr/local/etc/redis/sentinel.conf
-      - ./logs:/var/log/redis
-      - ./scripts:/usr/local/bin
-    depends_on:
-      - redis-master
-      - redis-replica-1
-      - redis-replica-2
-    networks:
-      - redis-network
-    healthcheck:
-      test: ["CMD", "redis-cli", "-p", "26379", "ping"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
+      - ./config/sentinel.conf:/etc/redis-template/node.conf:ro
+      - ./scripts:/opt/redis-scripts:ro
+      - redis-sentinel-1-data:/data
 
   redis-sentinel-2:
-    image: redis:7-alpine
+    <<: *sentinel-node
     container_name: redis-sentinel-2
     ports:
-      - "26380:26379"
-    command: redis-sentinel /usr/local/etc/redis/sentinel.conf
+      - "127.0.0.1:26380:26379"
     volumes:
-      - ./config/sentinel-2.conf:/usr/local/etc/redis/sentinel.conf
-      - ./logs:/var/log/redis
-      - ./scripts:/usr/local/bin
-    depends_on:
-      - redis-master
-      - redis-replica-1
-      - redis-replica-2
-    networks:
-      - redis-network
-    healthcheck:
-      test: ["CMD", "redis-cli", "-p", "26379", "ping"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
+      - ./config/sentinel.conf:/etc/redis-template/node.conf:ro
+      - ./scripts:/opt/redis-scripts:ro
+      - redis-sentinel-2-data:/data
 
   redis-sentinel-3:
-    image: redis:7-alpine
+    <<: *sentinel-node
     container_name: redis-sentinel-3
     ports:
-      - "26381:26379"
-    command: redis-sentinel /usr/local/etc/redis/sentinel.conf
+      - "127.0.0.1:26381:26379"
     volumes:
-      - ./config/sentinel-3.conf:/usr/local/etc/redis/sentinel.conf
-      - ./logs:/var/log/redis
-      - ./scripts:/usr/local/bin
-    depends_on:
-      - redis-master
-      - redis-replica-1
-      - redis-replica-2
-    networks:
-      - redis-network
-    healthcheck:
-      test: ["CMD", "redis-cli", "-p", "26379", "ping"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
+      - ./config/sentinel.conf:/etc/redis-template/node.conf:ro
+      - ./scripts:/opt/redis-scripts:ro
+      - redis-sentinel-3-data:/data
 
-  # Monitoring and management
+  # Web UI for browsing keys, http://localhost:5540
   redis-insight:
-    image: redislabs/redisinsight:latest
+    image: redis/redisinsight:latest
     container_name: redis-insight
     ports:
-      - "8001:8001"
+      - "127.0.0.1:5540:5540"
     volumes:
-      - redis-insight-data:/db
+      - redis-insight-data:/data
     networks:
       - redis-network
     depends_on:
@@ -396,6 +396,9 @@ volumes:
   redis-master-data:
   redis-replica-1-data:
   redis-replica-2-data:
+  redis-sentinel-1-data:
+  redis-sentinel-2-data:
+  redis-sentinel-3-data:
   redis-insight-data:
 
 networks:
@@ -403,54 +406,49 @@ networks:
     driver: bridge
 ```
 
-> **Warning: the Sentinel-in-Docker address trap.** Sentinel tells clients where the current master is by returning the address it knows, which here is a container-internal IP (or, with `announce-hostnames yes`, a container name such as `redis-master`). That works for a client running inside `redis-network`. A Spring Boot app running on your host cannot reach either, so failover appears to "work" in the Sentinel logs while the client fails to connect. Two fixes:
+> **Warning: the Sentinel-in-Docker address trap.** Sentinel tells clients where the current master is by returning the address it knows, which here is a container name such as `redis-master` (without `announce-hostnames yes` it would be a container-internal IP). That works for a client running inside `redis-network`. A Spring Boot app running on your host cannot reach either, so failover appears to "work" in the Sentinel logs while the client fails to connect. Two fixes:
 >
 > 1. **Run the application inside the same Docker network** (simplest, and what the `application.yml` below assumes). Inside the network every Sentinel listens on `26379`, so list `redis-sentinel-N:26379`, not the host-mapped ports.
-> 2. **Announce host-reachable addresses.** Add `replica-announce-ip <host-ip>` / `replica-announce-port <host-port>` to each Redis config and `sentinel announce-ip <host-ip>` / `sentinel announce-port <host-port>` to each Sentinel config, and have the master/replicas advertise their host-mapped ports. Alternatively use `network_mode: host` on Linux.
+> 2. **Announce host-reachable addresses.** Set `replica-announce-ip <host-ip>` / `replica-announce-port <host-port>` in each Redis config, `sentinel announce-ip <host-ip>` / `sentinel announce-port <host-port>` in each Sentinel config, and point `sentinel monitor` and `replicaof` at `<host-ip>` too. `<host-ip>` must be reachable from both the containers and the clients, so the ports have to be published on that address instead of `127.0.0.1`. Alternatively use `network_mode: host` on Linux.
 
 ### 4. Notification Scripts
 
-**Redis Notification Script (`redis-notify.sh`):**
+Both scripts live in `./scripts` and need `chmod +x`. The `redis:7-alpine` image has neither bash nor curl, so they stick to `sh` and BusyBox `wget`. Sentinel passes different arguments to each script.
+
+**Notification Script (`redis-notify.sh`)** runs on every warning-level event, such as `+sdown`, `+odown` and `+switch-master`:
 
 ```bash
-#!/bin/bash
-
-# Redis Sentinel Notification Script
-MASTER_NAME="$1"
-EVENT_TYPE="$2"
-EVENT_STATE="$3"
-FROM_IP="$4"
-FROM_PORT="$5"
-TO_IP="$6"
-TO_PORT="$7"
-
+#!/bin/sh
+# Arguments: <event-type> <event-description>
+EVENT_TYPE="$1"
+EVENT_DESC="$2"
 TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S')
-LOG_FILE="/var/log/redis/sentinel-notifications.log"
 
-# Create log entry
-LOG_MESSAGE="[$TIMESTAMP] SENTINEL EVENT: Master=$MASTER_NAME, Type=$EVENT_TYPE, State=$EVENT_STATE, From=$FROM_IP:$FROM_PORT, To=$TO_IP:$TO_PORT"
-echo "$LOG_MESSAGE" >> "$LOG_FILE"
+echo "[$TIMESTAMP] $EVENT_TYPE $EVENT_DESC" >> /data/sentinel-events.log
 
-# Send notification based on event type
+# Send the critical ones to an alerting webhook, if one is configured
 case "$EVENT_TYPE" in
-    "+switch-master")
-        echo "CRITICAL: Redis master switched from $FROM_IP:$FROM_PORT to $TO_IP:$TO_PORT" >> "$LOG_FILE"
-        # Send alert to monitoring system
-        curl -X POST "http://monitoring-system/alerts" \
-             -H "Content-Type: application/json" \
-             -d "{\"level\":\"critical\",\"message\":\"Redis master failover: $FROM_IP:$FROM_PORT -> $TO_IP:$TO_PORT\",\"timestamp\":\"$TIMESTAMP\"}"
-        ;;
-    "+sdown")
-        echo "WARNING: Redis instance $FROM_IP:$FROM_PORT is subjectively down" >> "$LOG_FILE"
-        ;;
-    "+odown")
-        echo "CRITICAL: Redis instance $FROM_IP:$FROM_PORT is objectively down" >> "$LOG_FILE"
-        ;;
-    "+reboot")
-        echo "INFO: Redis instance $FROM_IP:$FROM_PORT is rebooting" >> "$LOG_FILE"
+    +odown|+switch-master)
+        if [ -n "$ALERT_WEBHOOK_URL" ]; then
+            wget -q -T 5 -O /dev/null \
+                 --header="Content-Type: application/json" \
+                 --post-data="{\"level\":\"critical\",\"event\":\"$EVENT_TYPE\",\"message\":\"$EVENT_DESC\"}" \
+                 "$ALERT_WEBHOOK_URL"
+        fi
         ;;
 esac
 
+# Exit code 1 makes Sentinel retry the script (up to 10 times)
+exit 0
+```
+
+**Client Reconfiguration Script (`redis-reconfig.sh`)** runs when the master address changes:
+
+```bash
+#!/bin/sh
+# Arguments: <master-name> <role> <state> <from-ip> <from-port> <to-ip> <to-port>
+TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S')
+echo "[$TIMESTAMP] $1: master moved from $4:$5 to $6:$7 (role=$2, state=$3)" >> /data/sentinel-events.log
 exit 0
 ```
 
@@ -474,6 +472,19 @@ exit 0
         <artifactId>lettuce-core</artifactId>
     </dependency>
 
+    <!-- JSON serialization, including java.time types -->
+    <dependency>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-json</artifactId>
+    </dependency>
+
+    <!-- @Slf4j -->
+    <dependency>
+        <groupId>org.projectlombok</groupId>
+        <artifactId>lombok</artifactId>
+        <optional>true</optional>
+    </dependency>
+
     <!-- Connection pooling -->
     <dependency>
         <groupId>org.apache.commons</groupId>
@@ -491,34 +502,47 @@ exit 0
         <groupId>io.micrometer</groupId>
         <artifactId>micrometer-registry-prometheus</artifactId>
     </dependency>
+
+    <!-- Tests -->
+    <dependency>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-test</artifactId>
+        <scope>test</scope>
+    </dependency>
+    <dependency>
+        <groupId>org.testcontainers</groupId>
+        <artifactId>junit-jupiter</artifactId>
+        <scope>test</scope>
+    </dependency>
 </dependencies>
 ```
 
 **Application Configuration (`application.yml`):**
 
-> Spring Boot 3 moved these keys to `spring.data.redis.*`; the `spring.redis.*` prefix below (and in the `@Value` placeholders further down) is the Boot 2 form and is silently ignored on Boot 3, in which case Lettuce falls back to `localhost:6379`. Rename the prefix for Boot 3.
+> Spring Boot 3 reads `spring.data.redis.*`. The Boot 2 prefix `spring.redis.*` is silently ignored, and Lettuce then falls back to `localhost:6379`.
 
 ```yaml
 spring:
-  redis:
-    sentinel:
-      master: mymaster
-      nodes:
-        # Inside the Docker network all Sentinels listen on 26379
-        # (26380/26381 are only the host-side port mappings)
-        - redis-sentinel-1:26379
-        - redis-sentinel-2:26379
-        - redis-sentinel-3:26379
-      password: sentinel_password
-    password: redis_master_password
-    timeout: 2000ms
-    lettuce:
-      pool:
-        max-active: 20
-        max-idle: 8
-        min-idle: 2
-        max-wait: 2000ms
-      shutdown-timeout: 200ms
+  data:
+    redis:
+      sentinel:
+        master: mymaster
+        nodes:
+          # Inside the Docker network all Sentinels listen on 26379
+          # (26380/26381 are only the host-side port mappings)
+          - redis-sentinel-1:26379
+          - redis-sentinel-2:26379
+          - redis-sentinel-3:26379
+        password: ${SENTINEL_PASSWORD}
+      password: ${REDIS_PASSWORD}
+      timeout: 2000ms
+      lettuce:
+        pool:
+          max-active: 20
+          max-idle: 8
+          min-idle: 2
+          max-wait: 2000ms
+        shutdown-timeout: 200ms
 
   # Application settings
   application:
@@ -529,18 +553,14 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,metrics,info,redis
+        include: health,metrics,info,prometheus
   endpoint:
     health:
-      show-details: always
-      redis:
-        enabled: true
+      show-details: when-authorized
 
 # Logging
 logging:
   level:
-    io.lettuce: DEBUG
-    org.springframework.data.redis: DEBUG
     com.example.redis: DEBUG
   pattern:
     console: "%d{HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n"
@@ -556,58 +576,48 @@ logging:
 @EnableRedisRepositories
 public class RedisSentinelConfig {
 
-    @Value("${spring.redis.sentinel.master}")
-    private String masterName;
+    // Binds spring.data.redis.*, including the YAML list of Sentinel nodes
+    // (@Value cannot bind a YAML list)
+    private final RedisProperties properties;
 
-    @Value("${spring.redis.sentinel.nodes}")
-    private List<String> sentinelNodes;
-
-    @Value("${spring.redis.password}")
-    private String redisPassword;
-
-    @Value("${spring.redis.sentinel.password:}")
-    private String sentinelPassword;
+    public RedisSentinelConfig(RedisProperties properties) {
+        this.properties = properties;
+    }
 
     @Bean
     public LettuceConnectionFactory redisConnectionFactory() {
-        // Parse sentinel nodes
-        Set<RedisNode> sentinelNodeSet = sentinelNodes.stream()
-            .map(this::parseRedisNode)
-            .collect(Collectors.toSet());
+        RedisProperties.Sentinel sentinel = properties.getSentinel();
 
         // Sentinel configuration
         RedisSentinelConfiguration sentinelConfiguration = new RedisSentinelConfiguration()
-            .master(masterName)
-            .sentinels(sentinelNodeSet);
+            .master(sentinel.getMaster());
+        sentinel.getNodes().stream()
+            .map(RedisNode::fromString)
+            .forEach(sentinelConfiguration::addSentinel);
 
-        if (StringUtils.hasText(redisPassword)) {
-            sentinelConfiguration.setPassword(redisPassword);
+        if (StringUtils.hasText(properties.getPassword())) {
+            sentinelConfiguration.setPassword(properties.getPassword());
         }
 
-        if (StringUtils.hasText(sentinelPassword)) {
-            sentinelConfiguration.setSentinelPassword(sentinelPassword);
+        if (StringUtils.hasText(sentinel.getPassword())) {
+            sentinelConfiguration.setSentinelPassword(sentinel.getPassword());
         }
 
         // Connection pool configuration
-        GenericObjectPoolConfig<RedisConnection> poolConfig = new GenericObjectPoolConfig<>();
-        poolConfig.setMaxTotal(20);
-        poolConfig.setMaxIdle(8);
-        poolConfig.setMinIdle(2);
-        poolConfig.setMaxWaitMillis(2000);
-        poolConfig.setTestOnBorrow(true);
-        poolConfig.setTestOnReturn(true);
-        poolConfig.setTestWhileIdle(true);
+        RedisProperties.Pool pool = properties.getLettuce().getPool();
+        GenericObjectPoolConfig<StatefulConnection<?, ?>> poolConfig = new GenericObjectPoolConfig<>();
+        poolConfig.setMaxTotal(pool.getMaxActive());
+        poolConfig.setMaxIdle(pool.getMaxIdle());
+        poolConfig.setMinIdle(pool.getMinIdle());
+        poolConfig.setMaxWait(pool.getMaxWait());
 
         LettucePoolingClientConfiguration clientConfig = LettucePoolingClientConfiguration.builder()
             .poolConfig(poolConfig)
-            .commandTimeout(Duration.ofMillis(2000))
-            .shutdownTimeout(Duration.ofMillis(200))
+            .commandTimeout(properties.getTimeout())
+            .shutdownTimeout(properties.getLettuce().getShutdownTimeout())
             .build();
 
-        LettuceConnectionFactory factory = new LettuceConnectionFactory(sentinelConfiguration, clientConfig);
-        factory.setValidateConnection(true);
-
-        return factory;
+        return new LettuceConnectionFactory(sentinelConfiguration, clientConfig);
     }
 
     @Bean
@@ -616,11 +626,8 @@ public class RedisSentinelConfig {
         template.setConnectionFactory(connectionFactory);
 
         // JSON serialization
-        Jackson2JsonRedisSerializer<Object> jsonSerializer = new Jackson2JsonRedisSerializer<>(Object.class);
-        ObjectMapper objectMapper = new ObjectMapper();
-        objectMapper.setVisibility(PropertyAccessor.ALL, JsonAutoDetect.Visibility.ANY);
-        objectMapper.activateDefaultTyping(LaissezFaireSubTypeValidator.instance, ObjectMapper.DefaultTyping.NON_FINAL);
-        jsonSerializer.setObjectMapper(objectMapper);
+        GenericJackson2JsonRedisSerializer jsonSerializer =
+            new GenericJackson2JsonRedisSerializer(redisObjectMapper());
 
         // Key serialization
         template.setKeySerializer(new StringRedisSerializer());
@@ -644,7 +651,7 @@ public class RedisSentinelConfig {
         RedisCacheConfiguration config = RedisCacheConfiguration.defaultCacheConfig()
             .entryTtl(Duration.ofMinutes(30))
             .serializeKeysWith(RedisSerializationContext.SerializationPair.fromSerializer(new StringRedisSerializer()))
-            .serializeValuesWith(RedisSerializationContext.SerializationPair.fromSerializer(new GenericJackson2JsonRedisSerializer()))
+            .serializeValuesWith(RedisSerializationContext.SerializationPair.fromSerializer(new GenericJackson2JsonRedisSerializer(redisObjectMapper())))
             .disableCachingNullValues();
 
         return RedisCacheManager.builder(connectionFactory)
@@ -652,12 +659,22 @@ public class RedisSentinelConfig {
             .build();
     }
 
-    private RedisNode parseRedisNode(String node) {
-        String[] parts = node.split(":");
-        if (parts.length != 2) {
-            throw new IllegalArgumentException("Invalid Redis node format: " + node);
-        }
-        return new RedisNode(parts[0], Integer.parseInt(parts[1]));
+    private static ObjectMapper redisObjectMapper() {
+        // The class name is stored next to the value so it can be read back as the
+        // right type. Allow only known packages: accepting any type would let whoever
+        // can write to Redis instantiate arbitrary classes in this application.
+        PolymorphicTypeValidator allowedTypes = BasicPolymorphicTypeValidator.builder()
+            .allowIfSubType("com.example.redis.")
+            .allowIfSubType("java.util.")
+            .allowIfSubType("java.math.")
+            .allowIfSubType("java.time.")
+            .build();
+
+        ObjectMapper objectMapper = new ObjectMapper();
+        objectMapper.registerModule(new JavaTimeModule());
+        objectMapper.disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+        objectMapper.activateDefaultTyping(allowedTypes, ObjectMapper.DefaultTyping.NON_FINAL);
+        return objectMapper;
     }
 }
 ```
@@ -665,8 +682,6 @@ public class RedisSentinelConfig {
 ### 3. Redis Service Implementation
 
 **Redis Service with Failover Handling:**
-
-> The metrics calls in this class are illustrative, not the real Micrometer API: `Counter.increment(Tags)` does not exist (use `meterRegistry.counter("redis.operations.total", "operation", "set", "status", "success").increment()`), `Timer` has no instance `builder()` (build once with `Timer.builder(...).register(registry)` per tag set), and a `Gauge` must be registered once with a supplier rather than re-registered on every tick.
 
 ```java
 @Service
@@ -677,10 +692,6 @@ public class RedisService {
     private final StringRedisTemplate stringRedisTemplate;
     private final MeterRegistry meterRegistry;
 
-    private final Counter redisOperationCounter;
-    private final Timer redisOperationTimer;
-    private final Gauge redisConnectionGauge;
-
     public RedisService(RedisTemplate<String, Object> redisTemplate,
                        StringRedisTemplate stringRedisTemplate,
                        MeterRegistry meterRegistry) {
@@ -688,18 +699,19 @@ public class RedisService {
         this.stringRedisTemplate = stringRedisTemplate;
         this.meterRegistry = meterRegistry;
 
-        // Initialize metrics
-        this.redisOperationCounter = Counter.builder("redis.operations.total")
-            .description("Total Redis operations")
+        // 1 while PING succeeds, 0 otherwise; evaluated on every scrape
+        Gauge.builder("redis.up", this, service -> service.isHealthy() ? 1.0 : 0.0)
+            .description("Whether Redis is reachable")
             .register(meterRegistry);
+    }
 
-        this.redisOperationTimer = Timer.builder("redis.operations.duration")
-            .description("Redis operation duration")
-            .register(meterRegistry);
+    // Micrometer returns the existing meter when name and tags already exist
+    private void count(String operation, String status) {
+        meterRegistry.counter("redis.operations", "operation", operation, "status", status).increment();
+    }
 
-        this.redisConnectionGauge = Gauge.builder("redis.connections.active")
-            .description("Active Redis connections")
-            .register(meterRegistry, this, RedisService::getActiveConnectionCount);
+    private Timer timer(String operation) {
+        return meterRegistry.timer("redis.operations.duration", "operation", operation);
     }
 
     // Basic operations with metrics and error handling
@@ -707,14 +719,14 @@ public class RedisService {
         Timer.Sample sample = Timer.start(meterRegistry);
         try {
             redisTemplate.opsForValue().set(key, value);
-            redisOperationCounter.increment(Tags.of("operation", "set", "status", "success"));
+            count("set", "success");
             log.debug("Successfully set value for key: {}", key);
         } catch (Exception e) {
-            redisOperationCounter.increment(Tags.of("operation", "set", "status", "error"));
+            count("set", "error");
             log.error("Failed to set value for key: {}", key, e);
             throw new RedisOperationException("Failed to set value for key: " + key, e);
         } finally {
-            sample.stop(redisOperationTimer.builder().tag("operation", "set").register(meterRegistry));
+            sample.stop(timer("set"));
         }
     }
 
@@ -722,31 +734,30 @@ public class RedisService {
         Timer.Sample sample = Timer.start(meterRegistry);
         try {
             redisTemplate.opsForValue().set(key, value, timeout);
-            redisOperationCounter.increment(Tags.of("operation", "setex", "status", "success"));
+            count("setex", "success");
             log.debug("Successfully set value with TTL for key: {}, TTL: {}", key, timeout);
         } catch (Exception e) {
-            redisOperationCounter.increment(Tags.of("operation", "setex", "status", "error"));
+            count("setex", "error");
             log.error("Failed to set value with TTL for key: {}", key, e);
             throw new RedisOperationException("Failed to set value with TTL for key: " + key, e);
         } finally {
-            sample.stop(redisOperationTimer.builder().tag("operation", "setex").register(meterRegistry));
+            sample.stop(timer("setex"));
         }
     }
 
-    @SuppressWarnings("unchecked")
     public <T> T getValue(String key, Class<T> type) {
         Timer.Sample sample = Timer.start(meterRegistry);
         try {
             Object value = redisTemplate.opsForValue().get(key);
-            redisOperationCounter.increment(Tags.of("operation", "get", "status", "success"));
+            count("get", "success");
             log.debug("Successfully retrieved value for key: {}", key);
-            return value != null ? (T) value : null;
+            return type.cast(value);
         } catch (Exception e) {
-            redisOperationCounter.increment(Tags.of("operation", "get", "status", "error"));
+            count("get", "error");
             log.error("Failed to get value for key: {}", key, e);
             throw new RedisOperationException("Failed to get value for key: " + key, e);
         } finally {
-            sample.stop(redisOperationTimer.builder().tag("operation", "get").register(meterRegistry));
+            sample.stop(timer("get"));
         }
     }
 
@@ -754,15 +765,15 @@ public class RedisService {
         Timer.Sample sample = Timer.start(meterRegistry);
         try {
             Boolean result = redisTemplate.delete(key);
-            redisOperationCounter.increment(Tags.of("operation", "delete", "status", "success"));
+            count("delete", "success");
             log.debug("Successfully deleted key: {}, result: {}", key, result);
             return result;
         } catch (Exception e) {
-            redisOperationCounter.increment(Tags.of("operation", "delete", "status", "error"));
+            count("delete", "error");
             log.error("Failed to delete key: {}", key, e);
             throw new RedisOperationException("Failed to delete key: " + key, e);
         } finally {
-            sample.stop(redisOperationTimer.builder().tag("operation", "delete").register(meterRegistry));
+            sample.stop(timer("delete"));
         }
     }
 
@@ -770,14 +781,14 @@ public class RedisService {
         Timer.Sample sample = Timer.start(meterRegistry);
         try {
             Boolean result = redisTemplate.hasKey(key);
-            redisOperationCounter.increment(Tags.of("operation", "exists", "status", "success"));
+            count("exists", "success");
             return result;
         } catch (Exception e) {
-            redisOperationCounter.increment(Tags.of("operation", "exists", "status", "error"));
+            count("exists", "error");
             log.error("Failed to check existence of key: {}", key, e);
             throw new RedisOperationException("Failed to check existence of key: " + key, e);
         } finally {
-            sample.stop(redisOperationTimer.builder().tag("operation", "exists").register(meterRegistry));
+            sample.stop(timer("exists"));
         }
     }
 
@@ -786,30 +797,29 @@ public class RedisService {
         Timer.Sample sample = Timer.start(meterRegistry);
         try {
             redisTemplate.opsForHash().put(key, field, value);
-            redisOperationCounter.increment(Tags.of("operation", "hset", "status", "success"));
+            count("hset", "success");
             log.debug("Successfully set hash value for key: {}, field: {}", key, field);
         } catch (Exception e) {
-            redisOperationCounter.increment(Tags.of("operation", "hset", "status", "error"));
+            count("hset", "error");
             log.error("Failed to set hash value for key: {}, field: {}", key, field, e);
             throw new RedisOperationException("Failed to set hash value", e);
         } finally {
-            sample.stop(redisOperationTimer.builder().tag("operation", "hset").register(meterRegistry));
+            sample.stop(timer("hset"));
         }
     }
 
-    @SuppressWarnings("unchecked")
     public <T> T getHashValue(String key, String field, Class<T> type) {
         Timer.Sample sample = Timer.start(meterRegistry);
         try {
             Object value = redisTemplate.opsForHash().get(key, field);
-            redisOperationCounter.increment(Tags.of("operation", "hget", "status", "success"));
-            return value != null ? (T) value : null;
+            count("hget", "success");
+            return type.cast(value);
         } catch (Exception e) {
-            redisOperationCounter.increment(Tags.of("operation", "hget", "status", "error"));
+            count("hget", "error");
             log.error("Failed to get hash value for key: {}, field: {}", key, field, e);
             throw new RedisOperationException("Failed to get hash value", e);
         } finally {
-            sample.stop(redisOperationTimer.builder().tag("operation", "hget").register(meterRegistry));
+            sample.stop(timer("hget"));
         }
     }
 
@@ -817,14 +827,14 @@ public class RedisService {
         Timer.Sample sample = Timer.start(meterRegistry);
         try {
             Map<Object, Object> result = redisTemplate.opsForHash().entries(key);
-            redisOperationCounter.increment(Tags.of("operation", "hgetall", "status", "success"));
+            count("hgetall", "success");
             return result;
         } catch (Exception e) {
-            redisOperationCounter.increment(Tags.of("operation", "hgetall", "status", "error"));
+            count("hgetall", "error");
             log.error("Failed to get all hash values for key: {}", key, e);
             throw new RedisOperationException("Failed to get all hash values", e);
         } finally {
-            sample.stop(redisOperationTimer.builder().tag("operation", "hgetall").register(meterRegistry));
+            sample.stop(timer("hgetall"));
         }
     }
 
@@ -833,14 +843,14 @@ public class RedisService {
         Timer.Sample sample = Timer.start(meterRegistry);
         try {
             redisTemplate.opsForList().rightPushAll(key, values);
-            redisOperationCounter.increment(Tags.of("operation", "lpush", "status", "success"));
+            count("rpush", "success");
             log.debug("Successfully pushed {} values to list: {}", values.length, key);
         } catch (Exception e) {
-            redisOperationCounter.increment(Tags.of("operation", "lpush", "status", "error"));
+            count("rpush", "error");
             log.error("Failed to push values to list: {}", key, e);
             throw new RedisOperationException("Failed to push values to list", e);
         } finally {
-            sample.stop(redisOperationTimer.builder().tag("operation", "lpush").register(meterRegistry));
+            sample.stop(timer("rpush"));
         }
     }
 
@@ -848,14 +858,14 @@ public class RedisService {
         Timer.Sample sample = Timer.start(meterRegistry);
         try {
             Object result = redisTemplate.opsForList().rightPop(key);
-            redisOperationCounter.increment(Tags.of("operation", "rpop", "status", "success"));
+            count("rpop", "success");
             return result;
         } catch (Exception e) {
-            redisOperationCounter.increment(Tags.of("operation", "rpop", "status", "error"));
+            count("rpop", "error");
             log.error("Failed to pop value from list: {}", key, e);
             throw new RedisOperationException("Failed to pop value from list", e);
         } finally {
-            sample.stop(redisOperationTimer.builder().tag("operation", "rpop").register(meterRegistry));
+            sample.stop(timer("rpop"));
         }
     }
 
@@ -863,14 +873,14 @@ public class RedisService {
         Timer.Sample sample = Timer.start(meterRegistry);
         try {
             List<Object> result = redisTemplate.opsForList().range(key, start, end);
-            redisOperationCounter.increment(Tags.of("operation", "lrange", "status", "success"));
+            count("lrange", "success");
             return result != null ? result : Collections.emptyList();
         } catch (Exception e) {
-            redisOperationCounter.increment(Tags.of("operation", "lrange", "status", "error"));
+            count("lrange", "error");
             log.error("Failed to get list range for key: {}", key, e);
             throw new RedisOperationException("Failed to get list range", e);
         } finally {
-            sample.stop(redisOperationTimer.builder().tag("operation", "lrange").register(meterRegistry));
+            sample.stop(timer("lrange"));
         }
     }
 
@@ -879,14 +889,14 @@ public class RedisService {
         Timer.Sample sample = Timer.start(meterRegistry);
         try {
             redisTemplate.opsForSet().add(key, values);
-            redisOperationCounter.increment(Tags.of("operation", "sadd", "status", "success"));
+            count("sadd", "success");
             log.debug("Successfully added {} values to set: {}", values.length, key);
         } catch (Exception e) {
-            redisOperationCounter.increment(Tags.of("operation", "sadd", "status", "error"));
+            count("sadd", "error");
             log.error("Failed to add values to set: {}", key, e);
             throw new RedisOperationException("Failed to add values to set", e);
         } finally {
-            sample.stop(redisOperationTimer.builder().tag("operation", "sadd").register(meterRegistry));
+            sample.stop(timer("sadd"));
         }
     }
 
@@ -894,14 +904,14 @@ public class RedisService {
         Timer.Sample sample = Timer.start(meterRegistry);
         try {
             Set<Object> result = redisTemplate.opsForSet().members(key);
-            redisOperationCounter.increment(Tags.of("operation", "smembers", "status", "success"));
+            count("smembers", "success");
             return result != null ? result : Collections.emptySet();
         } catch (Exception e) {
-            redisOperationCounter.increment(Tags.of("operation", "smembers", "status", "error"));
+            count("smembers", "error");
             log.error("Failed to get set members for key: {}", key, e);
             throw new RedisOperationException("Failed to get set members", e);
         } finally {
-            sample.stop(redisOperationTimer.builder().tag("operation", "smembers").register(meterRegistry));
+            sample.stop(timer("smembers"));
         }
     }
 
@@ -910,14 +920,14 @@ public class RedisService {
         Timer.Sample sample = Timer.start(meterRegistry);
         try {
             redisTemplate.opsForZSet().add(key, value, score);
-            redisOperationCounter.increment(Tags.of("operation", "zadd", "status", "success"));
+            count("zadd", "success");
             log.debug("Successfully added value to sorted set: {}, score: {}", key, score);
         } catch (Exception e) {
-            redisOperationCounter.increment(Tags.of("operation", "zadd", "status", "error"));
+            count("zadd", "error");
             log.error("Failed to add value to sorted set: {}", key, e);
             throw new RedisOperationException("Failed to add value to sorted set", e);
         } finally {
-            sample.stop(redisOperationTimer.builder().tag("operation", "zadd").register(meterRegistry));
+            sample.stop(timer("zadd"));
         }
     }
 
@@ -925,14 +935,14 @@ public class RedisService {
         Timer.Sample sample = Timer.start(meterRegistry);
         try {
             Set<Object> result = redisTemplate.opsForZSet().range(key, start, end);
-            redisOperationCounter.increment(Tags.of("operation", "zrange", "status", "success"));
+            count("zrange", "success");
             return result != null ? result : Collections.emptySet();
         } catch (Exception e) {
-            redisOperationCounter.increment(Tags.of("operation", "zrange", "status", "error"));
+            count("zrange", "error");
             log.error("Failed to get sorted set range for key: {}", key, e);
             throw new RedisOperationException("Failed to get sorted set range", e);
         } finally {
-            sample.stop(redisOperationTimer.builder().tag("operation", "zrange").register(meterRegistry));
+            sample.stop(timer("zrange"));
         }
     }
 
@@ -941,14 +951,14 @@ public class RedisService {
         Timer.Sample sample = Timer.start(meterRegistry);
         try {
             redisTemplate.expire(key, timeout);
-            redisOperationCounter.increment(Tags.of("operation", "expire", "status", "success"));
+            count("expire", "success");
             log.debug("Successfully set expiration for key: {}, timeout: {}", key, timeout);
         } catch (Exception e) {
-            redisOperationCounter.increment(Tags.of("operation", "expire", "status", "error"));
+            count("expire", "error");
             log.error("Failed to set expiration for key: {}", key, e);
             throw new RedisOperationException("Failed to set expiration", e);
         } finally {
-            sample.stop(redisOperationTimer.builder().tag("operation", "expire").register(meterRegistry));
+            sample.stop(timer("expire"));
         }
     }
 
@@ -956,57 +966,51 @@ public class RedisService {
         Timer.Sample sample = Timer.start(meterRegistry);
         try {
             Long result = redisTemplate.getExpire(key);
-            redisOperationCounter.increment(Tags.of("operation", "ttl", "status", "success"));
+            count("ttl", "success");
             return result;
         } catch (Exception e) {
-            redisOperationCounter.increment(Tags.of("operation", "ttl", "status", "error"));
+            count("ttl", "error");
             log.error("Failed to get TTL for key: {}", key, e);
             throw new RedisOperationException("Failed to get TTL", e);
         } finally {
-            sample.stop(redisOperationTimer.builder().tag("operation", "ttl").register(meterRegistry));
+            sample.stop(timer("ttl"));
         }
     }
 
     // Connection health check
     public boolean isHealthy() {
         try {
-            stringRedisTemplate.opsForValue().get("health-check");
-            return true;
+            String pong = stringRedisTemplate.execute(RedisConnectionCommands::ping);
+            return "PONG".equals(pong);
         } catch (Exception e) {
             log.error("Redis health check failed", e);
             return false;
         }
     }
 
-    // Get active connection count for monitoring
-    private double getActiveConnectionCount() {
-        try {
-            LettuceConnectionFactory factory = (LettuceConnectionFactory) redisTemplate.getConnectionFactory();
-            if (factory != null) {
-                return factory.getConnection().isOpen() ? 1.0 : 0.0;
-            }
-        } catch (Exception e) {
-            log.debug("Failed to get connection count", e);
-        }
-        return 0.0;
+    // INFO from the current master; the connection goes back to the pool afterwards
+    public Properties serverInfo() {
+        return stringRedisTemplate.execute(
+            (RedisCallback<Properties>) connection -> connection.serverCommands().info());
     }
 
-    // Batch operations for better performance
-    public void executePipeline(List<RedisOperations> operations) {
-        redisTemplate.executePipelined(new RedisCallback<Object>() {
-            @Override
-            public Object doInRedis(RedisConnection connection) throws DataAccessException {
-                for (RedisOperations operation : operations) {
-                    operation.execute(connection);
-                }
-                return null;
-            }
+    // Number of keys in the selected database
+    public long keyCount() {
+        Long size = stringRedisTemplate.execute(
+            (RedisCallback<Long>) connection -> connection.serverCommands().dbSize());
+        return size != null ? size : 0L;
+    }
+
+    // Writes many values in one pipeline, with the same serializer as setValue
+    // so that getValue can read them back
+    @SuppressWarnings("unchecked")
+    public void setValues(Map<String, ?> values, Duration ttl) {
+        RedisSerializer<Object> serializer = (RedisSerializer<Object>) redisTemplate.getValueSerializer();
+        redisTemplate.executePipelined((RedisCallback<Object>) connection -> {
+            values.forEach((key, value) -> connection.stringCommands().setEx(
+                key.getBytes(StandardCharsets.UTF_8), ttl.toSeconds(), serializer.serialize(value)));
+            return null;
         });
-    }
-
-    @FunctionalInterface
-    public interface RedisOperations {
-        void execute(RedisConnection connection);
     }
 
     // Custom exception for Redis operations
@@ -1032,7 +1036,6 @@ public class RedisService {
 public class CacheService {
 
     private final RedisService redisService;
-    private final ObjectMapper objectMapper;
     private final MeterRegistry meterRegistry;
 
     // Cache configurations
@@ -1046,20 +1049,25 @@ public class CacheService {
     private static final String PRODUCT_CACHE_PREFIX = "product:";
     private static final String ANALYTICS_CACHE_PREFIX = "analytics:";
 
-    public CacheService(RedisService redisService, ObjectMapper objectMapper, MeterRegistry meterRegistry) {
+    public CacheService(RedisService redisService, MeterRegistry meterRegistry) {
         this.redisService = redisService;
-        this.objectMapper = objectMapper;
         this.meterRegistry = meterRegistry;
+    }
+
+    // Prometheus needs the same tag keys on every meter that shares a name
+    private void count(String operation, String type, String result) {
+        meterRegistry.counter("cache.operations",
+            "operation", operation, "type", type, "result", result).increment();
     }
 
     // Generic cache operations with automatic serialization
     public <T> void cacheObject(String key, T object, Duration ttl) {
         try {
             redisService.setValue(key, object, ttl);
-            meterRegistry.counter("cache.operations", "operation", "set", "type", "object").increment();
+            count("set", "object", "success");
             log.debug("Cached object with key: {}, TTL: {}", key, ttl);
         } catch (Exception e) {
-            meterRegistry.counter("cache.errors", "operation", "set", "type", "object").increment();
+            count("set", "object", "error");
             log.error("Failed to cache object with key: {}", key, e);
         }
     }
@@ -1069,10 +1077,7 @@ public class CacheService {
             T cachedObject = redisService.getValue(key, type);
             boolean hit = cachedObject != null;
 
-            meterRegistry.counter("cache.operations",
-                "operation", "get",
-                "type", "object",
-                "result", hit ? "hit" : "miss").increment();
+            count("get", "object", hit ? "hit" : "miss");
 
             if (hit) {
                 log.debug("Cache hit for key: {}", key);
@@ -1082,7 +1087,7 @@ public class CacheService {
                 return Optional.empty();
             }
         } catch (Exception e) {
-            meterRegistry.counter("cache.errors", "operation", "get", "type", "object").increment();
+            count("get", "object", "error");
             log.error("Failed to get cached object with key: {}", key, e);
             return Optional.empty();
         }
@@ -1099,7 +1104,7 @@ public class CacheService {
 
     public void evictUser(String userId) {
         redisService.deleteKey(USER_CACHE_PREFIX + userId);
-        meterRegistry.counter("cache.operations", "operation", "evict", "type", "user").increment();
+        count("evict", "user", "success");
     }
 
     // Session caching operations
@@ -1115,7 +1120,7 @@ public class CacheService {
         String key = SESSION_CACHE_PREFIX + sessionId;
         if (redisService.exists(key)) {
             redisService.expire(key, additionalTime);
-            meterRegistry.counter("cache.operations", "operation", "extend", "type", "session").increment();
+            count("extend", "session", "success");
         }
     }
 
@@ -1130,21 +1135,11 @@ public class CacheService {
 
     // Batch operations for better performance
     public void cacheProducts(Map<String, Product> products) {
-        List<RedisService.RedisOperations> operations = products.entrySet().stream()
-            .map(entry -> (RedisService.RedisOperations) connection -> {
-                try {
-                    String key = PRODUCT_CACHE_PREFIX + entry.getKey();
-                    String value = objectMapper.writeValueAsString(entry.getValue());
-                    connection.setEx(key.getBytes(), LONG_TTL.getSeconds(), value.getBytes());
-                } catch (Exception e) {
-                    log.error("Failed to cache product: {}", entry.getKey(), e);
-                }
-            })
-            .collect(Collectors.toList());
+        Map<String, Product> entries = new HashMap<>();
+        products.forEach((id, product) -> entries.put(PRODUCT_CACHE_PREFIX + id, product));
 
-        redisService.executePipeline(operations);
-        meterRegistry.counter("cache.operations", "operation", "batch_set", "type", "product")
-            .increment(operations.size());
+        redisService.setValues(entries, LONG_TTL);
+        count("batch_set", "product", "success");
     }
 
     // Analytics caching with sorted sets for rankings
@@ -1161,7 +1156,7 @@ public class CacheService {
         // Set expiration
         redisService.expire(key, SHORT_TTL);
 
-        meterRegistry.counter("cache.operations", "operation", "ranking_update", "type", "analytics").increment();
+        count("ranking_update", "analytics", "success");
         log.debug("Updated product ranking for category: {}", category);
     }
 
@@ -1175,7 +1170,7 @@ public class CacheService {
 
         Collections.reverse(result); // Reverse to get highest scores first
 
-        meterRegistry.counter("cache.operations", "operation", "ranking_get", "type", "analytics").increment();
+        count("ranking_get", "analytics", "success");
         return result;
     }
 
@@ -1193,7 +1188,7 @@ public class CacheService {
             cacheObject(key, computed, ttl);
         }
 
-        meterRegistry.counter("cache.operations", "operation", "compute", "type", "generic").increment();
+        count("compute", "generic", "success");
         return computed;
     }
 
@@ -1209,11 +1204,11 @@ public class CacheService {
                 warmUpProductCache();
 
                 log.info("Cache warm-up completed successfully");
-                meterRegistry.counter("cache.operations", "operation", "warmup", "result", "success").increment();
+                count("warmup", "all", "success");
 
             } catch (Exception e) {
                 log.error("Cache warm-up failed", e);
-                meterRegistry.counter("cache.operations", "operation", "warmup", "result", "error").increment();
+                count("warmup", "all", "error");
             }
         });
     }
@@ -1230,36 +1225,26 @@ public class CacheService {
 
     // Cache statistics and monitoring
     public CacheStatistics getCacheStatistics() {
-        // This would typically gather statistics from Redis INFO command
+        double hits = getCount("hit");
+        double misses = getCount("miss");
+        double lookups = hits + misses;
+        double hitRate = lookups == 0 ? 0.0 : hits / lookups;
+
         return new CacheStatistics(
             redisService.isHealthy(),
-            getCurrentCacheSize(),
-            getHitRate(),
-            getMissRate()
+            redisService.keyCount(),
+            hitRate,
+            lookups == 0 ? 0.0 : 1.0 - hitRate
         );
     }
 
-    private long getCurrentCacheSize() {
-        // Implementation would count keys with different prefixes
-        return 0L;
-    }
-
-    private double getHitRate() {
-        // Implementation would calculate from metrics
-        return meterRegistry.find("cache.operations")
-            .tag("result", "hit")
-            .counter()
-            .map(Counter::count)
-            .orElse(0.0);
-    }
-
-    private double getMissRate() {
-        // Implementation would calculate from metrics
-        return meterRegistry.find("cache.operations")
-            .tag("result", "miss")
-            .counter()
-            .map(Counter::count)
-            .orElse(0.0);
+    // Lookups counted by this application instance since it started
+    private double getCount(String result) {
+        Counter counter = meterRegistry.find("cache.operations")
+            .tag("operation", "get")
+            .tag("result", result)
+            .counter();
+        return counter != null ? counter.count() : 0.0;
     }
 
     // Supporting classes
@@ -1393,11 +1378,9 @@ public class CacheService {
 public class RedisSentinelHealthIndicator implements HealthIndicator {
 
     private final RedisService redisService;
-    private final LettuceConnectionFactory connectionFactory;
 
-    public RedisSentinelHealthIndicator(RedisService redisService, LettuceConnectionFactory connectionFactory) {
+    public RedisSentinelHealthIndicator(RedisService redisService) {
         this.redisService = redisService;
-        this.connectionFactory = connectionFactory;
     }
 
     @Override
@@ -1413,8 +1396,7 @@ public class RedisSentinelHealthIndicator implements HealthIndicator {
             }
 
             // Get additional Redis info
-            RedisConnection connection = connectionFactory.getConnection();
-            Properties info = connection.info();
+            Properties info = redisService.serverInfo();
             String role = info.getProperty("role");
             String masterHost = info.getProperty("master_host");
             String masterPort = info.getProperty("master_port");
@@ -1433,7 +1415,6 @@ public class RedisSentinelHealthIndicator implements HealthIndicator {
 
         } catch (Exception e) {
             return Health.down()
-                .withDetail("error", e.getMessage())
                 .withException(e)
                 .build();
         }
@@ -1448,103 +1429,69 @@ public class RedisSentinelHealthIndicator implements HealthIndicator {
 @Slf4j
 public class RedisSentinelMonitor {
 
-    private final MeterRegistry meterRegistry;
-    private final LettuceConnectionFactory connectionFactory;
     private final RedisService redisService;
+    private final MeterRegistry meterRegistry;
 
+    // Latest INFO snapshot. The gauges below read it on every scrape, so each
+    // one is registered once and never has to be updated by hand.
+    private volatile Properties info = new Properties();
+
+    public RedisSentinelMonitor(RedisService redisService, MeterRegistry meterRegistry) {
+        this.redisService = redisService;
+        this.meterRegistry = meterRegistry;
+
+        gauge("redis.connected.clients", "Number of connected clients", "connected_clients");
+        gauge("redis.connected.replicas", "Number of connected replicas", "connected_slaves");
+        gauge("redis.memory.used", "Used memory in bytes", "used_memory");
+        gauge("redis.memory.max", "Max memory in bytes (0 = unlimited)", "maxmemory");
+
+        // total_commands_processed is already cumulative: expose it as is,
+        // adding it to a Counter on every tick would count it again and again
+        FunctionCounter.builder("redis.commands.processed", this, m -> m.infoValue("total_commands_processed"))
+            .description("Commands processed by the current master")
+            .register(meterRegistry);
+
+        // INFO keyspace reports db0 as "keys=X,expires=Y,avg_ttl=Z"
+        Gauge.builder("redis.keyspace.keys", this, m -> m.keyspaceValue("db0", "keys"))
+            .tag("database", "db0")
+            .description("Number of keys in database")
+            .register(meterRegistry);
+        Gauge.builder("redis.keyspace.expires", this, m -> m.keyspaceValue("db0", "expires"))
+            .tag("database", "db0")
+            .description("Number of keys with expiration")
+            .register(meterRegistry);
+    }
+
+    // Needs @EnableScheduling on a configuration class
     @Scheduled(fixedRate = 30000) // Every 30 seconds
     public void collectRedisMetrics() {
         try {
-            RedisConnection connection = connectionFactory.getConnection();
-            Properties info = connection.info();
-
-            // Connection metrics
-            String connectedClients = info.getProperty("connected_clients");
-            if (connectedClients != null) {
-                Gauge.builder("redis.connected_clients")
-                    .description("Number of connected clients")
-                    .register(meterRegistry, () -> Double.parseDouble(connectedClients));
-            }
-
-            // Memory metrics
-            String usedMemory = info.getProperty("used_memory");
-            if (usedMemory != null) {
-                Gauge.builder("redis.memory.used")
-                    .description("Used memory in bytes")
-                    .register(meterRegistry, () -> Double.parseDouble(usedMemory));
-            }
-
-            String maxMemory = info.getProperty("maxmemory");
-            if (maxMemory != null && !maxMemory.equals("0")) {
-                Gauge.builder("redis.memory.max")
-                    .description("Max memory in bytes")
-                    .register(meterRegistry, () -> Double.parseDouble(maxMemory));
-            }
-
-            // Operation metrics
-            String totalCommandsProcessed = info.getProperty("total_commands_processed");
-            if (totalCommandsProcessed != null) {
-                Counter.builder("redis.commands.processed.total")
-                    .description("Total commands processed")
-                    .register(meterRegistry)
-                    .increment(Double.parseDouble(totalCommandsProcessed));
-            }
-
-            // Keyspace metrics
-            collectKeyspaceMetrics(info);
-
-            connection.close();
-
+            info = redisService.serverInfo();
         } catch (Exception e) {
             log.error("Failed to collect Redis metrics", e);
             meterRegistry.counter("redis.metrics.collection.errors").increment();
         }
     }
 
-    private void collectKeyspaceMetrics(Properties info) {
-        info.stringPropertyNames().stream()
-            .filter(key -> key.startsWith("db"))
-            .forEach(dbKey -> {
-                String dbInfo = info.getProperty(dbKey);
-                if (dbInfo != null) {
-                    // Parse "keys=X,expires=Y,avg_ttl=Z"
-                    Map<String, String> dbMetrics = Arrays.stream(dbInfo.split(","))
-                        .map(pair -> pair.split("="))
-                        .filter(parts -> parts.length == 2)
-                        .collect(Collectors.toMap(parts -> parts[0], parts -> parts[1]));
-
-                    String keys = dbMetrics.get("keys");
-                    if (keys != null) {
-                        Gauge.builder("redis.keyspace.keys")
-                            .tag("database", dbKey)
-                            .description("Number of keys in database")
-                            .register(meterRegistry, () -> Double.parseDouble(keys));
-                    }
-
-                    String expires = dbMetrics.get("expires");
-                    if (expires != null) {
-                        Gauge.builder("redis.keyspace.expires")
-                            .tag("database", dbKey)
-                            .description("Number of keys with expiration")
-                            .register(meterRegistry, () -> Double.parseDouble(expires));
-                    }
-                }
-            });
+    private void gauge(String name, String description, String infoKey) {
+        Gauge.builder(name, this, m -> m.infoValue(infoKey))
+            .description(description)
+            .register(meterRegistry);
     }
 
-    @EventListener
-    public void handleRedisConnectionFailure(RedisConnectionFailureEvent event) {
-        log.error("Redis connection failure detected: {}", event.getCause().getMessage());
-        meterRegistry.counter("redis.connection.failures",
-            "cause", event.getCause().getClass().getSimpleName()).increment();
-
-        // Could trigger alerts here
-        sendAlert("Redis Connection Failure", event.getCause().getMessage());
+    private double infoValue(String key) {
+        String value = info.getProperty(key);
+        return value != null ? Double.parseDouble(value) : Double.NaN;
     }
 
-    private void sendAlert(String title, String message) {
-        // Implementation would send alerts to monitoring system
-        log.warn("ALERT: {} - {}", title, message);
+    private double keyspaceValue(String database, String field) {
+        for (String pair : info.getProperty(database, "").split(",")) {
+            String[] parts = pair.split("=");
+            if (parts.length == 2 && parts[0].equals(field)) {
+                return Double.parseDouble(parts[1]);
+            }
+        }
+        return 0.0; // INFO omits empty databases
     }
 }
 ```
@@ -1554,13 +1501,24 @@ public class RedisSentinelMonitor {
 ### 1. Integration Tests
 
 ```java
-@SpringBootTest
+// The Sentinel settings in application.yml are bound but never used by this test
+@SpringBootTest(properties = {"REDIS_PASSWORD=unused", "SENTINEL_PASSWORD=unused"})
 @Testcontainers
-class RedisSentinelIntegrationTest {
+class RedisServiceIntegrationTest {
 
     @Container
-    static RedisContainer redis = new RedisContainer(DockerImageName.parse("redis:7-alpine"))
+    static final GenericContainer<?> redis = new GenericContainer<>("redis:7-alpine")
         .withExposedPorts(6379);
+
+    // One standalone Redis is enough here; Sentinel itself is covered by the script below
+    @TestConfiguration
+    static class StandaloneRedis {
+        @Bean
+        @Primary
+        LettuceConnectionFactory testConnectionFactory() {
+            return new LettuceConnectionFactory(redis.getHost(), redis.getMappedPort(6379));
+        }
+    }
 
     @Autowired
     private RedisService redisService;
@@ -1570,19 +1528,13 @@ class RedisSentinelIntegrationTest {
 
     @Test
     void testBasicRedisOperations() {
-        // Test string operations
-        String key = "test:key";
-        String value = "test-value";
+        redisService.setValue("test:key", "test-value");
 
-        redisService.setValue(key, value);
-        String retrieved = redisService.getValue(key, String.class);
-
-        assertThat(retrieved).isEqualTo(value);
+        assertThat(redisService.getValue("test:key", String.class)).isEqualTo("test-value");
     }
 
     @Test
     void testCachingOperations() {
-        // Test user caching
         CacheService.User user = new CacheService.User("123", "testuser", "test@example.com");
 
         cacheService.cacheUser(user.getId(), user);
@@ -1593,16 +1545,16 @@ class RedisSentinelIntegrationTest {
     }
 
     @Test
-    void testFailoverBehavior() {
-        // This test would require a more complex setup with actual Sentinel
-        // In a real scenario, you would:
-        // 1. Set up master and replicas
-        // 2. Configure sentinels
-        // 3. Simulate master failure
-        // 4. Verify automatic failover
-        // 5. Ensure application continues working
+    void testBatchWrittenProductsCanBeReadBack() {
+        CacheService.Product product =
+            new CacheService.Product("p1", "Keyboard", new BigDecimal("49.90"), "input");
 
-        assertThat(redisService.isHealthy()).isTrue();
+        cacheService.cacheProducts(Map.of("p1", product));
+
+        assertThat(cacheService.getCachedProduct("p1"))
+            .get()
+            .extracting(CacheService.Product::getPrice)
+            .isEqualTo(new BigDecimal("49.90"));
     }
 }
 ```
@@ -1615,122 +1567,101 @@ class RedisSentinelIntegrationTest {
 #!/bin/bash
 
 # Redis Sentinel Failover Test Script
+# Runs redis-cli inside the containers, because the container names that
+# Sentinel returns do not resolve on the host.
 
-set -e
+set -euo pipefail
 
-REDIS_MASTER_PORT=6379
-SENTINEL_PORT=26379
+SENTINEL=redis-sentinel-1
+MASTER_NAME=mymaster
+FAILOVER_TIMEOUT=60
 TEST_KEY="failover:test"
 TEST_VALUE="test-data-$(date +%s)"
 
+# Each container already has its password in REDISCLI_AUTH.
+# usage: node_cli <container> <port> <redis command...>
+node_cli() {
+    local container=$1 port=$2
+    shift 2
+    docker exec "$container" redis-cli -p "$port" "$@"
+}
+
+# Prints "<host> <port>" of the current master
+get_master() {
+    docker exec "$SENTINEL" redis-cli -p 26379 \
+        SENTINEL get-master-addr-by-name "$MASTER_NAME" | tr -d '\r' | xargs
+}
+
 echo "=== Redis Sentinel Failover Test ==="
 
-# Function to test Redis connectivity
-test_redis() {
-    local host=$1
-    local port=$2
+echo "1. Asking Sentinel for the current master..."
+read -r OLD_HOST OLD_PORT <<< "$(get_master)"
+echo "Current master: $OLD_HOST:$OLD_PORT"
 
-    if redis-cli -h "$host" -p "$port" ping > /dev/null 2>&1; then
-        echo "✓ Redis at $host:$port is responsive"
-        return 0
-    else
-        echo "✗ Redis at $host:$port is not responsive"
-        return 1
-    fi
-}
-
-# Function to get current master info from sentinel
-get_master_info() {
-    redis-cli -h localhost -p $SENTINEL_PORT sentinel masters | \
-    grep -A 20 "mymaster" | \
-    awk '/ip/{getline; print $1}'
-}
-
-# Initial setup
-echo "1. Testing initial setup..."
-INITIAL_MASTER=$(get_master_info)
-echo "Current master: $INITIAL_MASTER:$REDIS_MASTER_PORT"
-
-test_redis "$INITIAL_MASTER" "$REDIS_MASTER_PORT"
-
-# Set test data
-echo "2. Setting test data..."
-redis-cli -h "$INITIAL_MASTER" -p "$REDIS_MASTER_PORT" set "$TEST_KEY" "$TEST_VALUE"
-echo "Set $TEST_KEY = $TEST_VALUE"
-
-# Verify data on replicas
-echo "3. Verifying replication..."
-sleep 2
-REPLICA_VALUE=$(redis-cli -h redis-replica-1 -p 6380 get "$TEST_KEY")
-if [ "$REPLICA_VALUE" = "$TEST_VALUE" ]; then
-    echo "✓ Data replicated successfully"
-else
-    echo "✗ Data replication failed"
+echo "2. Writing test data and waiting for both replicas to acknowledge it..."
+ACKED=$(docker exec -i "$OLD_HOST" redis-cli -p "$OLD_PORT" <<EOF | tail -1 | tr -d '\r'
+SET $TEST_KEY $TEST_VALUE
+WAIT 2 5000
+EOF
+)
+if [ "$ACKED" -lt 2 ]; then
+    echo "✗ Only $ACKED replica(s) acknowledged the write"
     exit 1
 fi
+echo "✓ Data replicated to $ACKED replicas"
 
-# Simulate master failure
-echo "4. Simulating master failure..."
-docker stop redis-master
-echo "Master stopped"
+echo "3. Stopping $OLD_HOST..."
+docker stop "$OLD_HOST" > /dev/null
+START=$(date +%s)
 
-# Wait for failover
-echo "5. Waiting for failover (up to 60 seconds)..."
-FAILOVER_TIMEOUT=60
-ELAPSED=0
-
-while [ $ELAPSED -lt $FAILOVER_TIMEOUT ]; do
-    sleep 2
-    ELAPSED=$((ELAPSED + 2))
-
-    NEW_MASTER=$(get_master_info)
-    if [ "$NEW_MASTER" != "$INITIAL_MASTER" ]; then
-        echo "✓ Failover completed! New master: $NEW_MASTER"
+echo "4. Waiting for failover (up to $FAILOVER_TIMEOUT seconds)..."
+while true; do
+    read -r NEW_HOST NEW_PORT <<< "$(get_master)"
+    ELAPSED=$(( $(date +%s) - START ))
+    if [ "$NEW_HOST" != "$OLD_HOST" ]; then
+        echo "✓ New master: $NEW_HOST:$NEW_PORT after ${ELAPSED}s"
         break
     fi
-
-    echo "Waiting for failover... ($ELAPSED/$FAILOVER_TIMEOUT seconds)"
+    if [ "$ELAPSED" -ge "$FAILOVER_TIMEOUT" ]; then
+        echo "✗ Failover timed out"
+        exit 1
+    fi
+    sleep 1
 done
 
-if [ $ELAPSED -ge $FAILOVER_TIMEOUT ]; then
-    echo "✗ Failover timed out"
+echo "5. Checking the data on the new master..."
+RECOVERED_VALUE=$(node_cli "$NEW_HOST" "$NEW_PORT" GET "$TEST_KEY")
+if [ "$RECOVERED_VALUE" != "$TEST_VALUE" ]; then
+    echo "✗ Expected '$TEST_VALUE', got '$RECOVERED_VALUE'"
     exit 1
 fi
+echo "✓ Data survived the failover"
 
-# Test new master
-echo "6. Testing new master..."
-NEW_MASTER=$(get_master_info)
-test_redis "$NEW_MASTER" "$REDIS_MASTER_PORT"
+# With min-replicas-to-write 1 the new master refuses writes (NOREPLICAS)
+# until the remaining replica has reconnected to it.
+echo "6. Waiting for the new master to accept writes..."
+until [ "$(node_cli "$NEW_HOST" "$NEW_PORT" SET "$TEST_KEY:new" ok 2>/dev/null)" = "OK" ]; do
+    ELAPSED=$(( $(date +%s) - START ))
+    if [ "$ELAPSED" -ge "$FAILOVER_TIMEOUT" ]; then
+        echo "✗ New master still refuses writes"
+        exit 1
+    fi
+    sleep 1
+done
+echo "✓ Writes accepted $(( $(date +%s) - START ))s after the master stopped"
 
-# Verify data integrity
-RECOVERED_VALUE=$(redis-cli -h "$NEW_MASTER" -p "$REDIS_MASTER_PORT" get "$TEST_KEY")
-if [ "$RECOVERED_VALUE" = "$TEST_VALUE" ]; then
-    echo "✓ Data integrity maintained after failover"
-else
-    echo "✗ Data integrity compromised: expected '$TEST_VALUE', got '$RECOVERED_VALUE'"
-    exit 1
-fi
+echo "7. Bringing $OLD_HOST back; Sentinel should turn it into a replica..."
+docker start "$OLD_HOST" > /dev/null
+for _ in $(seq 1 "$FAILOVER_TIMEOUT"); do
+    ROLE=$(node_cli "$OLD_HOST" "$OLD_PORT" ROLE 2>/dev/null | head -1 | tr -d '\r' || true)
+    [ "$ROLE" = "slave" ] && break
+    sleep 1
+done
+echo "$OLD_HOST role: $ROLE"
 
-# Test write operations on new master
-NEW_TEST_VALUE="post-failover-$(date +%s)"
-redis-cli -h "$NEW_MASTER" -p "$REDIS_MASTER_PORT" set "${TEST_KEY}:new" "$NEW_TEST_VALUE"
-WRITTEN_VALUE=$(redis-cli -h "$NEW_MASTER" -p "$REDIS_MASTER_PORT" get "${TEST_KEY}:new")
-
-if [ "$WRITTEN_VALUE" = "$NEW_TEST_VALUE" ]; then
-    echo "✓ Write operations working on new master"
-else
-    echo "✗ Write operations failed on new master"
-    exit 1
-fi
-
-echo "7. Cleanup..."
-redis-cli -h "$NEW_MASTER" -p "$REDIS_MASTER_PORT" del "$TEST_KEY" "${TEST_KEY}:new"
-
-echo ""
+node_cli "$NEW_HOST" "$NEW_PORT" DEL "$TEST_KEY" "$TEST_KEY:new" > /dev/null
+[ "$ROLE" = "slave" ] || { echo "✗ $OLD_HOST did not rejoin as a replica"; exit 1; }
 echo "=== Failover Test Completed Successfully ==="
-echo "Initial master: $INITIAL_MASTER:$REDIS_MASTER_PORT"
-echo "New master: $NEW_MASTER:$REDIS_MASTER_PORT"
-echo "Failover time: $ELAPSED seconds"
 ```
 
 ## 🎯 Conclusion
