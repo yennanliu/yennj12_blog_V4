@@ -196,7 +196,7 @@ CoWoS 封裝＋HBM ──▶   客製化 XPU（博通、Marvell★）           
 
 技能用世芯（Alchip）的例子說明這一層的風險：世芯 2025 年營收從 $16 億掉到 $9.92 億，原因是失去最大客戶的一個產品世代。設計夥伴是可以**整代被換掉**的。
 
-更直接的證據來自 Marvell 自己。2026-08-18，Marvell 發給一位客戶最多 **5,897 萬股**的認股權證，履約價 $206.58，依營收里程碑在 FY27 Q3 到 FY33 之間分批既得（10-Q Note 15）。這相當於流通股的約 6.7%。**要用股權換訂單，代表議價力在客戶手上。**（10-Q 沒有點名這位客戶；part 3 會討論媒體報導。）
+更直接的證據來自 Marvell 自己。2026-08-18，Marvell 發給 Google 最多 **5,897 萬股**的認股權證，履約價 $206.58。其中約 136 萬股在第一年按季既得，其餘在 FY27 Q3 到 FY33 之間依採購額分批既得：客製產品營收每累積 $5 億，既得一批，共 240 批（2026-08-19 8-K）。這相當於流通股的約 6.7%。**要用股權換訂單，代表議價力在客戶手上。**（10-Q 只寫「一位客戶」，點名 Google 的是 8-K；part 3 會再討論。）
 
 ---
 
@@ -220,7 +220,7 @@ CPO 和 LPO 對 Marvell 是一把雙面刃：
 - **不利**：這些技術可能減少獨立光電 DSP 的需求，侵蝕 Marvell 現在的護城河。
 - **有利**：如果 Marvell 自己的 CPO 和 Photonic Fabric 被採用，價值會從光模組廠移到晶片廠。
 
-技能列出三個確認訊號：Celestial 開始揭露營收、UALink 交換器拿到量產設計案，以及 5,897 萬股認股權證開始依營收里程碑既得。
+技能列出三個確認訊號：Celestial 開始揭露營收、UALink 交換器拿到量產設計案，以及 Google 認股權證中依採購額既得的部分開始既得。
 
 ---
 
@@ -230,7 +230,7 @@ CPO 和 LPO 對 Marvell 是一把雙面刃：
 |---|---|---|
 | 台灣單點 | 10-K：多數產品由台灣的第三方晶圓廠製造；替代的先進製程晶圓廠「有限」 | 高 |
 | 客戶集中 | 前十大客戶占 FY2026 營收 82%；Distributor A 占 Q2 FY27 營收 44% | 高 |
-| 客戶自研 | 10-K：大型雲端業者已在投資自研晶片，AI 設計工具可能加速這個趨勢 | 中高 |
+| 客戶自研 | 10-K：大型雲端業者已在投資自研晶片，AI 的進步可能加速這個趨勢 | 中高 |
 | 中國與出口管制 | Q2 FY27 依出貨地計，中國占 42%（10-K 說多數是非中國客戶的在地代工廠） | 中 |
 | 採購承諾 | 對晶圓廠與封測廠的無條件採購承諾 $85.2 億（2026-08-01） | 中 |
 
@@ -277,6 +277,7 @@ CPO 和 LPO 對 Marvell 是一把雙面刃：
 
 - Marvell FY2026 10-K，2026-03-11 申報，accession 0001835632-26-000011：[SEC EDGAR](https://www.sec.gov/Archives/edgar/data/1835632/000183563226000011/mrvl-20260131.htm)
 - Marvell Q2 FY2027 10-Q，2026-08-28 申報，accession 0001835632-26-000025：[SEC EDGAR](https://www.sec.gov/Archives/edgar/data/1835632/000183563226000025/mrvl-20260801.htm)
+- Marvell 8-K，2026-08-19，accession 0001193125-26-356217（Google 商業協議與認股權證條款）：[SEC EDGAR](https://www.sec.gov/Archives/edgar/data/1835632/000119312526356217/d412696d8k.htm)
 - XBRL companyfacts（FY2021–FY2026 歷史營收）：[SEC](https://data.sec.gov/api/xbrl/companyfacts/CIK0001835632.json)
 - 股價：Yahoo Finance chart API 日線收盤，取得於 2026-10-25
 - 同業數字（`industry-map` 技能網路檢索）：[台積電 3Q26 新聞稿](https://pr.tsmc.com/english/news/3346)、[NVIDIA Q4 FY26 8-K](https://www.sec.gov/Archives/edgar/data/1045810/000104581026000019/q4fy26pr.htm)、[Credo FY26 8-K](https://www.sec.gov/Archives/edgar/data/0001807794/000162828026039474/credoq42026ex-991.htm)、[Astera Labs 2025 財報](https://asteralabs.gcs-web.com/news-releases/news-release-details/astera-labs-reports-fourth-quarter-and-full-year-2025-financial)、[Coherent FY26](https://coherent.gcs-web.com/node/17126/pdf)、[世芯 2025（SemiWiki）](https://www.semiwiki.com/forum/threads/alchip-technologies-reports-q4-and-2025-fy-financial-results.24811/)

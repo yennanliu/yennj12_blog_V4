@@ -71,7 +71,7 @@ series: ["mrvl-stock-analysis"]
 | 市值／TTM FCF | 約 116 倍（FCF 殖利率 0.86%） |
 | 本益比（剔除處分利益，稅率假設 15%） | 約 195 倍 |
 
-（技能以流通股數 876.9M 股與淨負債 $10.3 億計算；part 4 用完全稀釋股數與 13% 稅率，所以剔除處分利益後的本益比是約 202 倍。）
+（技能以流通股數 876.9M 股與淨負債 $10.3 億計算；part 4 用完全稀釋股數與 13% 稅率，所以剔除處分利益後的本益比是約 202 倍。195 倍是以加權平均稀釋股數的 EPS 計算，若直接用市值除以淨利則約 192 倍。）
 
 技能的反推：若要在 5 年後回到半導體常見的約 25 倍 EV/EBIT，且營業利益率從 16.8% 擴張到 30%，營收要從 $94.5 億成長到約 **$270 億**，也就是連續 5 年年複合成長約 23%，而且這還是在**股價零報酬**的前提下。
 
@@ -82,7 +82,7 @@ series: ["mrvl-stock-analysis"]
 - **一次性利益墊高 TTM 獲利**：處分利益約占 FY2026 稅前盈餘的 60%。
 - **或有對價讓獲利大幅波動**：Celestial 或有對價負債 6 個月內從 $3.16 億增到 $7.50 億，股價越漲、費用越大。
 - **客戶認股權證可能沖減營收**：依先例，權證公允價值會在認列合格營收時列為營收減項。以現價計，這張權證的內含價值約 $13 億（($228.51 − $206.58) × 5,897 萬股），公允價值更高。
-- **回購沒能抵銷稀釋**：FY2026 回購 $20.4 億，稀釋加權股數仍從 866M 增加到 870M。
+- **FY2026 的回購成果，半年內就被併購發股抵銷**：FY2026 花約 $20 億買回 2,660 萬股，期末流通股數從 866.0M 降到 847.3M；但 2026-08-01 又回到 876.8M，主要是收購 Celestial（約 2,450 萬股）與 XConn（約 210 萬股）時發行的新股。
 
 ---
 
@@ -135,7 +135,7 @@ series: ["mrvl-stock-analysis"]
 | 多方論點 | 空方回應 | 我的看法 |
 |---|---|---|
 | 營收、毛利率、營業利益率都在改善 | 承認，所以這個支柱只給 0.7 分 | 多方說得對，這是真的 |
-| 認股權證代表多年大額採購承諾 | 營收會被沖減，股東被稀釋，客戶等於拿到價格保護 | 兩者都對：權證既得的前提是營收達標 |
+| 認股權證代表多年大額採購承諾 | 營收會被沖減，股東被稀釋，客戶等於拿到價格保護 | 兩者都對：幾乎所有權證都要 Google 實際採購才會既得，但 8-K 寫明採購由客戶自行決定，不是承諾 |
 | NVIDIA 與 Google 兩大生態押注 | 空方未直接反駁 | 這是 Marvell 最有價值的資產之一 |
 | 管理層目標 FY2031 營收 $700–900 億 | 空方報告沒有使用這個資料 | 目標若達成，現價便宜；但它是二手報導 |
 
@@ -169,7 +169,7 @@ series: ["mrvl-stock-analysis"]
 
 ![catalyst-calendar 整理的潛在稀釋事件：NVIDIA 特別股、客戶認股權證、Celestial 或有對價](/images/posts/mrvl/06a-catalyst-dilution.webp)
 
-*NVIDIA 特別股最多約 2,180 萬股（轉換須等 HSR 等待期結束，時間不確定）；客戶認股權證最多 5,897 萬股，從 Q3 FY27 開始可依營收里程碑既得；Celestial 或有對價最多約 2,240 萬股加 $2.33 億現金，到 FY2029。*
+*NVIDIA 特別股最多約 2,180 萬股（轉換須等 HSR 等待期結束，時間不確定）；客戶認股權證最多 5,897 萬股，其中約 136 萬股第一年按季既得，其餘從 Q3 FY27 開始依採購額既得；Celestial 或有對價最多約 2,240 萬股加 $2.33 億現金，到 FY2029。*
 
 把總經事件和公司事件疊在一起：
 
@@ -185,7 +185,7 @@ series: ["mrvl-stock-analysis"]
 | NVIDIA 特別股轉換 | 時間不確定 | 最多約 2,180 萬股 |
 | 四巫日／季度再平衡 | 2026-12-18 | MRVL 已在 2026-06 納入 S&P 500（S&P DJI 公告），沒有納入指數的溢價 |
 
-技能也確認：窗口內**沒有債務到期**（下一筆是 FY2029 的 $12.5 億），$15 億循環額度未動用，再融資風險為零。
+技能也確認：窗口內**沒有債務到期**（下一筆是 FY2029 的 $12.5 億），循環額度也未動用。本文補充：依 2026-10-23 的 8-K，額度已從 $15 億修訂為 **$30 億**、五年期，並可再申請增加最多 $20 億。短期再融資風險很低。
 
 ---
 
@@ -232,7 +232,7 @@ SpaceX 的業務有寬護城河，所以「好公司、貴價格」；Marvell �
 ### 展開說
 
 1. **成長是真的。** Q2 FY27 營收年增 37%、資料中心年增 46%，而且是內生成長。
-2. **最好的資產是光電 DSP 和兩大生態系的背書。** 光電 DSP 和博通雙寡占；NVIDIA 以 $20 億入股，媒體報導 Google 也簽了新協議。
+2. **最好的資產是光電 DSP 和兩大生態系的背書。** 光電 DSP 和博通雙寡占；NVIDIA 以 $20 億入股，Google 也在 2026-07-29 簽了新的客製晶片協議（8-K）。
 3. **定價權在客戶手上。** 毛利率比 Credo、Astera Labs、博通低 10–20 個百分點，還要用 5,897 萬股認股權證換訂單。
 4. **每股價值被稀釋。** SBC 占營收 12%，潛在新增股數最多約 12%。
 5. **估值取決於你相信誰。** 技能基準 DCF 約 $62，綜合約 $114；現價需要連續十年每年成長 22–27%；管理層的 FY2031 目標（$700–900 億）則比這還樂觀。
@@ -242,7 +242,7 @@ SpaceX 的業務有寬護城河，所以「好公司、貴價格」；Marvell �
 | 轉為偏多 | 轉為偏空 |
 |---|---|
 | Q3 營收高於財測上緣 $33.1 億，Q4 財測讓 FY28 約 $200 億目標看起來可行 | Q3 營收低於 $31.5 億中位數，或 FY28 目標看起來無法達成 |
-| 認股權證造成的營收減項小，毛利率維持 58%（非 GAAP）以上 | 毛利率持續下滑，或權證里程碑沒有達成 |
+| 認股權證造成的營收減項小，毛利率維持 58%（非 GAAP）以上 | 毛利率持續下滑，或 Google 權證依採購額既得的進度停滯 |
 | Celestial 或 UALink 交換器開始貢獻營收 | 證實失去前三大客製專案，或 Customer A 占比跌破 10% |
 | SBC 回落到營收 8% 以下 | 雲端業者下修 AI 資本支出 |
 
@@ -284,6 +284,8 @@ AI 技能可以在幾分鐘內讀完一份 10-K、算出幾百個數字，而且
 
 - Marvell FY2026 10-K，2026-03-11，accession 0001835632-26-000011：[SEC EDGAR](https://www.sec.gov/Archives/edgar/data/1835632/000183563226000011/mrvl-20260131.htm)。引用段落：Item 1A 風險因子、客戶集中度
 - Marvell Q2 FY2027 10-Q，2026-08-28，accession 0001835632-26-000025：[SEC EDGAR](https://www.sec.gov/Archives/edgar/data/1835632/000183563226000025/mrvl-20260801.htm)。引用段落：Note 3、Note 6、Note 9、Note 10、Note 15、MD&A、風險因子
+- Marvell 8-K，2026-08-19，accession 0001193125-26-356217（Google 商業協議與認股權證條款）：[SEC EDGAR](https://www.sec.gov/Archives/edgar/data/1835632/000119312526356217/d412696d8k.htm)
+- Marvell 8-K，2026-10-23（循環額度修訂為 $30 億），accession 0001193125-26-430424：[SEC EDGAR](https://www.sec.gov/Archives/edgar/data/1835632/000119312526430424/d147430d8k.htm)
 - 股價：Yahoo Finance chart API 日線收盤，取得於 2026-10-25
 - 催化劑日期與財測（`catalyst-calendar` 技能網路檢索）：[Marvell Q2 FY27 新聞稿（8-K Ex.99.1）](https://investor.marvell.com/sec-filings/all-sec-filings/content/0001835632-26-000022/q227_8kx812026ex-991.htm)、[Stocktwits：Q2 財報後股價](https://stocktwits.com/news-articles/markets/equity/mrvl-stock-slips-after-hours-despite-raised-multi-year-outlook-investors-weigh-thin-q2-beat-lower-q3-margin-outlook/cZYoXteRJqV)、[S&P DJI 指數調整公告](https://www.spglobal.com/spdji/en/documents/indexnews/announcements/20260605-1483743/1483743_shuffle546-june2026.pdf)、[Chicago Fed FOMC 行事曆](https://www.chicagofed.org/utilities/about-us/federal-reserve-calendars)、[BLS CPI 時程](https://www.bls.gov/schedule/news_release/cpi.htm)
 - 分析工具：[InvestSkill](https://github.com/yennanliu/InvestSkill)（`bear-case`、`catalyst-calendar`），執行日期 2026-10-25
