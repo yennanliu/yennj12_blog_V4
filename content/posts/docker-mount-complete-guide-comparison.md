@@ -33,7 +33,7 @@ graph TD
     A --> D[tmpfs Mounts]
 
     B --> B1[Docker-managed storage]
-    B --> B2[/var/lib/docker/volumes]
+    B --> B2["/var/lib/docker/volumes"]
     B --> B3[Production data persistence]
 
     C --> C1[Direct host path mapping]
@@ -74,19 +74,19 @@ Docker Volumes are the **preferred mechanism** for persisting data. They are com
 ```mermaid
 graph LR
     subgraph "Host System"
-        V[/var/lib/docker/volumes]
-        V1[my-vol/]
-        V2[db-data/]
+        V["/var/lib/docker/volumes"]
+        V1["my-vol/"]
+        V2["db-data/"]
         V --> V1
         V --> V2
     end
 
     subgraph "Container 1"
-        C1[/app/data]
+        C1["/app/data"]
     end
 
     subgraph "Container 2"
-        C2[/var/lib/mysql]
+        C2["/var/lib/mysql"]
     end
 
     V1 --> C1
@@ -297,15 +297,15 @@ Bind Mounts directly map a **host directory or file** to a container path. The h
 ```mermaid
 graph LR
     subgraph "Host System"
-        H1[/home/user/project]
-        H2[/home/user/logs]
-        H3[/etc/config]
+        H1["/home/user/project"]
+        H2["/home/user/logs"]
+        H3["/etc/config"]
     end
 
     subgraph "Container"
-        C1[/app]
-        C2[/app/logs]
-        C3[/etc/app/config]
+        C1["/app"]
+        C2["/app/logs"]
+        C3["/etc/app/config"]
     end
 
     H1 -->|Bind Mount| C1
@@ -569,8 +569,8 @@ graph TD
     end
 
     subgraph "Container"
-        C1[/tmp]
-        C2[/run]
+        C1["/tmp"]
+        C2["/run"]
     end
 
     TM1 -->|In-Memory| C1
