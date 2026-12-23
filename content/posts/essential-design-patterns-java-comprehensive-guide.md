@@ -25,7 +25,7 @@ The Singleton pattern ensures a class has only one instance and provides global 
 
 ```mermaid
 graph TD
-    A[Client] --> B[Singleton.getInstance()]
+    A[Client] --> B["Singleton.getInstance()"]
     B --> C{Instance exists?}
     C -->|No| D[Create new instance]
     C -->|Yes| E[Return existing instance]
@@ -42,51 +42,27 @@ graph TD
 
 **1. Enum Singleton (Recommended):**
 
-> **Caution:** The enum-singleton *mechanism* is the recommended one, but do not copy the *example* as-is. A single shared `java.sql.Connection` is not safe to use from many threads at once, and it will not recover when the database drops the connection. Real code should hold a pooled `DataSource` (e.g. HikariCP) and borrow a connection per unit of work. In Spring, the container's default singleton scope replaces most hand-written singletons like this one. Note also that the lazy `getConnection()` below is double-checked locking on a field that is **not** `volatile` — the exact broken-DCL case the `ConfigurationManager` example later avoids by declaring `instance` as `volatile`; without it, a second thread can observe a partially constructed `Connection`.
+> **Note:** The singleton holds a pooled `DataSource` (HikariCP here), not a `java.sql.Connection`. A single shared connection is not safe to use from many threads at once and does not recover when the database drops it; borrow one connection per unit of work instead. If the constructor throws, the enum class cannot be used at all (`ExceptionInInitializerError`). In Spring, the container's default singleton scope replaces most hand-written singletons like this one.
 
 ```java
 public enum DatabaseManager {
     INSTANCE;
 
-    private Connection connection;
-    private final Properties config;
+    private final HikariDataSource dataSource;
 
     DatabaseManager() {
-        this.config = loadConfiguration();
-        initializeConnection();
+        Properties props = loadConfiguration();
+
+        HikariConfig config = new HikariConfig();
+        config.setJdbcUrl(props.getProperty("database.url"));
+        config.setUsername(props.getProperty("database.username"));
+        config.setPassword(props.getProperty("database.password"));
+        this.dataSource = new HikariDataSource(config);
     }
 
-    public Connection getConnection() {
-        if (connection == null || !isConnectionValid()) {
-            synchronized (this) {
-                if (connection == null || !isConnectionValid()) {
-                    initializeConnection();
-                }
-            }
-        }
-        return connection;
-    }
-
-    private void initializeConnection() {
-        try {
-            String url = config.getProperty("database.url");
-            String username = config.getProperty("database.username");
-            String password = config.getProperty("database.password");
-
-            this.connection = DriverManager.getConnection(url, username, password);
-            System.out.println("Database connection initialized");
-
-        } catch (SQLException e) {
-            throw new RuntimeException("Failed to initialize database connection", e);
-        }
-    }
-
-    private boolean isConnectionValid() {
-        try {
-            return connection != null && !connection.isClosed() && connection.isValid(5);
-        } catch (SQLException e) {
-            return false;
-        }
+    // Callers must close the connection, which returns it to the pool
+    public Connection getConnection() throws SQLException {
+        return dataSource.getConnection();
     }
 
     private Properties loadConfiguration() {
@@ -107,8 +83,9 @@ public enum DatabaseManager {
     }
 
     public void executeQuery(String sql) {
-        try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
-            ResultSet rs = stmt.executeQuery();
+        try (Connection connection = getConnection();
+             PreparedStatement stmt = connection.prepareStatement(sql);
+             ResultSet rs = stmt.executeQuery()) {
             // Process results
             while (rs.next()) {
                 System.out.println("Query result: " + rs.getString(1));
@@ -118,15 +95,8 @@ public enum DatabaseManager {
         }
     }
 
-    public void closeConnection() {
-        if (connection != null) {
-            try {
-                connection.close();
-                System.out.println("Database connection closed");
-            } catch (SQLException e) {
-                System.err.println("Error closing connection: " + e.getMessage());
-            }
-        }
+    public void close() {
+        dataSource.close();
     }
 }
 
@@ -144,7 +114,7 @@ public class DatabaseExample {
         System.out.println("Same instance: " + (dbManager == anotherReference)); // true
 
         // Cleanup
-        dbManager.closeConnection();
+        dbManager.close();
     }
 }
 ```
@@ -154,13 +124,10 @@ public class DatabaseExample {
 ```java
 public class ConfigurationManager {
     private static volatile ConfigurationManager instance;
-    private final Map<String, String> properties;
-    private final long lastModified;
+    private volatile Map<String, String> properties;
 
     private ConfigurationManager() {
-        this.properties = new ConcurrentHashMap<>();
-        this.lastModified = System.currentTimeMillis();
-        loadConfiguration();
+        this.properties = loadConfiguration();
     }
 
     public static ConfigurationManager getInstance() {
@@ -174,7 +141,9 @@ public class ConfigurationManager {
         return instance;
     }
 
-    private void loadConfiguration() {
+    private Map<String, String> loadConfiguration() {
+        Map<String, String> properties = new ConcurrentHashMap<>();
+
         // Simulate loading configuration from file
         properties.put("app.name", "Design Patterns Demo");
         properties.put("app.version", "1.0.0");
@@ -183,6 +152,7 @@ public class ConfigurationManager {
         properties.put("cache.ttl.seconds", "3600");
 
         System.out.println("Configuration loaded with " + properties.size() + " properties");
+        return properties;
     }
 
     public String getProperty(String key) {
@@ -203,11 +173,9 @@ public class ConfigurationManager {
     }
 
     public void reloadConfiguration() {
-        synchronized (this) {
-            properties.clear();
-            loadConfiguration();
-            System.out.println("Configuration reloaded");
-        }
+        // Swap in a complete map, so readers never see a half-loaded one
+        properties = loadConfiguration();
+        System.out.println("Configuration reloaded");
     }
 }
 ```
@@ -230,7 +198,7 @@ public class ConfigurationManager {
 - Configuration managers
 - Logging systems
 - Cache managers
-- (A database connection *pool* is usually a container-managed bean, not a hand-written singleton — see the caution above.)
+- (A database connection *pool* is usually a container-managed bean, not a hand-written singleton — see the note above.)
 
 ### 🏭 Factory Method Pattern (shown here as a static Simple Factory)
 
@@ -244,7 +212,7 @@ graph TD
     C -->|SMS| E[SmsNotification]
     C -->|PUSH| F[PushNotification]
 
-    D --> G[send()]
+    D --> G["send()"]
     E --> G
     F --> G
 
@@ -367,14 +335,13 @@ public class PushNotification implements Notification {
     }
 }
 
+public enum NotificationType {
+    EMAIL, SMS, PUSH
+}
+
 // Factory class
 public class NotificationFactory {
 
-    public enum NotificationType {
-        EMAIL, SMS, PUSH
-    }
-
-    // Factory method
     public static Notification createNotification(NotificationType type) {
         switch (type) {
             case EMAIL:
@@ -388,7 +355,7 @@ public class NotificationFactory {
         }
     }
 
-    // Factory method with validation
+    // Overload that validates a type name
     public static Notification createNotification(String type) {
         try {
             NotificationType notificationType = NotificationType.valueOf(type.toUpperCase());
@@ -399,7 +366,7 @@ public class NotificationFactory {
         }
     }
 
-    // Factory method with multiple notifications
+    // Create several notifications at once
     public static List<Notification> createNotifications(NotificationType... types) {
         List<Notification> notifications = new ArrayList<>();
 
@@ -486,11 +453,11 @@ The Builder pattern constructs complex objects step by step, allowing different 
 ```mermaid
 graph TD
     A[Client] --> B[UserBuilder]
-    B --> C[setName()]
-    C --> D[setEmail()]
-    D --> E[setAge()]
-    E --> F[addRole()]
-    F --> G[build()]
+    B --> C["setName()"]
+    C --> D["setEmail()"]
+    D --> E["setAge()"]
+    E --> F["addRole()"]
+    F --> G["build()"]
     G --> H[User Object]
 
     style A fill:#ff6b6b

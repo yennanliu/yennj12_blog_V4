@@ -36,8 +36,8 @@ graph TD
     E --> I[Consumer 2]
     E --> J[Consumer 3]
 
-    K[Synchronization] --> L[put() blocks when full]
-    K --> M[take() blocks when empty]
+    K[Synchronization] --> L["put() blocks when full"]
+    K --> M["take() blocks when empty"]
     K --> N[Thread-safe operations]
 
     style A fill:#ff6b6b
@@ -54,6 +54,7 @@ public class ProducerConsumerPattern {
 
     private final BlockingQueue<Task> taskQueue;
     private final AtomicBoolean shutdown = new AtomicBoolean(false);
+    private final AtomicBoolean producersDone = new AtomicBoolean(false);
     private final List<Thread> producerThreads = new ArrayList<>();
     private final List<Thread> consumerThreads = new ArrayList<>();
 
@@ -112,8 +113,9 @@ public class ProducerConsumerPattern {
         @Override
         public void run() {
             try {
-                while (!shutdown.get() || !taskQueue.isEmpty()) {
-                    // Blocking take - waits if queue is empty
+                // Watch producersDone, not shutdown: a producer may still enqueue one last task
+                while (!producersDone.get() || !taskQueue.isEmpty()) {
+                    // Timed poll - waits up to 1 s if queue is empty, then re-checks the flag
                     Task task = taskQueue.poll(1, TimeUnit.SECONDS);
 
                     if (task != null) {
@@ -163,6 +165,7 @@ public class ProducerConsumerPattern {
         for (Thread producer : producerThreads) {
             producer.join();
         }
+        producersDone.set(true);
 
         // Wait for consumers to finish processing remaining tasks
         for (Thread consumer : consumerThreads) {
@@ -231,16 +234,12 @@ public class ProducerConsumerPattern {
 ```java
 public class AsyncProducerConsumerPattern {
 
-    private final BlockingQueue<Future<ProcessingResult>> resultQueue;
-    private final ExecutorService producerExecutor;
-    private final ExecutorService consumerExecutor;
+    private final ExecutorService workerExecutor;
     private final CompletionService<ProcessingResult> completionService;
 
     public AsyncProducerConsumerPattern(int poolSize) {
-        this.resultQueue = new LinkedBlockingQueue<>();
-        this.producerExecutor = Executors.newFixedThreadPool(poolSize);
-        this.consumerExecutor = Executors.newFixedThreadPool(poolSize);
-        this.completionService = new ExecutorCompletionService<>(consumerExecutor);
+        this.workerExecutor = Executors.newFixedThreadPool(poolSize);
+        this.completionService = new ExecutorCompletionService<>(workerExecutor);
     }
 
     // Producer that submits Callable tasks
@@ -256,16 +255,9 @@ public class AsyncProducerConsumerPattern {
         @Override
         public void run() {
             for (ProcessingTask task : tasksToProcess) {
-                // Submit Callable task to completion service
-                Future<ProcessingResult> future = completionService.submit(new ProcessingCallable(task));
-
-                try {
-                    resultQueue.put(future);
-                    System.out.println(producerId + " submitted task: " + task.getId());
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
+                // The completion service queues each result as soon as its task finishes
+                completionService.submit(new ProcessingCallable(task));
+                System.out.println(producerId + " submitted task: " + task.getId());
             }
         }
     }
@@ -288,10 +280,10 @@ public class AsyncProducerConsumerPattern {
                 try {
                     // Get completed future from completion service
                     Future<ProcessingResult> completedFuture = completionService.take();
+                    processedCount++; // Count failures too, or take() blocks forever at the end
                     ProcessingResult result = completedFuture.get();
 
                     System.out.println(consumerId + " processed result: " + result);
-                    processedCount++;
 
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
@@ -373,8 +365,7 @@ public class AsyncProducerConsumerPattern {
     }
 
     public void shutdown() {
-        producerExecutor.shutdown();
-        consumerExecutor.shutdown();
+        workerExecutor.shutdown();
     }
 }
 ```
@@ -412,7 +403,7 @@ graph TD
     A --> D[Observer 3]
     A --> E[Observer N]
 
-    F[State Change] --> G[notifyObservers()]
+    F[State Change] --> G["notifyObservers()"]
     G --> H[Concurrent Notification]
 
     H --> I[Observer Thread 1]
@@ -559,6 +550,7 @@ public class ConcurrentObserverPattern<T> {
             }
         } catch (InterruptedException e) {
             notificationExecutor.shutdownNow();
+            Thread.currentThread().interrupt();
         }
     }
 }
@@ -571,11 +563,9 @@ public class EventDrivenObserverPattern {
 
     private final Map<Class<?>, List<EventHandler<?>>> handlerMap = new ConcurrentHashMap<>();
     private final ExecutorService eventProcessorExecutor;
-    private final CompletionService<EventProcessingResult> completionService;
 
     public EventDrivenObserverPattern(int threadPoolSize) {
         this.eventProcessorExecutor = Executors.newFixedThreadPool(threadPoolSize);
-        this.completionService = new ExecutorCompletionService<>(eventProcessorExecutor);
     }
 
     // Event handler interface
@@ -585,7 +575,6 @@ public class EventDrivenObserverPattern {
     }
 
     // Register event handlers
-    @SuppressWarnings("unchecked")
     public <E> void registerHandler(Class<E> eventType, EventHandler<E> handler) {
         handlerMap.computeIfAbsent(eventType, k -> new CopyOnWriteArrayList<>()).add(handler);
         System.out.println("Registered handler " + handler.getHandlerId() + " for event type " + eventType.getSimpleName());
@@ -600,7 +589,7 @@ public class EventDrivenObserverPattern {
         if (handlers != null) {
             for (EventHandler<?> handler : handlers) {
                 EventHandler<E> typedHandler = (EventHandler<E>) handler;
-                Future<EventProcessingResult> future = completionService.submit(
+                Future<EventProcessingResult> future = eventProcessorExecutor.submit(
                     new EventProcessingCallable<>(event, typedHandler)
                 );
                 futures.add(future);
@@ -764,6 +753,7 @@ public class EventDrivenObserverPattern {
             }
         } catch (InterruptedException e) {
             eventProcessorExecutor.shutdownNow();
+            Thread.currentThread().interrupt();
         }
     }
 }
@@ -808,7 +798,7 @@ graph TD
     G --> I[Worker Thread 2]
     G --> J[Worker Thread 3]
 
-    H --> K[execute()]
+    H --> K["execute()"]
     I --> K
     J --> K
 
@@ -825,18 +815,14 @@ graph TD
 public class ConcurrentCommandPattern {
 
     private final ExecutorService commandExecutor;
-    private final BlockingQueue<CommandExecution> executionQueue;
     private final Map<String, CommandResult> results = new ConcurrentHashMap<>();
-    private final AtomicBoolean shutdown = new AtomicBoolean(false);
 
     public ConcurrentCommandPattern(int threadPoolSize, int queueCapacity) {
-        this.commandExecutor = Executors.newFixedThreadPool(threadPoolSize);
-        this.executionQueue = new ArrayBlockingQueue<>(queueCapacity);
-
-        // Start result collector thread
-        Thread resultCollector = new Thread(new ResultCollector());
-        resultCollector.setDaemon(true);
-        resultCollector.start();
+        // Bounded command queue; when it is full, executeAsync throws RejectedExecutionException
+        this.commandExecutor = new ThreadPoolExecutor(
+            threadPoolSize, threadPoolSize, 0L, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(queueCapacity)
+        );
     }
 
     // Command interface
@@ -889,20 +875,6 @@ public class ConcurrentCommandPattern {
         }
     }
 
-    // Command execution wrapper
-    private static class CommandExecution {
-        private final Command command;
-        private final CompletableFuture<CommandResult> future;
-
-        public CommandExecution(Command command, CompletableFuture<CommandResult> future) {
-            this.command = command;
-            this.future = future;
-        }
-
-        public Command getCommand() { return command; }
-        public CompletableFuture<CommandResult> getFuture() { return future; }
-    }
-
     // Execute command asynchronously
     public CompletableFuture<CommandResult> executeAsync(Command command) {
         CompletableFuture<CommandResult> future = new CompletableFuture<>();
@@ -912,7 +884,7 @@ public class ConcurrentCommandPattern {
         return future;
     }
 
-    // Execute command synchronously with timeout
+    // Execute command synchronously with timeout (on timeout the command itself keeps running)
     public CommandResult executeSync(Command command, long timeoutMs)
             throws InterruptedException, ExecutionException, TimeoutException {
         CompletableFuture<CommandResult> future = executeAsync(command);
@@ -932,13 +904,14 @@ public class ConcurrentCommandPattern {
         @Override
         public void run() {
             long startTime = System.currentTimeMillis();
+            CommandResult timedResult;
 
             try {
                 System.out.println("Executing command: " + command.getDescription());
                 CommandResult result = command.execute();
 
                 long duration = System.currentTimeMillis() - startTime;
-                CommandResult timedResult = new CommandResult(
+                timedResult = new CommandResult(
                     result.getCommandId(),
                     result.isSuccess(),
                     result.getResult(),
@@ -946,44 +919,14 @@ public class ConcurrentCommandPattern {
                     duration
                 );
 
-                future.complete(timedResult);
-
-                // Add to execution queue for result collection
-                try {
-                    executionQueue.offer(new CommandExecution(command, CompletableFuture.completedFuture(timedResult)),
-                                       1, TimeUnit.SECONDS);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-
             } catch (Exception e) {
                 long duration = System.currentTimeMillis() - startTime;
-                CommandResult errorResult = CommandResult.failure(command.getCommandId(), e, duration);
-                future.complete(errorResult);
+                timedResult = CommandResult.failure(command.getCommandId(), e, duration);
             }
-        }
-    }
 
-    // Result collector Runnable
-    private class ResultCollector implements Runnable {
-        @Override
-        public void run() {
-            while (!shutdown.get()) {
-                try {
-                    CommandExecution execution = executionQueue.poll(1, TimeUnit.SECONDS);
-                    if (execution != null) {
-                        CommandResult result = execution.getFuture().get();
-                        results.put(result.getCommandId(), result);
-
-                        System.out.println("Collected result: " + result);
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    break;
-                } catch (ExecutionException e) {
-                    System.err.println("Error collecting result: " + e.getCause());
-                }
-            }
+            // Store first, then complete, so a caller woken by the future can already read it
+            results.put(timedResult.getCommandId(), timedResult);
+            future.complete(timedResult);
         }
     }
 
@@ -1100,7 +1043,6 @@ public class ConcurrentCommandPattern {
     }
 
     public void shutdown() {
-        shutdown.set(true);
         commandExecutor.shutdown();
 
         try {
@@ -1109,6 +1051,7 @@ public class ConcurrentCommandPattern {
             }
         } catch (InterruptedException e) {
             commandExecutor.shutdownNow();
+            Thread.currentThread().interrupt();
         }
     }
 }
@@ -1146,17 +1089,13 @@ The Strategy pattern defines a family of algorithms, encapsulates each one, and 
 
 **1. Concurrent Strategy Execution:**
 
-> Caveat: in `executeRace` below, the returned `allResults` list is a snapshot taken when the *first* strategy succeeds, while the others may still be running, so callers can see a partial list; and `whenComplete` dereferences `result.isSuccess()` even when `throwable != null` (where `result` is `null`), which throws a `NullPointerException`. Treat it as a sketch of the pattern, not as production code.
-
 ```java
 public class ConcurrentStrategyPattern {
 
     private final ExecutorService strategyExecutor;
-    private final CompletionService<StrategyResult> completionService;
 
     public ConcurrentStrategyPattern(int threadPoolSize) {
         this.strategyExecutor = Executors.newFixedThreadPool(threadPoolSize);
-        this.completionService = new ExecutorCompletionService<>(strategyExecutor);
     }
 
     // Strategy interface
@@ -1266,35 +1205,41 @@ public class ConcurrentStrategyPattern {
                 .collect(Collectors.toList()));
     }
 
-    // Execute strategies in race mode (first successful result wins)
+    // Execute strategies in race mode: the returned list holds only the first successful result,
+    // or the last failure if none succeeds. Losing strategies are not cancelled.
     @SuppressWarnings("unchecked")
     private <T> CompletableFuture<List<StrategyResult>> executeRace(StrategyContext<T> context) {
         CompletableFuture<StrategyResult> raceFuture = new CompletableFuture<>();
-        AtomicInteger completedCount = new AtomicInteger(0);
-        List<StrategyResult> allResults = new CopyOnWriteArrayList<>();
+        AtomicInteger remaining = new AtomicInteger(context.getStrategies().size());
+
+        if (context.getStrategies().isEmpty()) {
+            raceFuture.completeExceptionally(new IllegalArgumentException("No strategies to race"));
+        }
 
         for (Strategy<T, ?> strategy : context.getStrategies()) {
             CompletableFuture.supplyAsync(() -> {
                 return executeStrategy((Strategy<T, Object>) strategy, context.getInput());
             }, strategyExecutor)
             .whenComplete((result, throwable) -> {
-                allResults.add(result);
-
-                // Complete race future with first successful result
-                if (result.isSuccess() && !raceFuture.isDone()) {
+                // result is null if the strategy threw an Error. complete() is a no-op after the first call.
+                if (result != null && result.isSuccess()) {
                     raceFuture.complete(result);
                 }
 
-                // If all strategies completed and none succeeded, complete with last result
-                if (completedCount.incrementAndGet() == context.getStrategies().size() && !raceFuture.isDone()) {
-                    raceFuture.complete(result);
+                // Last one home and nobody has won: report the failure
+                if (remaining.decrementAndGet() == 0) {
+                    if (result != null) {
+                        raceFuture.complete(result);
+                    } else {
+                        raceFuture.completeExceptionally(throwable);
+                    }
                 }
             });
         }
 
-        return raceFuture.thenApply(winningResult -> {
-            System.out.println("Race winner: " + winningResult.getStrategyName());
-            return allResults;
+        return raceFuture.thenApply(winner -> {
+            System.out.println("Race result: " + winner);
+            return List.of(winner);
         });
     }
 
@@ -1437,6 +1382,7 @@ public class ConcurrentStrategyPattern {
             }
         } catch (InterruptedException e) {
             strategyExecutor.shutdownNow();
+            Thread.currentThread().interrupt();
         }
     }
 }
@@ -1511,7 +1457,12 @@ public class EnterpriseThreadPoolManager {
     }
 
     // Create thread pool with configuration
-    public void createThreadPool(ThreadPoolConfig config) {
+    public synchronized void createThreadPool(ThreadPoolConfig config) {
+        if (threadPools.containsKey(config.getPoolName())) {
+            // Replacing the entry would leak the old pool's threads
+            throw new IllegalArgumentException("Thread pool already exists: " + config.getPoolName());
+        }
+
         ThreadPoolExecutor executor = new ThreadPoolExecutor(
             config.getCorePoolSize(),
             config.getMaximumPoolSize(),
@@ -1524,8 +1475,9 @@ public class EnterpriseThreadPoolManager {
 
         executor.allowCoreThreadTimeOut(config.isAllowCoreThreadTimeOut());
 
-        threadPools.put(config.getPoolName(), executor);
+        // Metrics first: anyone who can see the pool must also find its metrics
         metrics.put(config.getPoolName(), new ThreadPoolMetrics(config.getPoolName()));
+        threadPools.put(config.getPoolName(), executor);
 
         System.out.println("Created thread pool: " + config.getPoolName());
     }
@@ -1555,7 +1507,7 @@ public class EnterpriseThreadPoolManager {
             } catch (Exception e) {
                 long duration = System.currentTimeMillis() - startTime;
                 poolMetrics.recordExecution(duration, false);
-                throw new RuntimeException(e);
+                throw e;
             }
         });
     }
@@ -1682,15 +1634,15 @@ graph TD
     style F fill:#45b7d1
 ```
 
-| Pattern | Best For | Thread Interface | Complexity | Performance |
-|---------|----------|------------------|------------|-------------|
-| **Producer-Consumer** | Data streaming, Queue processing | Runnable, BlockingQueue | Medium | High throughput |
-| **Observer** | Event systems, State changes | Runnable, CompletableFuture | Medium | Medium latency |
-| **Command** | Task scheduling, Undo operations | Callable, ExecutorService | High | Variable |
-| **Strategy** | Algorithm selection, Fault tolerance | Callable, CompletableFuture | High | Optimized |
-| **Thread Pool Manager** | Enterprise resource management | All interfaces | High | Highly optimized |
+| Pattern | Best For | Thread Interface | Complexity |
+|---------|----------|------------------|------------|
+| **Producer-Consumer** | Data streaming, Queue processing | Runnable, BlockingQueue | Medium |
+| **Observer** | Event systems, State changes | Runnable, Callable | Medium |
+| **Command** | Task scheduling, Undo operations | Runnable, CompletableFuture | High |
+| **Strategy** | Algorithm selection, Fault tolerance | CompletableFuture | High |
+| **Thread Pool Manager** | Enterprise resource management | Callable, ThreadPoolExecutor | High |
 
-The "Performance" column is a qualitative ranking, not a measurement — nothing in this post was benchmarked. Use JMH on your own workload before choosing a pattern on performance grounds.
+Nothing in this post was benchmarked. Use JMH on your own workload before choosing a pattern on performance grounds.
 
 ## 🎯 Conclusion
 

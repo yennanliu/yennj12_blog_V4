@@ -6,7 +6,7 @@ description: "Replace two-phase commit with the SAGA pattern in Spring Boot: orc
 categories: ["all", "engineering", "architecture"]
 tags: ["Java", "Spring Boot", "Microservices", "Orchestration"]
 authors: ["yen"]
-readTime: "23 min"
+readTime: "20 min"
 ---
 
 ## 🎯 Introduction
@@ -57,10 +57,10 @@ graph TD
 
 ### 📋 SAGA Properties
 
-**SAGA transactions must satisfy:**
+**What a SAGA gives you (the "I" of ACID is the one it gives up):**
 1. **Atomicity**: Either all transactions complete, or all compensations are executed
 2. **Consistency**: System maintains consistent state through compensations
-3. **Isolation**: Individual transactions may see intermediate states
+3. **No isolation**: Other transactions can see intermediate states, such as an order that is later cancelled
 4. **Durability**: Each local transaction and compensation is durable
 
 ## 🎭 SAGA Implementation Patterns
@@ -105,168 +105,139 @@ graph TD
 
 **SAGA Orchestrator Service:**
 
-> Caveat — the saga log must outlive the failure. The orchestrator below is class-level `@Transactional`, so when `executeStep` throws after `sagaRepository.save(saga)`, that save (and every COMPENSATING/COMPENSATED status row written afterwards) sits in a transaction Spring has already marked rollback-only; at the end the proxy throws `UnexpectedRollbackException` and the saga log is gone. The durable shape is: keep the orchestrator *non*-transactional and persist each step and status change through a separate bean method annotated `@Transactional(propagation = Propagation.REQUIRES_NEW)`, so each log write commits independently of the business step that follows it. Also note that `executeCompensationFlow` (called from `executeOrderSaga`) is never defined in this listing — `compensateFromStep` is the method that exists — and the `isSuccess()` branches are dead because `executeStep` throws on failure.
+The saga log must outlive the failure it records. If the orchestrator itself were `@Transactional`, a failing step would mark that transaction rollback-only and take the log rows with it. So the orchestrator is *not* transactional, and every log write goes through a separate bean whose methods use `REQUIRES_NEW` and commit on their own.
 
 ```java
-@Service
-@Transactional
+@Service // deliberately not @Transactional: see SagaLog below
 public class OrderSagaOrchestrator {
 
     private final OrderService orderService;
     private final PaymentService paymentService;
     private final InventoryService inventoryService;
     private final ShippingService shippingService;
-    private final SagaTransactionRepository sagaRepository;
+    private final SagaLog sagaLog;
     private final ApplicationEventPublisher eventPublisher;
 
     public SagaExecutionResult executeOrderSaga(OrderSagaRequest request) {
         String sagaId = UUID.randomUUID().toString();
-        SagaTransaction saga = createSagaTransaction(sagaId, request);
+        // Chosen here, not by the order service, so that every compensation has an id to
+        // work with even if the reply to CREATE_ORDER is lost
+        String orderId = UUID.randomUUID().toString();
+        sagaLog.start(sagaId, orderId, request);
 
         try {
-            return executeOrderFlow(saga);
-        } catch (Exception e) {
-            return executeCompensationFlow(saga, e);
+            executeStep(sagaId, "CREATE_ORDER", () ->
+                orderService.createOrder(orderId, request.toOrderRequest()));
+
+            executeStep(sagaId, "RESERVE_INVENTORY", () ->
+                inventoryService.reserveItems(request.getItems(), orderId));
+
+            executeStep(sagaId, "PROCESS_PAYMENT", () ->
+                paymentService.processPayment(
+                    request.getPaymentDetails(), orderId, request.getTotalAmount()));
+
+            executeStep(sagaId, "SCHEDULE_SHIPPING", () ->
+                shippingService.scheduleShipping(orderId, request.getShippingAddress()));
+
+        } catch (SagaStepExecutionException e) {
+            SagaStatus status = compensate(sagaId, orderId);
+            return SagaExecutionResult.failed(sagaId, status, e.getMessage());
         }
+
+        sagaLog.updateStatus(sagaId, SagaStatus.COMPLETED);
+        eventPublisher.publishEvent(new OrderSagaCompletedEvent(sagaId));
+        return SagaExecutionResult.success(sagaId);
     }
 
-    private SagaExecutionResult executeOrderFlow(SagaTransaction saga) {
-        // Step 1: Create Order
-        SagaStep orderStep = executeStep(saga, "CREATE_ORDER", () -> {
-            OrderResponse order = orderService.createOrder(saga.getRequest().toOrderRequest());
-            saga.setOrderId(order.getOrderId());
-            return order;
-        });
-
-        if (!orderStep.isSuccess()) {
-            return compensateFromStep(saga, orderStep);
-        }
-
-        // Step 2: Reserve Inventory
-        SagaStep inventoryStep = executeStep(saga, "RESERVE_INVENTORY", () -> {
-            return inventoryService.reserveItems(
-                saga.getRequest().getItems(),
-                saga.getOrderId()
-            );
-        });
-
-        if (!inventoryStep.isSuccess()) {
-            return compensateFromStep(saga, inventoryStep);
-        }
-
-        // Step 3: Process Payment
-        SagaStep paymentStep = executeStep(saga, "PROCESS_PAYMENT", () -> {
-            return paymentService.processPayment(
-                saga.getRequest().getPaymentDetails(),
-                saga.getOrderId(),
-                saga.getRequest().getTotalAmount()
-            );
-        });
-
-        if (!paymentStep.isSuccess()) {
-            return compensateFromStep(saga, paymentStep);
-        }
-
-        // Step 4: Schedule Shipping
-        SagaStep shippingStep = executeStep(saga, "SCHEDULE_SHIPPING", () -> {
-            return shippingService.scheduleShipping(
-                saga.getOrderId(),
-                saga.getRequest().getShippingAddress()
-            );
-        });
-
-        if (!shippingStep.isSuccess()) {
-            return compensateFromStep(saga, shippingStep);
-        }
-
-        // All steps successful
-        saga.setStatus(SagaStatus.COMPLETED);
-        sagaRepository.save(saga);
-
-        eventPublisher.publishEvent(new OrderSagaCompletedEvent(saga.getSagaId()));
-
-        return SagaExecutionResult.success(saga);
-    }
-
-    private SagaStep executeStep(SagaTransaction saga, String stepName, Supplier<Object> operation) {
-        SagaStep step = SagaStep.builder()
-            .stepName(stepName)
-            .sagaId(saga.getSagaId())
-            .status(SagaStepStatus.IN_PROGRESS)
-            .startTime(LocalDateTime.now())
-            .build();
-
+    private void executeStep(String sagaId, String stepName, Runnable operation) {
+        // Logged before the call: after a crash, recovery can see that the step may have run
+        sagaLog.recordStep(sagaId, stepName, SagaStepStatus.IN_PROGRESS, null);
         try {
-            Object result = operation.get();
-            step.setStatus(SagaStepStatus.COMPLETED);
-            step.setResult(result);
-            step.setEndTime(LocalDateTime.now());
-
-            saga.addStep(step);
-            sagaRepository.save(saga);
-
-            return step;
-
+            operation.run();
+            sagaLog.recordStep(sagaId, stepName, SagaStepStatus.COMPLETED, null);
         } catch (Exception e) {
-            step.setStatus(SagaStepStatus.FAILED);
-            step.setErrorMessage(e.getMessage());
-            step.setEndTime(LocalDateTime.now());
-
-            saga.addStep(step);
-            sagaRepository.save(saga);
-
+            sagaLog.recordStep(sagaId, stepName, SagaStepStatus.FAILED, e.getMessage());
             throw new SagaStepExecutionException(stepName, e);
         }
     }
 
-    private SagaExecutionResult compensateFromStep(SagaTransaction saga, SagaStep failedStep) {
-        saga.setStatus(SagaStatus.COMPENSATING);
-        sagaRepository.save(saga);
+    // Also called by the recovery job, so it may run more than once for the same saga
+    public SagaStatus compensate(String sagaId, String orderId) {
+        sagaLog.updateStatus(sagaId, SagaStatus.COMPENSATING);
+        boolean allCompensated = true;
 
-        // Execute compensations in reverse order
-        List<SagaStep> completedSteps = saga.getSteps().stream()
-            .filter(step -> step.getStatus() == SagaStepStatus.COMPLETED)
-            .sorted(Comparator.comparing(SagaStep::getStartTime).reversed())
-            .toList();
-
-        for (SagaStep step : completedSteps) {
+        for (String stepName : sagaLog.findStepsToCompensate(sagaId)) {
             try {
-                executeCompensation(saga, step);
+                executeCompensation(stepName, orderId);
+                sagaLog.recordStep(sagaId, stepName, SagaStepStatus.COMPENSATED, null);
             } catch (Exception e) {
-                // Log compensation failure but continue with other compensations
-                log.error("Compensation failed for step: {}, saga: {}",
-                    step.getStepName(), saga.getSagaId(), e);
+                // Continue with the other compensations, but do not report success
+                allCompensated = false;
+                log.error("Compensation failed for step: {}, saga: {}", stepName, sagaId, e);
             }
         }
 
-        saga.setStatus(SagaStatus.COMPENSATED);
-        sagaRepository.save(saga);
+        // FAILED means some step was not undone and someone has to look at it: alert on it
+        SagaStatus finalStatus = allCompensated ? SagaStatus.COMPENSATED : SagaStatus.FAILED;
+        sagaLog.updateStatus(sagaId, finalStatus);
 
-        eventPublisher.publishEvent(new OrderSagaCompensatedEvent(saga.getSagaId(), failedStep.getStepName()));
-
-        return SagaExecutionResult.compensated(saga, failedStep.getErrorMessage());
+        if (allCompensated) {
+            eventPublisher.publishEvent(new OrderSagaCompensatedEvent(sagaId));
+        }
+        return finalStatus;
     }
 
-    private void executeCompensation(SagaTransaction saga, SagaStep step) {
-        switch (step.getStepName()) {
-            case "CREATE_ORDER":
-                orderService.cancelOrder(saga.getOrderId());
-                break;
-            case "RESERVE_INVENTORY":
-                inventoryService.releaseReservation(saga.getOrderId());
-                break;
-            case "PROCESS_PAYMENT":
-                paymentService.refundPayment(saga.getOrderId());
-                break;
-            case "SCHEDULE_SHIPPING":
-                shippingService.cancelShipment(saga.getOrderId());
-                break;
-            default:
-                log.warn("No compensation defined for step: {}", step.getStepName());
+    private void executeCompensation(String stepName, String orderId) {
+        switch (stepName) {
+            case "CREATE_ORDER" -> orderService.cancelOrder(orderId);
+            case "RESERVE_INVENTORY" -> inventoryService.releaseReservation(orderId);
+            case "PROCESS_PAYMENT" -> paymentService.refundPayment(orderId);
+            case "SCHEDULE_SHIPPING" -> shippingService.cancelShipment(orderId);
+            default -> throw new IllegalStateException("No compensation defined for step: " + stepName);
         }
     }
 }
+
+@Service
+@Transactional(propagation = Propagation.REQUIRES_NEW) // each write commits on its own
+public class SagaLog {
+
+    private final SagaTransactionRepository sagaRepository;
+
+    public void start(String sagaId, String orderId, OrderSagaRequest request) {
+        sagaRepository.save(new SagaTransaction(sagaId, orderId, request));
+    }
+
+    public void recordStep(String sagaId, String stepName, SagaStepStatus status, String error) {
+        SagaTransaction saga = sagaRepository.findById(sagaId).orElseThrow();
+        saga.recordStep(stepName, status, error);
+        if (saga.getStatus() == SagaStatus.STARTED) {
+            saga.setStatus(SagaStatus.IN_PROGRESS);
+        }
+    }
+
+    public void updateStatus(String sagaId, SagaStatus status) {
+        SagaTransaction saga = sagaRepository.findById(sagaId).orElseThrow();
+        saga.setStatus(status);
+        saga.setUpdatedAt(LocalDateTime.now());
+    }
+
+    // Every step that may have had an effect, newest first
+    public List<String> findStepsToCompensate(String sagaId) {
+        return sagaRepository.findById(sagaId).orElseThrow().getSteps().stream()
+            .filter(step -> step.getStatus() != SagaStepStatus.COMPENSATED)
+            .sorted(Comparator.comparing(SagaStep::getId).reversed())
+            .map(SagaStep::getStepName)
+            .toList();
+    }
+
+    public Optional<SagaTransaction> find(String sagaId) {
+        return sagaRepository.findById(sagaId);
+    }
+}
 ```
+
+Note that the failed step is compensated too, not only the completed ones. A payment call that timed out may still have charged the card, so the orchestrator cannot treat "failed" as "had no effect". This is why every compensation must be idempotent and must succeed when there is nothing to undo. Constructors and the simple request, result and event classes are omitted in this post.
 
 **SAGA Data Models:**
 ```java
@@ -283,8 +254,8 @@ public class SagaTransaction {
     @Column(name = "order_id")
     private String orderId;
 
-    @Column(columnDefinition = "JSON")
-    @Convert(converter = OrderSagaRequestConverter.class)
+    @Column(columnDefinition = "TEXT")
+    @Convert(converter = OrderSagaRequestConverter.class) // to and from a JSON string
     private OrderSagaRequest request;
 
     @OneToMany(mappedBy = "sagaTransaction", cascade = CascadeType.ALL, fetch = FetchType.LAZY)
@@ -296,10 +267,25 @@ public class SagaTransaction {
     @Column(name = "updated_at")
     private LocalDateTime updatedAt;
 
-    public void addStep(SagaStep step) {
-        step.setSagaTransaction(this);
-        this.steps.add(step);
-        this.updatedAt = LocalDateTime.now();
+    // One row per step: created the first time, updated afterwards
+    public void recordStep(String stepName, SagaStepStatus status, String error) {
+        LocalDateTime now = LocalDateTime.now();
+        SagaStep step = steps.stream()
+            .filter(s -> s.getStepName().equals(stepName))
+            .findFirst()
+            .orElseGet(() -> {
+                SagaStep created = new SagaStep(this, stepName, now);
+                steps.add(created);
+                return created;
+            });
+        step.setStatus(status);
+        if (status != SagaStepStatus.IN_PROGRESS) {
+            step.setEndTime(now);
+        }
+        if (error != null) {
+            step.setErrorMessage(error);
+        }
+        this.updatedAt = now;
     }
 
     // Constructors, getters, setters
@@ -328,11 +314,8 @@ public class SagaStep {
     @Column(columnDefinition = "TEXT")
     private String errorMessage;
 
-    @Column(columnDefinition = "JSON")
-    private String result;
-
     @ManyToOne(fetch = FetchType.LAZY)
-    @JoinColumn(name = "saga_id", referencedColumnName = "sagaId")
+    @JoinColumn(name = "saga_id")
     private SagaTransaction sagaTransaction;
 
     // Constructors, getters, setters
@@ -343,7 +326,7 @@ public enum SagaStatus {
 }
 
 public enum SagaStepStatus {
-    PENDING, IN_PROGRESS, COMPLETED, FAILED, COMPENSATED
+    IN_PROGRESS, COMPLETED, FAILED, COMPENSATED
 }
 ```
 
@@ -354,6 +337,7 @@ public enum SagaStepStatus {
 public class OrderSagaController {
 
     private final OrderSagaOrchestrator orchestrator;
+    private final SagaLog sagaLog;
 
     @PostMapping("/saga")
     public ResponseEntity<SagaResponse> createOrderWithSaga(@RequestBody OrderSagaRequest request) {
@@ -375,7 +359,7 @@ public class OrderSagaController {
 
     @GetMapping("/saga/{sagaId}")
     public ResponseEntity<SagaStatusResponse> getSagaStatus(@PathVariable String sagaId) {
-        Optional<SagaTransaction> saga = orchestrator.getSagaStatus(sagaId);
+        Optional<SagaTransaction> saga = sagaLog.find(sagaId);
 
         if (saga.isPresent()) {
             return ResponseEntity.ok(SagaStatusResponse.from(saga.get()));
@@ -394,7 +378,7 @@ In the choreography approach, there's no central coordinator. Each service publi
 
 ```mermaid
 graph TD
-    A[Order Created Event] --> B[Order Service]
+    B[Order Service] --> A[Order Created Event]
     A --> C[Inventory Service]
 
     C --> D[Inventory Reserved Event]
@@ -425,38 +409,51 @@ graph TD
 
 #### 🛠️ Java Spring Boot Implementation
 
-> **Note:** For brevity these services use Spring's in-process `ApplicationEventPublisher` / `@EventListener`, which only delivers events inside one JVM. Real cross-service choreography publishes to a broker (e.g. the Kafka setup shown later) and consumes with `@KafkaListener` in each service. Also beware the dual-write problem: saving state and publishing an event in the same method is not atomic. Use a transactional outbox (write the event to an outbox table in the same DB transaction, then relay it to the broker) so a crash cannot lose or duplicate the event.
+> **Note:** For brevity these services use Spring's in-process events, which only deliver inside one JVM. Real cross-service choreography publishes to a broker (e.g. the Kafka setup shown later) and consumes with `@KafkaListener` in each service. Also beware the dual-write problem: saving state and publishing an event in the same method is not atomic. Use a transactional outbox (write the event to an outbox table in the same DB transaction, then relay it to the broker) so a crash cannot lose or duplicate the event.
+
+All listeners below use one small composed annotation. A plain `@EventListener` would run *inside* the publisher's transaction, before it commits: a downstream step could react to an order that is then rolled back. `@TransactionalEventListener` waits for the commit, and `@Async` moves the work to another thread, as a broker would.
+
+```java
+@Target(ElementType.METHOD)
+@Retention(RetentionPolicy.RUNTIME)
+@Async("sagaEventExecutor")
+@TransactionalEventListener(fallbackExecution = true) // also run if there was no transaction
+public @interface SagaEventListener {
+}
+```
 
 **Event-Driven Order Service:**
 ```java
 @Service
-@Transactional
 public class ChoreographyOrderService {
 
     private final OrderRepository orderRepository;
     private final ApplicationEventPublisher eventPublisher;
     private final SagaEventRepository sagaEventRepository;
+    private final TransactionTemplate transactionTemplate;
 
-    @EventListener
+    @SagaEventListener
     public void handleOrderCreationRequest(OrderCreationRequestEvent event) {
         try {
-            Order order = createOrder(event.getOrderRequest());
+            transactionTemplate.executeWithoutResult(tx -> {
+                Order order = createOrder(event.getSagaId(), event.getOrderRequest());
 
-            // Publish order created event
-            OrderCreatedEvent orderCreatedEvent = OrderCreatedEvent.builder()
-                .sagaId(event.getSagaId())
-                .orderId(order.getId())
-                .customerId(order.getCustomerId())
-                .items(order.getItems())
-                .totalAmount(order.getTotalAmount())
-                .timestamp(LocalDateTime.now())
-                .build();
+                OrderCreatedEvent orderCreatedEvent = OrderCreatedEvent.builder()
+                    .sagaId(event.getSagaId())
+                    .orderId(order.getId())
+                    .customerId(order.getCustomerId())
+                    .items(order.getItems())
+                    .totalAmount(order.getTotalAmount())
+                    .timestamp(LocalDateTime.now())
+                    .build();
 
-            recordSagaEvent(orderCreatedEvent);
-            eventPublisher.publishEvent(orderCreatedEvent);
+                recordSagaEvent(orderCreatedEvent);
+                eventPublisher.publishEvent(orderCreatedEvent); // delivered after commit
+            });
 
         } catch (Exception e) {
-            // Publish order creation failed event
+            // The order has been rolled back. Publish the failure outside that transaction,
+            // otherwise it would be rolled back too
             OrderCreationFailedEvent failedEvent = OrderCreationFailedEvent.builder()
                 .sagaId(event.getSagaId())
                 .reason(e.getMessage())
@@ -468,68 +465,59 @@ public class ChoreographyOrderService {
         }
     }
 
-    @EventListener
+    @SagaEventListener
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void handleInventoryFailure(InventoryReservationFailedEvent event) {
-        try {
-            // Cancel the order
-            Order order = orderRepository.findBySagaId(event.getSagaId())
-                .orElseThrow(() -> new OrderNotFoundException(event.getSagaId()));
-
-            order.setStatus(OrderStatus.CANCELLED);
-            order.setCancellationReason("Inventory reservation failed: " + event.getReason());
-            orderRepository.save(order);
-
-            // Publish order cancelled event
-            OrderCancelledEvent cancelledEvent = OrderCancelledEvent.builder()
-                .sagaId(event.getSagaId())
-                .orderId(order.getId())
-                .reason("Inventory unavailable")
-                .timestamp(LocalDateTime.now())
-                .build();
-
-            recordSagaEvent(cancelledEvent);
-            eventPublisher.publishEvent(cancelledEvent);
-
-        } catch (Exception e) {
-            log.error("Failed to handle inventory failure for saga: {}", event.getSagaId(), e);
-        }
+        cancelOrder(event.getSagaId(), "Inventory reservation failed: " + event.getReason());
     }
 
-    @EventListener
-    public void handlePaymentFailure(PaymentFailedEvent event) {
-        // Similar compensation logic for payment failures
-        handleCompensationScenario(event.getSagaId(), "Payment failed: " + event.getReason());
+    // End of the compensation chain after a payment or shipping failure
+    @SagaEventListener
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void handleInventoryReleased(InventoryReleasedEvent event) {
+        cancelOrder(event.getSagaId(), event.getReason());
     }
 
-    @EventListener
-    public void handleShippingFailure(ShippingFailedEvent event) {
-        // Similar compensation logic for shipping failures
-        handleCompensationScenario(event.getSagaId(), "Shipping failed: " + event.getReason());
+    // No try/catch that only logs: a swallowed exception here is a compensation that
+    // silently never happened. Let it reach the error handler (or the broker's retry).
+    private void cancelOrder(String sagaId, String reason) {
+        Order order = orderRepository.findBySagaId(sagaId)
+            .orElseThrow(() -> new OrderNotFoundException(sagaId));
+
+        order.setStatus(OrderStatus.CANCELLED);
+        order.setCancellationReason(reason);
+        orderRepository.save(order);
+
+        OrderCancelledEvent cancelledEvent = OrderCancelledEvent.builder()
+            .sagaId(sagaId)
+            .orderId(order.getId())
+            .reason(reason)
+            .timestamp(LocalDateTime.now())
+            .build();
+
+        recordSagaEvent(cancelledEvent);
+        eventPublisher.publishEvent(cancelledEvent);
     }
 
-    @EventListener
+    @SagaEventListener
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void handleSagaCompletion(ShipmentScheduledEvent event) {
-        try {
-            Order order = orderRepository.findBySagaId(event.getSagaId())
-                .orElseThrow(() -> new OrderNotFoundException(event.getSagaId()));
+        Order order = orderRepository.findBySagaId(event.getSagaId())
+            .orElseThrow(() -> new OrderNotFoundException(event.getSagaId()));
 
-            order.setStatus(OrderStatus.CONFIRMED);
-            order.setShipmentId(event.getShipmentId());
-            orderRepository.save(order);
+        order.setStatus(OrderStatus.CONFIRMED);
+        order.setShipmentId(event.getShipmentId());
+        orderRepository.save(order);
 
-            // Publish final completion event
-            OrderSagaCompletedEvent completedEvent = OrderSagaCompletedEvent.builder()
-                .sagaId(event.getSagaId())
-                .orderId(order.getId())
-                .timestamp(LocalDateTime.now())
-                .build();
+        // Publish final completion event
+        OrderSagaCompletedEvent completedEvent = OrderSagaCompletedEvent.builder()
+            .sagaId(event.getSagaId())
+            .orderId(order.getId())
+            .timestamp(LocalDateTime.now())
+            .build();
 
-            recordSagaEvent(completedEvent);
-            eventPublisher.publishEvent(completedEvent);
-
-        } catch (Exception e) {
-            log.error("Failed to complete saga: {}", event.getSagaId(), e);
-        }
+        recordSagaEvent(completedEvent);
+        eventPublisher.publishEvent(completedEvent);
     }
 
     private void recordSagaEvent(SagaEvent event) {
@@ -548,71 +536,65 @@ public class ChoreographyOrderService {
 **Inventory Service with Event Handling:**
 ```java
 @Service
-@Transactional
 public class ChoreographyInventoryService {
 
     private final InventoryRepository inventoryRepository;
     private final ReservationRepository reservationRepository;
     private final ApplicationEventPublisher eventPublisher;
+    private final TransactionTemplate transactionTemplate;
 
-    @EventListener
-    @Async
+    @SagaEventListener
     public void handleOrderCreated(OrderCreatedEvent event) {
         try {
-            // Check inventory availability
-            boolean allItemsAvailable = event.getItems().stream()
-                .allMatch(item -> checkInventoryAvailability(item.getProductId(), item.getQuantity()));
+            // All items or none: if one item is short, the reservations already made for the
+            // others roll back with this transaction
+            transactionTemplate.executeWithoutResult(tx -> {
+                List<InventoryReservation> reservations = event.getItems().stream()
+                    // Same lock order in every transaction, so two orders cannot deadlock
+                    .sorted(Comparator.comparing(OrderItem::getProductId))
+                    .map(item -> reserveInventory(item, event.getSagaId(), event.getOrderId()))
+                    .toList();
 
-            if (!allItemsAvailable) {
-                publishInventoryFailure(event.getSagaId(), "Insufficient inventory");
-                return;
-            }
+                InventoryReservedEvent reservedEvent = InventoryReservedEvent.builder()
+                    .sagaId(event.getSagaId())
+                    .orderId(event.getOrderId())
+                    .reservations(reservations.stream()
+                        .map(this::toReservationInfo)
+                        .toList())
+                    .timestamp(LocalDateTime.now())
+                    .build();
 
-            // Reserve inventory
-            List<InventoryReservation> reservations = event.getItems().stream()
-                .map(item -> reserveInventory(item, event.getSagaId(), event.getOrderId()))
-                .toList();
-
-            // Publish success event
-            InventoryReservedEvent reservedEvent = InventoryReservedEvent.builder()
-                .sagaId(event.getSagaId())
-                .orderId(event.getOrderId())
-                .reservations(reservations.stream()
-                    .map(this::toReservationInfo)
-                    .toList())
-                .timestamp(LocalDateTime.now())
-                .build();
-
-            eventPublisher.publishEvent(reservedEvent);
+                eventPublisher.publishEvent(reservedEvent);
+            });
 
         } catch (Exception e) {
             publishInventoryFailure(event.getSagaId(), e.getMessage());
         }
     }
 
-    @EventListener
+    @SagaEventListener
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void handlePaymentFailure(PaymentFailedEvent event) {
-        try {
-            // Release inventory reservations
-            List<InventoryReservation> reservations = reservationRepository
-                .findBySagaId(event.getSagaId());
+        releaseInventory(event.getSagaId(), "Payment failed: " + event.getReason());
+    }
 
-            for (InventoryReservation reservation : reservations) {
-                releaseReservation(reservation);
-            }
+    // Shipping failed, and the payment service has already refunded the customer
+    @SagaEventListener
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void handlePaymentRefunded(PaymentRefundedEvent event) {
+        releaseInventory(event.getSagaId(), "Payment refunded: " + event.getReason());
+    }
 
-            // Publish inventory released event
-            InventoryReleasedEvent releasedEvent = InventoryReleasedEvent.builder()
-                .sagaId(event.getSagaId())
-                .reason("Payment failed")
-                .timestamp(LocalDateTime.now())
-                .build();
-
-            eventPublisher.publishEvent(releasedEvent);
-
-        } catch (Exception e) {
-            log.error("Failed to release inventory for saga: {}", event.getSagaId(), e);
+    private void releaseInventory(String sagaId, String reason) {
+        for (InventoryReservation reservation : reservationRepository.findBySagaId(sagaId)) {
+            releaseReservation(reservation); // must skip reservations already released
         }
+
+        eventPublisher.publishEvent(InventoryReleasedEvent.builder()
+            .sagaId(sagaId)
+            .reason(reason)
+            .timestamp(LocalDateTime.now())
+            .build());
     }
 
     private void publishInventoryFailure(String sagaId, String reason) {
@@ -626,8 +608,9 @@ public class ChoreographyInventoryService {
     }
 
     private InventoryReservation reserveInventory(OrderItem item, String sagaId, String orderId) {
-        // Update inventory count
-        Inventory inventory = inventoryRepository.findByProductId(item.getProductId())
+        // SELECT ... FOR UPDATE (@Lock(PESSIMISTIC_WRITE) on the query): without it, two
+        // concurrent orders could both pass the check below and oversell
+        Inventory inventory = inventoryRepository.findByProductIdForUpdate(item.getProductId())
             .orElseThrow(() -> new ProductNotFoundException(item.getProductId()));
 
         if (inventory.getAvailableQuantity() < item.getQuantity()) {
@@ -657,18 +640,12 @@ public class ChoreographyInventoryService {
 ```java
 @Configuration
 @EnableAsync
-public class SagaEventConfiguration {
+public class SagaEventConfiguration implements AsyncConfigurer {
+
+    private static final Logger log = LoggerFactory.getLogger(SagaEventConfiguration.class);
 
     @Bean
-    public ApplicationEventMulticaster applicationEventMulticaster() {
-        SimpleApplicationEventMulticaster eventMulticaster = new SimpleApplicationEventMulticaster();
-        eventMulticaster.setTaskExecutor(sagaEventExecutor());
-        eventMulticaster.setErrorHandler(new SagaEventErrorHandler());
-        return eventMulticaster;
-    }
-
-    @Bean
-    public TaskExecutor sagaEventExecutor() {
+    public ThreadPoolTaskExecutor sagaEventExecutor() {
         ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
         executor.setCorePoolSize(10);
         executor.setMaxPoolSize(50);
@@ -676,191 +653,56 @@ public class SagaEventConfiguration {
         executor.setThreadNamePrefix("saga-event-");
         executor.setWaitForTasksToCompleteOnShutdown(true);
         executor.setAwaitTerminationSeconds(60);
-        executor.initialize();
-        return executor;
+        return executor; // Spring calls initialize() on the bean
     }
 
-    @Component
-    public static class SagaEventErrorHandler implements ErrorHandler {
-
-        private final Logger log = LoggerFactory.getLogger(SagaEventErrorHandler.class);
-
-        @Override
-        public void handleError(Throwable throwable) {
-            log.error("Error processing SAGA event", throwable);
+    // Receives whatever a void @Async listener throws
+    @Override
+    public AsyncUncaughtExceptionHandler getAsyncUncaughtExceptionHandler() {
+        return (throwable, method, params) -> {
+            log.error("Error processing SAGA event in {}", method.getName(), throwable);
             // Implement dead letter queue or retry mechanism
-        }
+        };
     }
 }
 ```
 
 ## 🔄 Advanced SAGA Patterns
 
-### 📊 SAGA State Management
-
-For complex scenarios, implementing explicit state management helps track SAGA progress and handle failures more effectively.
-
-```java
-@Entity
-@Table(name = "saga_state")
-public class SagaState {
-
-    @Id
-    private String sagaId;
-
-    @Enumerated(EnumType.STRING)
-    private SagaPhase currentPhase;
-
-    @Column(columnDefinition = "JSON")
-    @Convert(converter = SagaContextConverter.class)
-    private SagaContext context;
-
-    @ElementCollection
-    @Enumerated(EnumType.STRING)
-    private Set<SagaStepType> completedSteps = new HashSet<>();
-
-    @ElementCollection
-    @Enumerated(EnumType.STRING)
-    private Set<SagaStepType> compensatedSteps = new HashSet<>();
-
-    @Column(name = "created_at")
-    private LocalDateTime createdAt;
-
-    @Column(name = "updated_at")
-    private LocalDateTime updatedAt;
-
-    public boolean isStepCompleted(SagaStepType stepType) {
-        return completedSteps.contains(stepType);
-    }
-
-    public boolean isStepCompensated(SagaStepType stepType) {
-        return compensatedSteps.contains(stepType);
-    }
-
-    public void markStepCompleted(SagaStepType stepType) {
-        completedSteps.add(stepType);
-        updatedAt = LocalDateTime.now();
-    }
-
-    public void markStepCompensated(SagaStepType stepType) {
-        compensatedSteps.add(stepType);
-        completedSteps.remove(stepType);
-        updatedAt = LocalDateTime.now();
-    }
-}
-
-public enum SagaPhase {
-    STARTED,
-    ORDER_CREATION,
-    INVENTORY_RESERVATION,
-    PAYMENT_PROCESSING,
-    SHIPPING_SCHEDULING,
-    COMPLETED,
-    COMPENSATING,
-    COMPENSATED,
-    FAILED
-}
-
-public enum SagaStepType {
-    CREATE_ORDER,
-    RESERVE_INVENTORY,
-    PROCESS_PAYMENT,
-    SCHEDULE_SHIPPING
-}
-```
-
 ### 🔄 SAGA Recovery Mechanism
 
-Implementing recovery mechanisms for handling partial failures and system restarts:
-
-> Caveat: `@Scheduled` is a method-level annotation; the class-level copy below does not compile. Only the annotation on `recoverStuckSagas()` is valid.
+If the process dies in the middle of a saga, nothing in memory is left to finish or undo it. The saga log is, so a scheduled job (enable it with `@EnableScheduling`) looks for sagas that have not moved for a while and compensates them:
 
 ```java
 @Component
-@Scheduled(fixedRate = 30000) // Run every 30 seconds
 public class SagaRecoveryService {
 
-    private final SagaStateRepository sagaStateRepository;
+    private final SagaTransactionRepository sagaRepository;
     private final OrderSagaOrchestrator orchestrator;
-    private final SagaEventPublisher eventPublisher;
 
-    @Scheduled(fixedRate = 30000)
+    @Scheduled(fixedDelay = 30000) // 30 seconds after the previous run ends
     public void recoverStuckSagas() {
+        // Must be longer than the slowest healthy step, timeouts included. Otherwise this
+        // job undoes a saga that is still running
         LocalDateTime cutoffTime = LocalDateTime.now().minusMinutes(10);
 
-        List<SagaState> stuckSagas = sagaStateRepository
-            .findByUpdatedAtBeforeAndCurrentPhaseIn(
-                cutoffTime,
-                Arrays.asList(SagaPhase.ORDER_CREATION, SagaPhase.INVENTORY_RESERVATION,
-                             SagaPhase.PAYMENT_PROCESSING, SagaPhase.SHIPPING_SCHEDULING)
-            );
+        List<SagaTransaction> stuckSagas = sagaRepository.findByStatusInAndUpdatedAtBefore(
+            List.of(SagaStatus.STARTED, SagaStatus.IN_PROGRESS, SagaStatus.COMPENSATING),
+            cutoffTime);
 
-        for (SagaState saga : stuckSagas) {
+        for (SagaTransaction saga : stuckSagas) {
             try {
-                recoverSaga(saga);
+                log.info("Compensating stuck saga: {}, status: {}", saga.getSagaId(), saga.getStatus());
+                orchestrator.compensate(saga.getSagaId(), saga.getOrderId());
             } catch (Exception e) {
                 log.error("Failed to recover saga: {}", saga.getSagaId(), e);
             }
         }
     }
-
-    private void recoverSaga(SagaState saga) {
-        log.info("Recovering stuck saga: {}, phase: {}", saga.getSagaId(), saga.getCurrentPhase());
-
-        switch (saga.getCurrentPhase()) {
-            case ORDER_CREATION:
-                if (!saga.isStepCompleted(SagaStepType.CREATE_ORDER)) {
-                    retryOrderCreation(saga);
-                } else {
-                    moveToNextPhase(saga, SagaPhase.INVENTORY_RESERVATION);
-                }
-                break;
-
-            case INVENTORY_RESERVATION:
-                if (!saga.isStepCompleted(SagaStepType.RESERVE_INVENTORY)) {
-                    retryInventoryReservation(saga);
-                } else {
-                    moveToNextPhase(saga, SagaPhase.PAYMENT_PROCESSING);
-                }
-                break;
-
-            case PAYMENT_PROCESSING:
-                if (!saga.isStepCompleted(SagaStepType.PROCESS_PAYMENT)) {
-                    retryPaymentProcessing(saga);
-                } else {
-                    moveToNextPhase(saga, SagaPhase.SHIPPING_SCHEDULING);
-                }
-                break;
-
-            case SHIPPING_SCHEDULING:
-                if (!saga.isStepCompleted(SagaStepType.SCHEDULE_SHIPPING)) {
-                    retryShippingScheduling(saga);
-                } else {
-                    moveToNextPhase(saga, SagaPhase.COMPLETED);
-                }
-                break;
-
-            default:
-                log.warn("Unknown phase for recovery: {}", saga.getCurrentPhase());
-        }
-    }
-
-    private void retryOrderCreation(SagaState saga) {
-        try {
-            eventPublisher.publishOrderCreationRetry(saga.getSagaId(), saga.getContext());
-        } catch (Exception e) {
-            initiateSagaCompensation(saga, "Order creation retry failed");
-        }
-    }
-
-    private void initiateSagaCompensation(SagaState saga, String reason) {
-        saga.setCurrentPhase(SagaPhase.COMPENSATING);
-        sagaStateRepository.save(saga);
-
-        eventPublisher.publishSagaCompensationInitiated(saga.getSagaId(), reason);
-    }
 }
 ```
+
+Compensating is the simple choice because it needs only the order id. Resuming forward is also possible, but then every *forward* step must be idempotent as well. With several application instances, each one runs this job, so claim the rows first (for example with `SELECT ... FOR UPDATE SKIP LOCKED` or a scheduler lock).
 
 ## 📈 Performance Optimization & Monitoring
 
@@ -871,16 +713,11 @@ public class SagaRecoveryService {
 public class SagaMetrics {
 
     private final MeterRegistry meterRegistry;
-    private final Timer sagaExecutionTimer;
     private final Counter sagaSuccessCounter;
     private final Counter sagaFailureCounter;
-    private final Gauge activeSagasGauge;
 
-    public SagaMetrics(MeterRegistry meterRegistry, SagaStateRepository sagaStateRepository) {
+    public SagaMetrics(MeterRegistry meterRegistry, SagaTransactionRepository sagaRepository) {
         this.meterRegistry = meterRegistry;
-        this.sagaExecutionTimer = Timer.builder("saga.execution.time")
-            .description("Time taken to execute SAGA transactions")
-            .register(meterRegistry);
 
         this.sagaSuccessCounter = Counter.builder("saga.executions")
             .tag("result", "success")
@@ -892,13 +729,11 @@ public class SagaMetrics {
             .description("Failed SAGA executions")
             .register(meterRegistry);
 
-        this.activeSagasGauge = Gauge.builder("saga.active.count")
+        Gauge.builder("saga.active.count", sagaRepository, repo ->
+                repo.countByStatusIn(List.of(
+                    SagaStatus.STARTED, SagaStatus.IN_PROGRESS, SagaStatus.COMPENSATING)))
             .description("Number of active SAGA transactions")
-            .register(meterRegistry, sagaStateRepository, repo ->
-                repo.countByCurrentPhaseIn(Arrays.asList(
-                    SagaPhase.STARTED, SagaPhase.ORDER_CREATION,
-                    SagaPhase.INVENTORY_RESERVATION, SagaPhase.PAYMENT_PROCESSING,
-                    SagaPhase.SHIPPING_SCHEDULING)));
+            .register(meterRegistry);
     }
 
     public Timer.Sample startSagaTimer() {
@@ -906,26 +741,29 @@ public class SagaMetrics {
     }
 
     public void recordSagaSuccess(Timer.Sample sample, String sagaType) {
-        sample.stop(Timer.builder("saga.execution.time")
-            .tag("type", sagaType)
-            .tag("result", "success")
-            .register(meterRegistry));
+        stopTimer(sample, sagaType, "success", "none");
         sagaSuccessCounter.increment();
     }
 
     public void recordSagaFailure(Timer.Sample sample, String sagaType, String errorType) {
-        sample.stop(Timer.builder("saga.execution.time")
-            .tag("type", sagaType)
-            .tag("result", "failure")
-            .tag("error", errorType)
-            .register(meterRegistry));
+        stopTimer(sample, sagaType, "failure", errorType);
         sagaFailureCounter.increment();
     }
 
-    public void recordCompensationEvent(String stepType, String reason) {
+    // Prometheus requires the same tag keys on every meter that shares a name
+    private void stopTimer(Timer.Sample sample, String sagaType, String result, String errorType) {
+        sample.stop(Timer.builder("saga.execution.time")
+            .description("Time taken to execute SAGA transactions")
+            .tag("type", sagaType)
+            .tag("result", result)
+            .tag("error", errorType)
+            .register(meterRegistry));
+    }
+
+    // Tag with the step only: a free-text reason would create a new time series per message
+    public void recordCompensationEvent(String stepType) {
         Counter.builder("saga.compensations")
             .tag("step", stepType)
-            .tag("reason", reason)
             .register(meterRegistry)
             .increment();
     }
@@ -971,36 +809,17 @@ spring:
       enable-auto-commit: false
       max-poll-records: 10
 
-saga:
-  orchestration:
-    timeout: 300000 # 5 minutes
-    retry:
-      max-attempts: 3
-      backoff-delay: 1000
-      multiplier: 2
-
-  choreography:
-    event-store:
-      retention-days: 30
-    recovery:
-      check-interval: 30000
-      stuck-timeout: 600000 # 10 minutes
-
-  compensation:
-    timeout: 60000 # 1 minute per step
-    max-retries: 3
-
 management:
   endpoints:
     web:
       exposure:
-        include: health, metrics, prometheus, saga-status
+        include: health, metrics, prometheus
   endpoint:
     health:
       show-details: always
-  metrics:
-    export:
-      prometheus:
+  prometheus:
+    metrics:
+      export:
         enabled: true
 ```
 
@@ -1012,8 +831,8 @@ management:
 graph TD
     A[SAGA Implementation Choice] --> B{System Characteristics}
 
-    B -->|Simple Flow, Few Services| C[Orchestration]
-    B -->|Complex Flow, Many Services| D[Choreography]
+    B -->|Complex Flow, Many Steps| C[Orchestration]
+    B -->|Simple Flow, Few Services| D[Choreography]
     B -->|Mixed Requirements| E[Hybrid Approach]
 
     C --> F[Centralized Control]
@@ -1035,6 +854,8 @@ graph TD
 ```
 
 ### 📈 Performance Comparison
+
+These are general tendencies, not measurements:
 
 | Aspect | Orchestration | Choreography | Two-Phase Commit |
 |--------|---------------|--------------|-------------------|
@@ -1067,40 +888,35 @@ graph TD
 
 **1. Idempotency Design:**
 
-> Caveat: the check-then-insert below is only safe if `idempotency_key` carries a database unique constraint — without it, two concurrent requests with the same key both pass the `findByIdempotencyKey` check and both process the payment. Insert first, catch `DataIntegrityViolationException`, and treat that as "already processed".
+Checking for an existing key and then inserting is a race: two concurrent requests can both pass the check. Let a unique constraint on `payments.idempotency_key` decide instead. Whoever inserts the row first makes the charge; everyone else gets the existing row.
 
 ```java
 @Service
-public class IdempotentPaymentService {
+public class IdempotentPaymentService { // not @Transactional: the PENDING row must commit before the charge
 
     private final PaymentRepository paymentRepository;
-    private final IdempotencyKeyRepository idempotencyKeyRepository;
+    private final PaymentGateway paymentGateway;
 
-    @Transactional
     public PaymentResult processPayment(String idempotencyKey, PaymentRequest request) {
-        // Check for existing payment with same idempotency key
-        Optional<Payment> existingPayment = paymentRepository
-            .findByIdempotencyKey(idempotencyKey);
-
-        if (existingPayment.isPresent()) {
-            return PaymentResult.fromExisting(existingPayment.get());
+        Payment payment;
+        try {
+            payment = paymentRepository.saveAndFlush(Payment.pending(idempotencyKey, request));
+        } catch (DataIntegrityViolationException e) {
+            // Same key seen before: return its current state (completed, failed or still pending)
+            return paymentRepository.findByIdempotencyKey(idempotencyKey)
+                .map(PaymentResult::from)
+                .orElseThrow(() -> e);
         }
-
-        // Record idempotency key to prevent concurrent processing
-        IdempotencyKey key = new IdempotencyKey(idempotencyKey, PaymentRequest.class.getSimpleName());
-        idempotencyKeyRepository.saveWithLock(key);
 
         try {
-            Payment payment = executePayment(request);
-            payment.setIdempotencyKey(idempotencyKey);
-            paymentRepository.save(payment);
-
-            return PaymentResult.success(payment);
-
-        } catch (Exception e) {
-            idempotencyKeyRepository.delete(key);
-            throw new PaymentProcessingException("Payment failed", e);
+            paymentGateway.charge(idempotencyKey, request); // the gateway de-duplicates on it too
+            payment.markCompleted();
+        } catch (PaymentDeclinedException e) {
+            payment.markFailed(e.getMessage());
         }
+        // Any other exception (a timeout, say) leaves the row PENDING, because the outcome is
+        // unknown. A reconciliation job then asks the gateway what happened to this key.
+        return PaymentResult.from(paymentRepository.save(payment));
     }
 }
 ```
@@ -1124,6 +940,8 @@ public interface CompensatingAction {
 
 @Component
 public class OrderCancellationCompensation implements CompensatingAction {
+
+    private final OrderRepository orderRepository;
 
     @Override
     public CompensationResult execute(CompensationContext context) {
@@ -1157,7 +975,7 @@ public class OrderCancellationCompensation implements CompensatingAction {
         String orderId = context.getOrderId();
         return orderRepository.findById(orderId)
             .map(order -> order.getStatus() != OrderStatus.SHIPPED)
-            .orElse(false);
+            .orElse(true); // nothing to undo; execute() reports success
     }
 }
 ```
@@ -1165,76 +983,66 @@ public class OrderCancellationCompensation implements CompensatingAction {
 **3. Testing Strategy:**
 ```java
 @SpringBootTest
-@TestPropertySource(properties = {
-    "saga.orchestration.timeout=5000",
-    "saga.compensation.timeout=3000"
-})
 class SagaIntegrationTest {
 
     @Autowired
     private OrderSagaOrchestrator orchestrator;
 
-    @MockBean
+    @Autowired
+    private SagaTransactionRepository sagaRepository;
+
+    // @MockitoBean replaces @MockBean, which is deprecated since Spring Boot 3.4
+    @MockitoBean
+    private OrderService orderService;
+    @MockitoBean
+    private InventoryService inventoryService;
+    @MockitoBean
     private PaymentService paymentService;
+    @MockitoBean
+    private ShippingService shippingService;
 
     @Test
     void testSuccessfulSagaExecution() {
-        // Arrange
-        OrderSagaRequest request = createValidOrderRequest();
+        SagaExecutionResult result = orchestrator.executeOrderSaga(createValidOrderRequest());
 
-        // Act
-        SagaExecutionResult result = orchestrator.executeOrderSaga(request);
-
-        // Assert
         assertThat(result.isSuccess()).isTrue();
-        assertThat(result.getSaga().getStatus()).isEqualTo(SagaStatus.COMPLETED);
+        assertThat(savedStatus(result)).isEqualTo(SagaStatus.COMPLETED);
     }
 
     @Test
     void testSagaCompensationOnPaymentFailure() {
-        // Arrange
-        OrderSagaRequest request = createValidOrderRequest();
-        when(paymentService.processPayment(any(), any(), any()))
-            .thenThrow(new PaymentProcessingException("Insufficient funds"));
+        doThrow(new PaymentProcessingException("Insufficient funds"))
+            .when(paymentService).processPayment(any(), any(), any());
 
-        // Act
-        SagaExecutionResult result = orchestrator.executeOrderSaga(request);
+        SagaExecutionResult result = orchestrator.executeOrderSaga(createValidOrderRequest());
 
-        // Assert
         assertThat(result.isSuccess()).isFalse();
-        assertThat(result.getSaga().getStatus()).isEqualTo(SagaStatus.COMPENSATED);
+        // Read back from the database: the log must have survived the failure
+        assertThat(savedStatus(result)).isEqualTo(SagaStatus.COMPENSATED);
 
-        // Verify compensations were called
-        verify(inventoryService).releaseReservation(any());
-        verify(orderService).cancelOrder(any());
+        // Newest step first
+        InOrder inOrder = inOrder(paymentService, inventoryService, orderService);
+        inOrder.verify(paymentService).refundPayment(any());
+        inOrder.verify(inventoryService).releaseReservation(any());
+        inOrder.verify(orderService).cancelOrder(any());
+        verify(shippingService, never()).scheduleShipping(any(), any());
     }
 
     @Test
-    void testConcurrentSagaExecution() throws InterruptedException {
-        // Test multiple concurrent SAGAs to ensure isolation
-        int threadCount = 10;
-        CountDownLatch latch = new CountDownLatch(threadCount);
-        AtomicInteger successCount = new AtomicInteger(0);
+    void testFailedCompensationIsNotReportedAsCompensated() {
+        doThrow(new PaymentProcessingException("Insufficient funds"))
+            .when(paymentService).processPayment(any(), any(), any());
+        doThrow(new IllegalStateException("inventory service down"))
+            .when(inventoryService).releaseReservation(any());
 
-        ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+        SagaExecutionResult result = orchestrator.executeOrderSaga(createValidOrderRequest());
 
-        for (int i = 0; i < threadCount; i++) {
-            executor.submit(() -> {
-                try {
-                    OrderSagaRequest request = createValidOrderRequest();
-                    SagaExecutionResult result = orchestrator.executeOrderSaga(request);
+        assertThat(savedStatus(result)).isEqualTo(SagaStatus.FAILED);
+        verify(orderService).cancelOrder(any()); // the remaining compensations still run
+    }
 
-                    if (result.isSuccess()) {
-                        successCount.incrementAndGet();
-                    }
-                } finally {
-                    latch.countDown();
-                }
-            });
-        }
-
-        latch.await(30, TimeUnit.SECONDS);
-        assertThat(successCount.get()).isGreaterThan(0);
+    private SagaStatus savedStatus(SagaExecutionResult result) {
+        return sagaRepository.findById(result.getSagaId()).orElseThrow().getStatus();
     }
 }
 ```
@@ -1245,7 +1053,7 @@ The SAGA pattern provides a robust alternative to traditional distributed transa
 
 ### 🏆 Key Takeaways
 
-1. **Choose the Right Pattern**: Orchestration for simpler, centralized control; Choreography for distributed, resilient systems
+1. **Choose the Right Pattern**: Orchestration when the flow has many steps or branches and you want its state in one place; Choreography for short flows between a few loosely coupled services
 2. **Design for Idempotency**: Ensure all operations can be safely retried
 3. **Implement Comprehensive Compensation**: Plan for all possible failure scenarios
 4. **Monitor and Observe**: Use metrics and logging to track SAGA execution

@@ -4,8 +4,8 @@ date: 2025-01-28T03:00:00+08:00
 draft: false
 weight: 2
 description: "How Runnable and Callable really execute: thread lifecycle, the Java Memory Model, happens-before, synchronisation patterns and testing concurrent code."
-categories: ["all", "ai", "engineering", "architecture"]
-tags: ["Java", "Concurrency", "Threading", "Runnable", "Callable", "AI"]
+categories: ["all", "engineering", "architecture"]
+tags: ["Java", "Concurrency", "Threading", "Runnable", "Callable"]
 authors: ["yen"]
 readTime: "25 min"
 series: ["java-concurrency"]
@@ -40,16 +40,16 @@ public interface Runnable {
 
 ```mermaid
 graph TD
-    A[Thread.start() called] --> B[Thread enters RUNNABLE state]
+    A["Thread.start() called"] --> B[Thread enters RUNNABLE state]
     B --> C[Thread Scheduler assigns CPU]
-    C --> D[run() method execution begins]
+    C --> D["run() method execution begins"]
     D --> E{Exception thrown?}
-    E -->|No| F[run() completes normally]
+    E -->|No| F["run() completes normally"]
     E -->|Yes| G[UncaughtExceptionHandler called]
     F --> H[Thread enters TERMINATED state]
     G --> H
 
-    I[Thread Interruption] --> J{Thread.isInterrupted()}
+    I[Thread Interruption] --> J{"Thread.isInterrupted()"}
     J -->|true| K[InterruptedException handling]
     J -->|false| D
 
@@ -79,20 +79,9 @@ public class InterruptibleTask implements Runnable {
 
         try {
             while (!cancelled.get() && !currentThread.isInterrupted()) {
-                // Check interruption status periodically
-                if (currentThread.isInterrupted()) {
-                    System.out.println(taskName + " was interrupted");
-                    break;
-                }
-
-                // Simulate work that can be interrupted
+                // Simulate work that can be interrupted. Don't poll with the static
+                // Thread.interrupted() here: it clears the flag, hiding the interrupt from callers.
                 performInterruptibleWork();
-
-                // Cooperative interruption check
-                if (Thread.interrupted()) {
-                    System.out.println(taskName + " detected interruption flag");
-                    break;
-                }
             }
         } catch (InterruptedException e) {
             System.out.println(taskName + " interrupted via exception");
@@ -244,6 +233,9 @@ public class StatefulRunnable implements Runnable {
     @Override
     public void run() {
         synchronized (stateLock) {
+            if (currentState == State.CANCELLED) {
+                return; // Cancelled before it started
+            }
             if (currentState != State.CREATED) {
                 throw new IllegalStateException("Task has already been executed");
             }
@@ -254,7 +246,7 @@ public class StatefulRunnable implements Runnable {
             actualTask.run();
 
             synchronized (stateLock) {
-                if (currentState == State.RUNNING) {
+                if (currentState != State.CANCELLED) {
                     currentState = State.COMPLETED;
                 }
             }
@@ -286,8 +278,12 @@ public class StatefulRunnable implements Runnable {
         // Note: Actual pause implementation would require cooperation from the task
     }
 
+    // Only records the request: a running task has to check getCurrentState() and stop itself
     public void cancel() {
         synchronized (stateLock) {
+            if (currentState == State.CREATED) {
+                completionLatch.countDown(); // run() will never do any work, so release waiters
+            }
             if (currentState == State.CREATED || currentState == State.RUNNING || currentState == State.PAUSED) {
                 currentState = State.CANCELLED;
             }
@@ -356,6 +352,8 @@ public class TimeoutAwareCallable<V> implements Callable<V> {
     public V call() throws Exception {
         ExecutorService executor = Executors.newSingleThreadExecutor();
         try {
+            // One executor per call is only acceptable for rare, slow tasks; share a pool otherwise.
+            // A delegate that ignores interrupts keeps running after the timeout.
             Future<V> future = executor.submit(delegate);
             return future.get(timeoutMs, TimeUnit.MILLISECONDS);
 
@@ -406,35 +404,30 @@ public class RetryableCallable<V> implements Callable<V> {
 
     @Override
     public V call() throws Exception {
-        Exception lastException = null;
         long currentDelay = retryDelayMs;
 
-        for (int attempt = 1; attempt <= maxRetries + 1; attempt++) {
+        for (int attempt = 1; ; attempt++) {
             try {
                 return delegate.call();
 
-            } catch (Exception e) {
-                lastException = e;
+            } catch (InterruptedException e) {
+                throw e; // Cancellation, not a failure: never retry it
 
-                // Don't retry if this is the last attempt or exception is not retryable
-                if (attempt > maxRetries || !retryPredicate.test(e)) {
-                    break;
+            } catch (Exception e) {
+                // Don't retry if the exception is not retryable or this is the last attempt
+                if (!retryPredicate.test(e)) {
+                    throw e;
+                }
+                if (attempt > maxRetries) {
+                    throw new Exception("Failed after " + attempt + " attempts", e);
                 }
 
                 System.out.println("Attempt " + attempt + " failed, retrying in " + currentDelay + "ms: " + e.getMessage());
 
-                try {
-                    Thread.sleep(currentDelay);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    throw new Exception("Interrupted during retry delay", ie);
-                }
-
+                Thread.sleep(currentDelay); // InterruptedException propagates to the caller
                 currentDelay = (long) (currentDelay * backoffMultiplier);
             }
         }
-
-        throw new Exception("Failed after " + (maxRetries + 1) + " attempts", lastException);
     }
 
     // Factory methods for common retry scenarios
@@ -633,6 +626,7 @@ public class VolatileExample {
             }
         });
 
+        worker.setDaemon(true); // So the JVM can still exit if the worker never stops
         worker.start();
         controller.start();
 
@@ -935,19 +929,16 @@ public class CyclicBarrierExample {
 public class SemaphoreExample {
 
     private final Semaphore connectionPool;
-    private final List<Connection> connections;
     private final Queue<Connection> availableConnections;
+    private final Set<Connection> inUse = ConcurrentHashMap.newKeySet();
 
     public SemaphoreExample(int poolSize) {
         this.connectionPool = new Semaphore(poolSize, true); // Fair semaphore
-        this.connections = new ArrayList<>();
         this.availableConnections = new ConcurrentLinkedQueue<>();
 
         // Initialize connection pool
         for (int i = 0; i < poolSize; i++) {
-            Connection conn = new MockConnection("Connection-" + i);
-            connections.add(conn);
-            availableConnections.offer(conn);
+            availableConnections.offer(new MockConnection("Connection-" + i));
         }
     }
 
@@ -957,9 +948,11 @@ public class SemaphoreExample {
         Connection connection = availableConnections.poll();
         if (connection == null) {
             // This shouldn't happen if semaphore is working correctly
+            connectionPool.release();
             throw new IllegalStateException("No connection available despite acquired permit");
         }
 
+        inUse.add(connection);
         System.out.println(Thread.currentThread().getName() + " acquired " + connection.getId());
         return connection;
     }
@@ -976,12 +969,14 @@ public class SemaphoreExample {
             throw new IllegalStateException("No connection available despite acquired permit");
         }
 
+        inUse.add(connection);
         System.out.println(Thread.currentThread().getName() + " acquired " + connection.getId() + " with timeout");
         return connection;
     }
 
     public void releaseConnection(Connection connection) {
-        if (connection != null && connections.contains(connection)) {
+        // remove() succeeds once per acquire, so a double release cannot add an extra permit
+        if (connection != null && inUse.remove(connection)) {
             availableConnections.offer(connection);
             connectionPool.release();
             System.out.println(Thread.currentThread().getName() + " released " + connection.getId());
@@ -1002,12 +997,12 @@ public class SemaphoreExample {
                 try {
                     // Acquire connection
                     Connection conn = acquireConnection();
-
-                    // Simulate work with connection
-                    Thread.sleep((long) (Math.random() * 2000) + 500);
-
-                    // Release connection
-                    releaseConnection(conn);
+                    try {
+                        // Simulate work with connection
+                        Thread.sleep((long) (Math.random() * 2000) + 500);
+                    } finally {
+                        releaseConnection(conn); // Always release, even if the work fails
+                    }
 
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
@@ -1024,7 +1019,11 @@ public class SemaphoreExample {
         System.out.println("All clients completed. Available connections: " + getAvailableConnections());
     }
 
-    // Mock connection class for demonstration
+    // Minimal connection type for the demo (not java.sql.Connection)
+    public interface Connection {
+        String getId();
+    }
+
     private static class MockConnection implements Connection {
         private final String id;
 
@@ -1032,22 +1031,10 @@ public class SemaphoreExample {
             this.id = id;
         }
 
+        @Override
         public String getId() {
             return id;
         }
-
-        // Implement other Connection methods as no-ops for demo
-        @Override public Statement createStatement() { return null; }
-        @Override public PreparedStatement prepareStatement(String sql) { return null; }
-        @Override public CallableStatement prepareCall(String sql) { return null; }
-        @Override public String nativeSQL(String sql) { return null; }
-        @Override public void setAutoCommit(boolean autoCommit) {}
-        @Override public boolean getAutoCommit() { return false; }
-        @Override public void commit() {}
-        @Override public void rollback() {}
-        @Override public void close() {}
-        @Override public boolean isClosed() { return false; }
-        // ... other methods omitted for brevity
     }
 }
 ```
@@ -1056,7 +1043,7 @@ public class SemaphoreExample {
 
 ### 🔍 Concurrency Testing Strategies
 
-> Caveat: the `testDeadlockScenario` method below ends with "Interrupt threads to break deadlock". That does not work for `synchronized`: a thread blocked on an intrinsic-lock monitor is not interruptible, so the two threads stay deadlocked (and the demo only exits because they are daemon-less threads your test runner eventually kills). To make a deadlock recoverable, acquire locks with `ReentrantLock.tryLock(timeout)` or `lockInterruptibly()`, and detect one with `ManagementFactory.getThreadMXBean().findDeadlockedThreads()`.
+> `testDeadlockScenario` below uses `ReentrantLock.lockInterruptibly()` on purpose. Had it used `synchronized`, `interrupt()` could not break the deadlock: a thread blocked on an intrinsic lock is not interruptible, and the two threads would stay stuck until the JVM exits.
 
 ```java
 @Component
@@ -1169,10 +1156,9 @@ public class ConcurrencyTestingExample {
     private void testSynchronizedCounter(int threadCount, int incrementsPerThread, int expectedTotal)
             throws InterruptedException {
 
-        int synchronizedCounter = 0;
         CountDownLatch startLatch = new CountDownLatch(1);
         CountDownLatch completionLatch = new CountDownLatch(threadCount);
-        AtomicInteger syncCounter = new AtomicInteger(0);
+        int[] syncCounter = {0}; // Plain int on purpose: counterLock is the only protection
 
         List<Thread> threads = new ArrayList<>();
 
@@ -1183,7 +1169,7 @@ public class ConcurrencyTestingExample {
 
                     for (int j = 0; j < incrementsPerThread; j++) {
                         synchronized (counterLock) {
-                            syncCounter.incrementAndGet();
+                            syncCounter[0]++;
                         }
                     }
 
@@ -1204,74 +1190,63 @@ public class ConcurrencyTestingExample {
 
         System.out.println("Synchronized counter test:");
         System.out.println("  Expected: " + expectedTotal);
-        System.out.println("  Actual: " + syncCounter.get());
-        System.out.println("  Correct: " + (syncCounter.get() == expectedTotal));
+        System.out.println("  Actual: " + syncCounter[0]);
+        System.out.println("  Correct: " + (syncCounter[0] == expectedTotal));
         System.out.println("  Duration: " + duration / 1_000_000 + " ms");
         System.out.println();
     }
 
     /**
-     * Test for deadlock detection
+     * Create a deadlock, detect it with ThreadMXBean, then break it with interrupts
      */
     public void testDeadlockScenario() throws InterruptedException {
-        Object lock1 = new Object();
-        Object lock2 = new Object();
-        CountDownLatch deadlockLatch = new CountDownLatch(2);
+        ReentrantLock lock1 = new ReentrantLock();
+        ReentrantLock lock2 = new ReentrantLock();
 
-        // Thread 1: acquires lock1, then tries to acquire lock2
-        Thread thread1 = new Thread(() -> {
-            synchronized (lock1) {
-                System.out.println("Thread 1: Acquired lock1");
-
-                try {
-                    Thread.sleep(100); // Give thread2 time to acquire lock2
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return;
-                }
-
-                System.out.println("Thread 1: Trying to acquire lock2");
-                synchronized (lock2) {
-                    System.out.println("Thread 1: Acquired lock2");
-                }
-            }
-            deadlockLatch.countDown();
-        });
-
-        // Thread 2: acquires lock2, then tries to acquire lock1
-        Thread thread2 = new Thread(() -> {
-            synchronized (lock2) {
-                System.out.println("Thread 2: Acquired lock2");
-
-                try {
-                    Thread.sleep(100); // Give thread1 time to acquire lock1
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return;
-                }
-
-                System.out.println("Thread 2: Trying to acquire lock1");
-                synchronized (lock1) {
-                    System.out.println("Thread 2: Acquired lock1");
-                }
-            }
-            deadlockLatch.countDown();
-        });
+        // Opposite acquisition order: this is what causes the deadlock
+        Thread thread1 = new Thread(() -> lockBoth(lock1, lock2), "Thread 1");
+        Thread thread2 = new Thread(() -> lockBoth(lock2, lock1), "Thread 2");
 
         thread1.start();
         thread2.start();
 
-        // Wait for potential deadlock with timeout
-        boolean completed = deadlockLatch.await(5, TimeUnit.SECONDS);
+        // Give both threads time to block on their second lock
+        thread1.join(1000);
 
-        if (!completed) {
-            System.out.println("Deadlock detected! Threads did not complete within timeout.");
+        // Returns null when no threads are deadlocked
+        long[] deadlocked = ManagementFactory.getThreadMXBean().findDeadlockedThreads();
 
-            // NOTE: interrupt() does not release a synchronized monitor; see the caveat above
-            thread1.interrupt();
-            thread2.interrupt();
+        if (deadlocked != null) {
+            System.out.println("Deadlock detected between " + deadlocked.length + " threads");
+            thread1.interrupt(); // Thread 1 gives up and releases lock1, so thread 2 can finish
         } else {
-            System.out.println("No deadlock - both threads completed successfully.");
+            System.out.println("No deadlock");
+        }
+
+        thread1.join();
+        thread2.join();
+        System.out.println("Both threads finished");
+    }
+
+    private void lockBoth(ReentrantLock first, ReentrantLock second) {
+        String name = Thread.currentThread().getName();
+        try {
+            first.lockInterruptibly();
+            try {
+                Thread.sleep(100); // Give the other thread time to take its first lock
+                System.out.println(name + ": trying to acquire second lock");
+                second.lockInterruptibly();
+                try {
+                    System.out.println(name + ": acquired both locks");
+                } finally {
+                    second.unlock();
+                }
+            } finally {
+                first.unlock();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            System.out.println(name + ": interrupted, backing off");
         }
     }
 }

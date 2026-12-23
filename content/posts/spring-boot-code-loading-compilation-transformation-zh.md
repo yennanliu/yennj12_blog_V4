@@ -11,7 +11,7 @@ readTime: "21 min"
 
 ## 前言
 
-Spring Boot 應用程式的啟動過程涉及複雜的程式碼載入、編譯轉換和物件實例化機制。本文將詳細分析從 Java 原始碼到執行期物件的完整轉換流程，幫助開發者深入理解 Spring Boot 的底層運作原理。
+Spring Boot 應用程式的啟動過程涉及複雜的程式碼載入、編譯轉換和物件實例化機制。本文將詳細分析從 Java 原始碼到執行期物件的完整轉換流程，幫助開發者深入理解 Spring Boot 的底層運作原理。程式碼以 JDK 17 與 Spring Boot 3 為準，範例省略 import。
 
 ## Java 程式碼編譯與載入流程
 
@@ -71,25 +71,24 @@ public class CompilationProcessDemo {
     }
 
     /*
-     * 對應的位元組碼（簡化版）：
+     * 對應的位元組碼（javac --release 17，以 javap -c 查看，#編號依類別而異）：
      *
      * public void demonstrateMethod(java.lang.String);
      *   Code:
-     *      0: new           #7  // class java/lang/StringBuilder
-     *      3: dup
-     *      4: invokespecial #9  // Method java/lang/StringBuilder."<init>":()V
-     *      7: ldc           #10 // String 區域變數：
-     *      9: invokevirtual #12 // Method StringBuilder.append:(Ljava/lang/String;)
-     *     12: aload_1
-     *     13: invokevirtual #12 // Method StringBuilder.append:(Ljava/lang/String;)
-     *     16: invokevirtual #16 // Method StringBuilder.toString:()Ljava/lang/String;
-     *     19: astore_2
-     *     20: aload_0
-     *     21: getfield      #20 // Field items:Ljava/util/List;
-     *     24: aload_2
-     *     25: invokeinterface #22,  2 // InterfaceMethod List.add:(Ljava/lang/Object;)Z
-     *     30: pop
-     *     31: return
+     *      0: aload_1
+     *      1: invokedynamic #30,  0 // InvokeDynamic #0:makeConcatWithConstants:(Ljava/lang/String;)Ljava/lang/String;
+     *      6: astore_2
+     *      7: aload_0
+     *      8: getfield      #10     // Field items:Ljava/util/List;
+     *     11: aload_2
+     *     12: invokeinterface #34,  2 // InterfaceMethod java/util/List.add:(Ljava/lang/Object;)Z
+     *     17: pop
+     *     18: getstatic     #16     // Field java/lang/System.out:Ljava/io/PrintStream;
+     *     21: aload_2
+     *     22: invokevirtual #24     // Method java/io/PrintStream.println:(Ljava/lang/String;)V
+     *     25: return
+     *
+     * JDK 9 起，字串串接預設編譯成 invokedynamic，不再是 StringBuilder.append。
      */
 }
 ```
@@ -110,14 +109,15 @@ public class ClassLoaderAnalyzer {
                           (stringClass.getClassLoader() == null ? "Bootstrap ClassLoader" :
                            stringClass.getClassLoader().getClass().getName()));
 
-        // 2. 擴展類別載入器（Extension ClassLoader）
-        // 載入 Java 擴展目錄中的類別
-        Class<?> zipEntryClass = java.util.zip.ZipEntry.class;
-        System.out.println("ZipEntry 類別載入器：" +
-                          zipEntryClass.getClassLoader().getClass().getName());
+        // 2. 平台類別載入器（Platform ClassLoader）
+        // JDK 9 起取代擴展類別載入器（Extension ClassLoader），載入 java.sql 等平台模組
+        Class<?> driverClass = java.sql.Driver.class;
+        System.out.println("java.sql.Driver 類別載入器：" +
+                          driverClass.getClassLoader().getClass().getName());
 
         // 3. 應用程式類別載入器（Application ClassLoader）
-        // 載入用戶類路徑上的類別
+        // 載入用戶類路徑上的類別；以 java -jar 執行 Spring Boot fat jar 時，
+        // 這裡會是 Spring Boot 的 LaunchedClassLoader，負責讀取巢狀 jar
         Class<?> thisClass = this.getClass();
         System.out.println("當前類別載入器：" +
                           thisClass.getClassLoader().getClass().getName());
@@ -170,23 +170,26 @@ public class ClassLoaderAnalyzer {
 
             System.out.println("嘗試載入類別：" + name);
 
-            // 1. 檢查類別是否已經載入
-            Class<?> loadedClass = findLoadedClass(name);
-            if (loadedClass != null) {
-                System.out.println("類別已載入：" + name);
-                return loadedClass;
-            }
+            // 與父類別實作使用同一把鎖，避免兩個執行緒重複定義同一個類別
+            synchronized (getClassLoadingLock(name)) {
+                // 1. 檢查類別是否已經載入
+                Class<?> loadedClass = findLoadedClass(name);
+                if (loadedClass != null) {
+                    System.out.println("類別已載入：" + name);
+                    return loadedClass;
+                }
 
-            // 2. 雙親委派：先嘗試讓父載入器載入
-            if (!name.startsWith("com.example.custom")) {
-                return super.loadClass(name, resolve);
-            }
+                // 2. 雙親委派：先嘗試讓父載入器載入
+                if (!name.startsWith("com.example.custom")) {
+                    return super.loadClass(name, resolve);
+                }
 
-            // 3. 自訂載入邏輯（僅針對特定包名）
-            try {
-                return findClass(name);
-            } catch (ClassNotFoundException e) {
-                return super.loadClass(name, resolve);
+                // 3. 自訂載入邏輯（僅針對特定包名，刻意打破雙親委派）
+                try {
+                    return findClass(name);
+                } catch (ClassNotFoundException e) {
+                    return super.loadClass(name, resolve);
+                }
             }
         }
     }
@@ -276,7 +279,8 @@ public class SpringBootStartupAnalysis {
         @Override
         public void onApplicationEvent(ApplicationEvent event) {
             if (event instanceof ApplicationStartingEvent) {
-                log.info("應用程式開始啟動...");
+                // 此時日誌系統尚未初始化，log.info 不會有任何輸出
+                System.out.println("應用程式開始啟動...");
             } else if (event instanceof ApplicationEnvironmentPreparedEvent) {
                 log.info("環境準備完成");
             } else if (event instanceof ApplicationContextInitializedEvent) {
@@ -310,18 +314,12 @@ public class BeanLifecycleDemo implements BeanNameAware, ApplicationContextAware
         log.info("1. 建構子被呼叫：物件實例化");
     }
 
-    // 2. 設定屬性值（依賴注入）
+    // 2. 設定屬性值（依賴注入），發生在建構子之後、所有回呼之前
     @Autowired
     private Environment environment;
 
     @Value("${server.port:8080}")
     private int serverPort;
-
-    @PostConstruct
-    public void postConstruct() {
-        log.info("2. @PostConstruct 註解方法被呼叫");
-        log.info("   伺服器埠號：{}", serverPort);
-    }
 
     // 3. BeanNameAware 介面
     @Override
@@ -337,40 +335,47 @@ public class BeanLifecycleDemo implements BeanNameAware, ApplicationContextAware
         log.info("4. ApplicationContextAware.setApplicationContext() 被呼叫");
     }
 
-    // 5. InitializingBean 介面
+    // 5. @PostConstruct 註解方法
+    @PostConstruct
+    public void postConstruct() {
+        log.info("5. @PostConstruct 註解方法被呼叫");
+        log.info("   伺服器埠號：{}", serverPort);
+    }
+
+    // 6. InitializingBean 介面
     @Override
     public void afterPropertiesSet() throws Exception {
-        log.info("5. InitializingBean.afterPropertiesSet() 被呼叫");
+        log.info("6. InitializingBean.afterPropertiesSet() 被呼叫");
         log.info("   檢查所有屬性是否設定完成");
     }
 
-    // 6. @Bean 方法的 initMethod（如果有的話）
+    // 7. 自訂初始化方法：只有以 @Bean(initMethod = "customInitMethod") 註冊時才會被呼叫
     public void customInitMethod() {
-        log.info("6. 自訂初始化方法被呼叫");
+        log.info("7. 自訂初始化方法被呼叫");
     }
 
-    // 7. Bean 可以正常使用
+    // 8. Bean 可以正常使用
     public void doBusinessLogic() {
-        log.info("7. Bean 已準備就緒，可執行業務邏輯");
+        log.info("8. Bean 已準備就緒，可執行業務邏輯");
         log.info("   ApplicationContext 中的 Bean 數量：{}",
                 applicationContext.getBeanDefinitionNames().length);
     }
 
-    // 8. @PreDestroy 註解方法
+    // 9. @PreDestroy 註解方法
     @PreDestroy
     public void preDestroy() {
-        log.info("8. @PreDestroy 註解方法被呼叫");
+        log.info("9. @PreDestroy 註解方法被呼叫");
     }
 
-    // 9. DisposableBean 介面
+    // 10. DisposableBean 介面
     @Override
     public void destroy() throws Exception {
-        log.info("9. DisposableBean.destroy() 被呼叫");
+        log.info("10. DisposableBean.destroy() 被呼叫");
     }
 
-    // 10. @Bean 方法的 destroyMethod（如果有的話）
+    // 11. 自訂銷毀方法：只有以 @Bean(destroyMethod = "customDestroyMethod") 註冊時才會被呼叫
     public void customDestroyMethod() {
-        log.info("10. 自訂銷毀方法被呼叫");
+        log.info("11. 自訂銷毀方法被呼叫");
     }
 }
 ```
@@ -504,7 +509,7 @@ public class DependencyInjectionDemo {
     }
 
     // 5. 條件性注入
-    @Autowired(required = false)
+    @Autowired
     private Optional<MetricsService> metricsService;
 
     // 6. 集合注入
@@ -552,7 +557,8 @@ public class DependencyInjectionDemo {
     public interface PaymentProcessor { }
 }
 
-// 服務實現類別
+// 服務實現類別。CacheService、AuditService、LoggingService 的實作寫法相同，此處省略；
+// 缺少任一個，或 MessageProcessor / PaymentProcessor 連一個 Bean 都沒有，應用程式都會啟動失敗
 @Service
 class UserServiceImpl implements DependencyInjectionDemo.UserService {
     private static final Logger log = LoggerFactory.getLogger(UserServiceImpl.class);
@@ -606,6 +612,7 @@ public class BeanScopeConfiguration {
     }
 
     // 3. Request 作用域（Web 應用程式）
+    // 若要注入到 singleton，需加上 proxyMode = ScopedProxyMode.TARGET_CLASS（Session 作用域亦同）
     @Bean
     @Scope(WebApplicationContext.SCOPE_REQUEST)
     public RequestScopeService requestScopeService() {
@@ -629,7 +636,7 @@ public class BeanScopeConfiguration {
         return new ApplicationScopeService();
     }
 
-    // 6. 自訂作用域
+    // 6. 自訂作用域：必須先用 CustomScopeConfigurer 註冊 "customScope"，否則取得 Bean 時會拋出 IllegalStateException
     @Bean
     @Scope("customScope")
     public CustomScopeService customScopeService() {
@@ -734,21 +741,21 @@ public class MemoryLayoutAnalyzer {
     public void analyzeMemoryLayout() {
         log.info("=== Spring Boot 應用程式記憶體佈局分析 ===");
 
-        // 1. 分析 ApplicationContext 記憶體佔用
-        analyzeApplicationContextMemory();
+        // 1. 統計 Bean 定義
+        analyzeBeanDefinitions();
 
-        // 2. 分析 Bean 實例記憶體分佈
-        analyzeBeanInstanceMemory();
+        // 2. 分析 Bean 的套件分佈
+        analyzeBeanPackages();
 
-        // 3. 分析類別載入器記憶體
-        analyzeClassLoaderMemory();
+        // 3. 分析類別載入器
+        analyzeClassLoader();
 
         // 4. 分析字串常數池
         analyzeStringPool();
     }
 
-    private void analyzeApplicationContextMemory() {
-        log.info("分析 ApplicationContext 記憶體佔用...");
+    private void analyzeBeanDefinitions() {
+        log.info("統計 Bean 定義...");
 
         if (applicationContext instanceof ConfigurableApplicationContext) {
             ConfigurableApplicationContext configurableContext =
@@ -758,42 +765,20 @@ public class MemoryLayoutAnalyzer {
             String[] beanNames = beanFactory.getBeanDefinitionNames();
 
             log.info("Bean 定義數量：{}", beanNames.length);
-
-            // 分析 Bean 定義記憶體佔用（估算）
-            int avgBeanDefinitionSize = 1024; // 假設每個 Bean 定義平均佔用 1KB
-            long estimatedBeanDefinitionMemory = beanNames.length * avgBeanDefinitionSize;
-
-            log.info("估算 Bean 定義記憶體佔用：{} KB",
-                    estimatedBeanDefinitionMemory / 1024);
         }
     }
 
-    private void analyzeBeanInstanceMemory() {
-        log.info("分析 Bean 實例記憶體分佈...");
+    private void analyzeBeanPackages() {
+        log.info("分析 Bean 套件分佈...");
 
         String[] beanNames = applicationContext.getBeanDefinitionNames();
         Map<String, Integer> packageBeanCount = new HashMap<>();
 
         for (String beanName : beanNames) {
-            try {
-                Class<?> beanType = applicationContext.getType(beanName);
-                if (beanType != null) {
-                    String packageName = beanType.getPackage() != null ?
-                        beanType.getPackage().getName() : "default";
-
-                    packageBeanCount.merge(packageName, 1, Integer::sum);
-
-                    // 分析特定 Bean 的記憶體位置
-                    Object bean = applicationContext.getBean(beanName);
-                    int identityHashCode = System.identityHashCode(bean);
-
-                    if (beanName.contains("Controller") || beanName.contains("Service")) {
-                        log.debug("Bean: {}, 類型: {}, 記憶體位置: {}",
-                                beanName, beanType.getSimpleName(), identityHashCode);
-                    }
-                }
-            } catch (Exception e) {
-                // 忽略無法獲取的 Bean
+            // 只查型別，不呼叫 getBean()：後者會建立 prototype 與 @Lazy 的 Bean
+            Class<?> beanType = applicationContext.getType(beanName);
+            if (beanType != null) {
+                packageBeanCount.merge(beanType.getPackageName(), 1, Integer::sum);
             }
         }
 
@@ -807,25 +792,13 @@ public class MemoryLayoutAnalyzer {
             );
     }
 
-    private void analyzeClassLoaderMemory() {
-        log.info("分析類別載入器記憶體...");
-
+    private void analyzeClassLoader() {
         ClassLoader classLoader = this.getClass().getClassLoader();
         log.info("目前類別載入器：{}", classLoader.getClass().getName());
 
-        // 嘗試獲取載入的類別數量（這在不同 JVM 實作中可能不同）
-        try {
-            if (classLoader instanceof URLClassLoader) {
-                URLClassLoader urlClassLoader = (URLClassLoader) classLoader;
-                URL[] urls = urlClassLoader.getURLs();
-                log.info("類別載入路徑數量：{}", urls.length);
-
-                for (URL url : urls) {
-                    log.debug("類別載入路徑：{}", url.toString());
-                }
-            }
-        } catch (Exception e) {
-            log.debug("無法分析類別載入器詳細資訊：{}", e.getMessage());
+        // JDK 9 起應用程式類別載入器不再是 URLClassLoader；fat jar 的 LaunchedClassLoader 則是
+        if (classLoader instanceof URLClassLoader urlClassLoader) {
+            log.info("類別載入路徑數量：{}", urlClassLoader.getURLs().length);
         }
     }
 
@@ -837,15 +810,16 @@ public class MemoryLayoutAnalyzer {
         String literal2 = "Spring Boot 應用程式";
         String constructed = new String("Spring Boot 應用程式");
 
-        log.info("字串字面量 1 記憶體位置：{}", System.identityHashCode(literal1));
-        log.info("字串字面量 2 記憶體位置：{}", System.identityHashCode(literal2));
-        log.info("建構字串記憶體位置：{}", System.identityHashCode(constructed));
+        // identityHashCode 是識別雜湊值，不是記憶體位址；是否為同一個物件請用 == 判斷
+        log.info("字串字面量 1 識別雜湊值：{}", System.identityHashCode(literal1));
+        log.info("字串字面量 2 識別雜湊值：{}", System.identityHashCode(literal2));
+        log.info("建構字串識別雜湊值：{}", System.identityHashCode(constructed));
         log.info("字串字面量是否相同實例：{}", literal1 == literal2);
         log.info("字面量與建構字串是否相同實例：{}", literal1 == constructed);
 
         // intern() 方法示例
         String interned = constructed.intern();
-        log.info("intern() 後的字串記憶體位置：{}", System.identityHashCode(interned));
+        log.info("intern() 後的字串識別雜湊值：{}", System.identityHashCode(interned));
         log.info("intern() 字串與字面量是否相同實例：{}", literal1 == interned);
     }
 }
@@ -875,53 +849,46 @@ public class ObjectReferenceManager {
     public void demonstrateReferenceTypes() {
         log.info("=== 物件引用類型示例 ===");
 
-        User user = new User("張三", "zhang@example.com");
+        // 每種引用各用一個獨立的物件：只要還有一條強引用或軟引用路徑，
+        // 同一個物件的弱引用就不會被清除，虛引用也不會進入佇列
 
         // 1. 強引用
-        activeUsers.add(user);
-        log.info("添加強引用，使用者：{}", user.getName());
+        activeUsers.add(new User("強引用使用者", "strong@example.com"));
 
         // 2. 軟引用
-        String userId = user.getId();
-        cachedUsers.put(userId, new SoftReference<>(user));
-        log.info("添加軟引用，使用者 ID：{}", userId);
+        cachedUsers.put("soft", new SoftReference<>(new User("軟引用使用者", "soft@example.com")));
 
         // 3. 弱引用
-        temporaryUsers.put(userId, new WeakReference<>(user));
-        log.info("添加弱引用，使用者 ID：{}", userId);
+        temporaryUsers.put("weak", new WeakReference<>(new User("弱引用使用者", "weak@example.com")));
 
         // 4. 虛引用
-        phantomUsers.put(userId, new PhantomReference<>(user, userGCQueue));
-        log.info("添加虛引用，使用者 ID：{}", userId);
+        phantomUsers.put("phantom",
+            new PhantomReference<>(new User("虛引用使用者", "phantom@example.com"), userGCQueue));
 
         // 測試引用的行為
-        testReferencesBehavior(userId);
+        testReferencesBehavior();
     }
 
-    private void testReferencesBehavior(String userId) {
-        log.info("測試引用行為...");
+    private void testReferencesBehavior() {
+        SoftReference<User> softRef = cachedUsers.get("soft");
+        WeakReference<User> weakRef = temporaryUsers.get("weak");
 
-        // 檢查各種引用是否還有效
-        log.info("強引用數量：{}", activeUsers.size());
+        log.info("GC 前軟引用是否有效：{}", softRef.get() != null);
+        log.info("GC 前弱引用是否有效：{}", weakRef.get() != null);
 
-        SoftReference<User> softRef = cachedUsers.get(userId);
-        log.info("軟引用是否有效：{}", softRef != null && softRef.get() != null);
-
-        WeakReference<User> weakRef = temporaryUsers.get(userId);
-        log.info("弱引用是否有效：{}", weakRef != null && weakRef.get() != null);
-
-        // 強制 GC 測試弱引用
+        // System.gc() 只適合用在這種示範，不要放進正式程式
         log.info("執行垃圾回收...");
         System.gc();
 
         try {
-            Thread.sleep(100); // 等待 GC 完成
+            Thread.sleep(100); // 等待 GC 完成，並讓虛引用進入佇列
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
 
-        log.info("GC 後軟引用是否有效：{}", softRef != null && softRef.get() != null);
-        log.info("GC 後弱引用是否有效：{}", weakRef != null && weakRef.get() != null);
+        log.info("GC 後強引用數量：{}", activeUsers.size());                 // 1
+        log.info("GC 後軟引用是否有效：{}", softRef.get() != null);          // 記憶體充足時為 true
+        log.info("GC 後弱引用是否有效：{}", weakRef.get() != null);          // false
 
         // 檢查虛引用佇列
         checkPhantomReferenceQueue();
@@ -931,6 +898,7 @@ public class ObjectReferenceManager {
         Reference<? extends User> phantomRef;
         while ((phantomRef = userGCQueue.poll()) != null) {
             log.info("檢測到物件被 GC：虛引用 {}", phantomRef);
+            phantomUsers.values().remove(phantomRef);
             // 在這裡可以執行清理工作
         }
     }
@@ -985,12 +953,6 @@ public class ObjectReferenceManager {
         public String toString() {
             return String.format("User{id='%s', name='%s', email='%s'}",
                                id, name, email);
-        }
-
-        @Override
-        protected void finalize() throws Throwable {
-            super.finalize();
-            System.out.println("User 物件被 GC：" + this.name);
         }
     }
 }
@@ -1074,22 +1036,7 @@ public class MemoryMonitoringController {
     @GetMapping("/object-statistics")
     public ResponseEntity<ObjectStatistics> getObjectStatistics() {
 
-        Runtime runtime = Runtime.getRuntime();
         MemoryMXBean memoryBean = ManagementFactory.getMemoryMXBean();
-
-        // 執行 GC 前後的記憶體使用情況
-        long beforeGC = runtime.totalMemory() - runtime.freeMemory();
-
-        // 建議 GC（實際執行由 JVM 決定）
-        runtime.gc();
-
-        try {
-            Thread.sleep(100); // 等待 GC 完成
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-
-        long afterGC = runtime.totalMemory() - runtime.freeMemory();
 
         // 堆積記憶體詳細資訊
         MemoryUsage heapUsage = memoryBean.getHeapMemoryUsage();
@@ -1102,9 +1049,6 @@ public class MemoryMonitoringController {
             .nonHeapUsed(nonHeapUsage.getUsed())
             .nonHeapCommitted(nonHeapUsage.getCommitted())
             .nonHeapMax(nonHeapUsage.getMax())
-            .memoryBeforeGC(beforeGC)
-            .memoryAfterGC(afterGC)
-            .memoryFreedByGC(beforeGC - afterGC)
             .build();
 
         return ResponseEntity.ok(stats);
@@ -1140,9 +1084,6 @@ public class MemoryMonitoringController {
         private long nonHeapUsed;
         private long nonHeapCommitted;
         private long nonHeapMax;
-        private long memoryBeforeGC;
-        private long memoryAfterGC;
-        private long memoryFreedByGC;
     }
 }
 ```

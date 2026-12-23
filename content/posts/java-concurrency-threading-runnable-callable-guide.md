@@ -65,11 +65,11 @@ graph TD
     E --> B
     F --> B
 
-    H[new Thread()] --> A
-    I[Thread.start()] --> B
+    H["new Thread()"] --> A
+    I["Thread.start()"] --> B
     J[synchronized block] --> D
-    K[Object.wait()] --> E
-    L[Thread.sleep()] --> F
+    K["Object.wait()"] --> E
+    L["Thread.sleep()"] --> F
     M[Thread completion] --> G
 
     style A fill:#96ceb4
@@ -350,17 +350,21 @@ public class DataProcessingService {
     private final ExecutorService executorService;
     private final RestTemplate restTemplate;
     private final DataRepository dataRepository;
+    private final ProcessedDataRepository processedDataRepository;
     private final Logger logger = LoggerFactory.getLogger(DataProcessingService.class);
 
     public DataProcessingService(@Value("${app.data.processing.threads:10}") int threadCount,
                                RestTemplate restTemplate,
-                               DataRepository dataRepository) {
+                               DataRepository dataRepository,
+                               ProcessedDataRepository processedDataRepository) {
         this.executorService = Executors.newFixedThreadPool(threadCount);
         this.restTemplate = restTemplate;
         this.dataRepository = dataRepository;
+        this.processedDataRepository = processedDataRepository;
     }
 
     public CompletableFuture<ProcessingReport> processDataBatch(List<Long> dataIds) {
+        Instant batchStart = Instant.now();
         List<Future<ProcessingResult>> futures = dataIds.stream()
             .map(id -> executorService.submit(new DataProcessor(id)))
             .collect(Collectors.toList());
@@ -381,7 +385,12 @@ public class DataProcessingService {
                         failureCount++;
                     }
 
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new CompletionException("Batch interrupted", e);
+
                 } catch (Exception e) {
+                    future.cancel(true); // No-op unless we got here through a timeout
                     logger.error("Failed to get processing result", e);
                     failureCount++;
                     results.add(ProcessingResult.failure("Execution failed: " + e.getMessage()));
@@ -393,12 +402,11 @@ public class DataProcessingService {
                 .successCount(successCount)
                 .failureCount(failureCount)
                 .results(results)
-                .processingTime(Duration.between(
-                    Instant.now().minusSeconds(30),
-                    Instant.now()
-                ))
+                .processingTime(Duration.between(batchStart, Instant.now()))
                 .build();
-        }, executorService);
+        }, collector -> new Thread(collector, "batch-collector").start());
+        // The collector blocks on future.get(), so it must not occupy a thread of the pool it
+        // waits for: with enough concurrent batches that pool would deadlock on itself.
     }
 
     private class DataProcessor implements Callable<ProcessingResult> {
@@ -504,8 +512,13 @@ public class DataProcessingService {
             entity.setMetadata(transformedData.getMetadata());
             entity.setProcessedAt(Instant.now());
 
-            return dataRepository.save(entity);
+            return processedDataRepository.save(entity);
         }
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        executorService.shutdown();
     }
 
     @Data
@@ -563,7 +576,7 @@ public class ExecutorServiceExamples {
             60L,                    // keepAliveTime
             TimeUnit.SECONDS,       // timeUnit
             new LinkedBlockingQueue<>(100), // workQueue
-            new ThreadFactoryBuilder()
+            new ThreadFactoryBuilder() // from Guava
                 .setNameFormat("custom-worker-%d")
                 .setDaemon(true)
                 .build(),
@@ -637,22 +650,23 @@ public class ExecutorServiceExamples {
 
 ### 📊 Production ExecutorService Configuration
 
-> Caveat: the bean below is registered as a `TaskExecutor`, but the aggregation service further down injects it as `@Qualifier("taskExecutor") ExecutorService`. `ThreadPoolTaskExecutor` does not implement `ExecutorService`, so the context fails to start as written — inject `TaskExecutor`/`AsyncTaskExecutor`, or expose `executor.getThreadPoolExecutor()` as a separate bean.
+> `ThreadPoolTaskExecutor` implements Spring's `AsyncTaskExecutor` (and therefore `java.util.concurrent.Executor`), but not `ExecutorService`. Inject this bean as `Executor` or `AsyncTaskExecutor`; asking for an `ExecutorService` fails at startup.
 
 ```java
 @Configuration
-@EnableConfigurationProperties(ThreadPoolProperties.class)
+@EnableConfigurationProperties(ExecutorConfiguration.ThreadPoolProperties.class)
 public class ExecutorConfiguration {
+
+    private static final Logger log = LoggerFactory.getLogger(ExecutorConfiguration.class);
 
     @Bean("taskExecutor")
     @Primary
-    public TaskExecutor taskExecutor(ThreadPoolProperties properties) {
+    public ThreadPoolTaskExecutor taskExecutor(ThreadPoolProperties properties) {
         ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
         executor.setCorePoolSize(properties.getCorePoolSize());
         executor.setMaxPoolSize(properties.getMaxPoolSize());
         executor.setQueueCapacity(properties.getQueueCapacity());
         executor.setKeepAliveSeconds(properties.getKeepAliveSeconds());
-        executor.setThreadNamePrefix("async-task-");
         executor.setWaitForTasksToCompleteOnShutdown(true);
         executor.setAwaitTerminationSeconds(60);
         executor.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
@@ -668,8 +682,7 @@ public class ExecutorConfiguration {
             })
             .build());
 
-        executor.initialize();
-        return executor;
+        return executor; // Spring calls initialize() through afterPropertiesSet()
     }
 
     @Bean("scheduledTaskExecutor")
@@ -701,7 +714,6 @@ public class ExecutorConfiguration {
 ```java
 public class CompletableFutureExamples {
 
-    private final RestTemplate restTemplate = new RestTemplate();
     private final ExecutorService executor = Executors.newFixedThreadPool(10);
 
     public void demonstrateBasicOperations() {
@@ -816,6 +828,10 @@ public class CompletableFutureExamples {
         private String email;
     }
 
+    public void shutdown() {
+        executor.shutdown();
+    }
+
     public static class ValidationException extends RuntimeException {
         public ValidationException(String message) {
             super(message);
@@ -826,7 +842,7 @@ public class CompletableFutureExamples {
 
 ### 🏭 Production CompletableFuture Example: API Aggregation Service
 
-> Caveat: in the `fetch*` methods below, `.orTimeout(...)` is chained *after* `.exceptionally(...)`, so a timeout bypasses the fallback and fails the whole aggregation. Put `.orTimeout()` first and `.exceptionally()` last if the default value should also cover the timeout case.
+> Order matters in the `fetch*` methods below: `.orTimeout()` comes before `.exceptionally()`, so the fallback also covers a timeout. The other way round, a timeout would bypass the fallback and fail the whole aggregation. Note that `orTimeout` only completes the future; the underlying call keeps its thread until it returns, so set timeouts on the HTTP clients too.
 
 ```java
 @Service
@@ -836,14 +852,14 @@ public class DataAggregationService {
     private final OrderServiceClient orderServiceClient;
     private final InventoryServiceClient inventoryServiceClient;
     private final PaymentServiceClient paymentServiceClient;
-    private final ExecutorService executor;
+    private final Executor executor;
     private final Logger logger = LoggerFactory.getLogger(DataAggregationService.class);
 
     public DataAggregationService(UserServiceClient userServiceClient,
                                 OrderServiceClient orderServiceClient,
                                 InventoryServiceClient inventoryServiceClient,
                                 PaymentServiceClient paymentServiceClient,
-                                @Qualifier("taskExecutor") ExecutorService executor) {
+                                @Qualifier("taskExecutor") Executor executor) {
         this.userServiceClient = userServiceClient;
         this.orderServiceClient = orderServiceClient;
         this.inventoryServiceClient = inventoryServiceClient;
@@ -894,31 +910,31 @@ public class DataAggregationService {
     private CompletableFuture<UserProfile> fetchUserProfile(String userId) {
         return CompletableFuture
             .supplyAsync(() -> userServiceClient.getUserProfile(userId), executor)
+            .orTimeout(5, TimeUnit.SECONDS)
             .exceptionally(throwable -> {
                 logger.warn("Failed to fetch user profile for {}: {}", userId, throwable.getMessage());
                 return UserProfile.defaultProfile(userId);
-            })
-            .orTimeout(5, TimeUnit.SECONDS);
+            });
     }
 
     private CompletableFuture<List<Order>> fetchRecentOrders(String userId) {
         return CompletableFuture
             .supplyAsync(() -> orderServiceClient.getRecentOrders(userId, 10), executor)
+            .orTimeout(3, TimeUnit.SECONDS)
             .exceptionally(throwable -> {
                 logger.warn("Failed to fetch recent orders for {}: {}", userId, throwable.getMessage());
                 return Collections.emptyList();
-            })
-            .orTimeout(3, TimeUnit.SECONDS);
+            });
     }
 
     private CompletableFuture<PaymentInfo> fetchPaymentInfo(String userId) {
         return CompletableFuture
             .supplyAsync(() -> paymentServiceClient.getPaymentInfo(userId), executor)
+            .orTimeout(4, TimeUnit.SECONDS)
             .exceptionally(throwable -> {
                 logger.warn("Failed to fetch payment info for {}: {}", userId, throwable.getMessage());
                 return PaymentInfo.defaultInfo();
-            })
-            .orTimeout(4, TimeUnit.SECONDS);
+            });
     }
 
     private CompletableFuture<List<String>> fetchRecommendations(String userId) {
@@ -933,11 +949,11 @@ public class DataAggregationService {
                     throw new RuntimeException(e);
                 }
             }, executor)
+            .orTimeout(6, TimeUnit.SECONDS)
             .exceptionally(throwable -> {
                 logger.warn("Failed to fetch recommendations for {}: {}", userId, throwable.getMessage());
                 return Collections.emptyList();
-            })
-            .orTimeout(6, TimeUnit.SECONDS);
+            });
     }
 
     private CompletableFuture<UserDashboardData> enhanceDashboardData(
@@ -946,21 +962,19 @@ public class DataAggregationService {
             PaymentInfo paymentInfo,
             List<String> recommendations) {
 
-        return CompletableFuture.supplyAsync(() -> {
-            // Calculate additional metrics
-            BigDecimal totalSpent = orders.stream()
-                .map(Order::getTotalAmount)
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
-
-            int loyaltyPoints = calculateLoyaltyPoints(orders);
-            String membershipTier = determineMembershipTier(totalSpent, orders.size());
-
-            // Get inventory status for recommended products
-            CompletableFuture<Map<String, Boolean>> inventoryStatusFuture =
-                fetchInventoryStatus(recommendations);
-
-            try {
-                Map<String, Boolean> inventoryStatus = inventoryStatusFuture.get(2, TimeUnit.SECONDS);
+        // Compose instead of calling get(): blocking a pool thread on work queued in the same
+        // pool can deadlock it under load
+        return fetchInventoryStatus(recommendations)
+            .orTimeout(2, TimeUnit.SECONDS)
+            .exceptionally(throwable -> {
+                logger.warn("Failed to fetch inventory status, proceeding without it", throwable);
+                return Collections.emptyMap();
+            })
+            .thenApplyAsync(inventoryStatus -> {
+                // Calculate additional metrics
+                BigDecimal totalSpent = orders.stream()
+                    .map(Order::getTotalAmount)
+                    .reduce(BigDecimal.ZERO, BigDecimal::add);
 
                 return UserDashboardData.builder()
                     .userProfile(profile)
@@ -969,26 +983,11 @@ public class DataAggregationService {
                     .recommendations(recommendations)
                     .inventoryStatus(inventoryStatus)
                     .totalSpent(totalSpent)
-                    .loyaltyPoints(loyaltyPoints)
-                    .membershipTier(membershipTier)
+                    .loyaltyPoints(calculateLoyaltyPoints(orders))
+                    .membershipTier(determineMembershipTier(totalSpent, orders.size()))
                     .lastUpdated(Instant.now())
                     .build();
-
-            } catch (Exception e) {
-                logger.warn("Failed to fetch inventory status, proceeding without it", e);
-                return UserDashboardData.builder()
-                    .userProfile(profile)
-                    .recentOrders(orders)
-                    .paymentInfo(paymentInfo)
-                    .recommendations(recommendations)
-                    .inventoryStatus(Collections.emptyMap())
-                    .totalSpent(totalSpent)
-                    .loyaltyPoints(loyaltyPoints)
-                    .membershipTier(membershipTier)
-                    .lastUpdated(Instant.now())
-                    .build();
-            }
-        }, executor);
+            }, executor);
     }
 
     private CompletableFuture<Map<String, Boolean>> fetchInventoryStatus(List<String> productIds) {
@@ -996,21 +995,14 @@ public class DataAggregationService {
             .map(productId -> CompletableFuture
                 .supplyAsync(() -> Pair.of(productId,
                     inventoryServiceClient.isInStock(productId)), executor)
-                .exceptionally(throwable -> Pair.of(productId, false))
-                .orTimeout(1, TimeUnit.SECONDS))
+                .orTimeout(1, TimeUnit.SECONDS)
+                .exceptionally(throwable -> Pair.of(productId, false)))
             .collect(Collectors.toList());
 
         return CompletableFuture
             .allOf(statusFutures.toArray(new CompletableFuture[0]))
             .thenApply(ignored -> statusFutures.stream()
-                .map(future -> {
-                    try {
-                        return future.get();
-                    } catch (Exception e) {
-                        return null;
-                    }
-                })
-                .filter(Objects::nonNull)
+                .map(CompletableFuture::join) // Already complete; every failure mapped to false
                 .collect(Collectors.toMap(Pair::getKey, Pair::getValue)));
     }
 
@@ -1140,8 +1132,6 @@ graph TD
 
 ### 🔄 Producer-Consumer Pattern
 
-> Caveat: `start()` below launches the producer and consumers *before* `running.set(true)`, so any loop that checks `running` first can exit immediately. Set the flag before starting the threads.
-
 ```java
 @Component
 public class ProducerConsumerExample {
@@ -1153,9 +1143,9 @@ public class ProducerConsumerExample {
 
     @PostConstruct
     public void start() {
+        running.set(true); // Before the threads start, or their loops could exit immediately
         startProducer();
         startConsumers(3);
-        running.set(true);
     }
 
     private void startProducer() {
@@ -1177,7 +1167,8 @@ public class ProducerConsumerExample {
             int itemId = 1;
             while (running.get()) {
                 try {
-                    WorkItem item = new WorkItem(itemId++, "Data-" + itemId);
+                    WorkItem item = new WorkItem(itemId, "Data-" + itemId);
+                    itemId++;
                     workQueue.put(item); // Blocks if queue is full
                     Thread.sleep(100); // Simulate production time
                 } catch (InterruptedException e) {
@@ -1227,15 +1218,14 @@ public class ProducerConsumerExample {
             producer.interrupt();
         }
 
-        consumers.forEach(Thread::interrupt);
-
-        // Wait for threads to finish
+        // Let the consumers drain the queue; interrupt only those still busy after the timeout
         try {
             if (producer != null) {
                 producer.join(5000);
             }
             for (Thread consumer : consumers) {
                 consumer.join(5000);
+                consumer.interrupt();
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -1390,10 +1380,11 @@ public class ThreadPoolOptimizer {
             // For CPU-bound tasks: core pool size = number of CPU cores
             return cpuCores;
         } else if (workload.getType() == WorkloadType.IO_INTENSIVE) {
-            // For I/O-bound tasks: core pool size = CPU cores * (1 + wait time / compute time)
+            // For I/O-bound tasks: core pool size =
+            // CPU cores * target utilization * (1 + wait time / compute time)
             double utilization = workload.getTargetCpuUtilization();
             double waitComputeRatio = workload.getWaitTime() / workload.getComputeTime();
-            return (int) (cpuCores * utilization * (1 + waitComputeRatio));
+            return Math.max(1, (int) (cpuCores * utilization * (1 + waitComputeRatio)));
         } else {
             // Mixed workload: conservative approach
             return Math.max(2, cpuCores / 2);
@@ -1403,8 +1394,8 @@ public class ThreadPoolOptimizer {
     private int calculateMaxPoolSize(WorkloadCharacteristics workload) {
         int corePoolSize = calculateCorePoolSize(workload);
 
-        // Max pool size should be larger than core pool size to handle spikes
-        return Math.min(workload.getMaxConcurrency(), corePoolSize * 3);
+        // Allow headroom for spikes, but never go below core size: the constructor rejects max < core
+        return Math.max(corePoolSize, Math.min(workload.getMaxConcurrency(), corePoolSize * 3));
     }
 
     private long calculateKeepAliveTime(WorkloadCharacteristics workload) {
@@ -1419,11 +1410,11 @@ public class ThreadPoolOptimizer {
         switch (workload.getQueueType()) {
             case BOUNDED:
                 return new LinkedBlockingQueue<>(workload.getQueueCapacity());
-            case UNBOUNDED:
+            case UNBOUNDED: // The queue never fills, so the pool never grows beyond corePoolSize
                 return new LinkedBlockingQueue<>();
             case SYNCHRONOUS:
                 return new SynchronousQueue<>();
-            case PRIORITY:
+            case PRIORITY: // Unbounded; use execute() with Comparable tasks, submit() wraps them
                 return new PriorityBlockingQueue<>(workload.getQueueCapacity());
             default:
                 return new LinkedBlockingQueue<>(1000);
@@ -1455,28 +1446,28 @@ public class ThreadPoolOptimizer {
     }
 
     private void registerMetrics(String poolName, ThreadPoolExecutor executor) {
-        Gauge.builder("thread.pool.active")
+        Gauge.builder("thread.pool.active", executor, ThreadPoolExecutor::getActiveCount)
             .tag("pool", poolName)
             .description("Active thread count")
-            .register(meterRegistry, executor, ThreadPoolExecutor::getActiveCount);
+            .register(meterRegistry);
 
-        Gauge.builder("thread.pool.size")
+        Gauge.builder("thread.pool.size", executor, ThreadPoolExecutor::getPoolSize)
             .tag("pool", poolName)
             .description("Current thread pool size")
-            .register(meterRegistry, executor, ThreadPoolExecutor::getPoolSize);
+            .register(meterRegistry);
 
-        Gauge.builder("thread.pool.queue.size")
+        Gauge.builder("thread.pool.queue.size", executor, e -> e.getQueue().size())
             .tag("pool", poolName)
             .description("Thread pool queue size")
-            .register(meterRegistry, executor, e -> e.getQueue().size());
+            .register(meterRegistry);
     }
 
     private void handleUncaughtException(Thread thread, Throwable throwable) {
         logger.error("Uncaught exception in thread {}: {}",
             thread.getName(), throwable.getMessage(), throwable);
 
-        meterRegistry.counter("thread.uncaught.exceptions",
-            "thread", thread.getName()).increment();
+        // No thread-name tag: every replacement thread would create a new time series
+        meterRegistry.counter("thread.uncaught.exceptions").increment();
     }
 
     @Data
@@ -1490,42 +1481,30 @@ public class ThreadPoolOptimizer {
         private double waitTime;
         private double computeTime;
         private boolean allowCoreThreadTimeout;
+    }
 
-        public enum WorkloadType {
-            CPU_INTENSIVE, IO_INTENSIVE, MIXED, BURSTY
-        }
+    public enum WorkloadType {
+        CPU_INTENSIVE, IO_INTENSIVE, MIXED, BURSTY
+    }
 
-        public enum QueueType {
-            BOUNDED, UNBOUNDED, SYNCHRONOUS, PRIORITY
-        }
+    public enum QueueType {
+        BOUNDED, UNBOUNDED, SYNCHRONOUS, PRIORITY
     }
 }
 ```
 
 ### 📈 Monitoring and Observability
 
-> Caveat: Micrometer's `Counter.increment()` takes a `double`, not `Tags` — the `increment(Tags.of(...))` calls below do not compile. Resolve a tagged counter at the call site instead: `meterRegistry.counter("task.completions", "task", taskName, "result", "success").increment()`.
+Tags belong to the meter, not to the increment: `Counter.increment()` only accepts a `double`, so look up the tagged counter at the call site. Micrometer returns the same meter for the same name and tags.
 
 ```java
 @Component
 public class ThreadingMetricsCollector {
 
     private final MeterRegistry meterRegistry;
-    private final Timer taskExecutionTimer;
-    private final Counter taskCompletionCounter;
-    private final Counter taskFailureCounter;
 
     public ThreadingMetricsCollector(MeterRegistry meterRegistry) {
         this.meterRegistry = meterRegistry;
-        this.taskExecutionTimer = Timer.builder("task.execution.time")
-            .description("Task execution time")
-            .register(meterRegistry);
-        this.taskCompletionCounter = Counter.builder("task.completions")
-            .description("Task completions")
-            .register(meterRegistry);
-        this.taskFailureCounter = Counter.builder("task.failures")
-            .description("Task failures")
-            .register(meterRegistry);
     }
 
     public <T> Callable<T> instrumentCallable(String taskName, Callable<T> callable) {
@@ -1533,15 +1512,13 @@ public class ThreadingMetricsCollector {
             Timer.Sample sample = Timer.start(meterRegistry);
             try {
                 T result = callable.call();
-                taskCompletionCounter.increment(Tags.of("task", taskName, "result", "success"));
+                recordCompletion(taskName);
                 return result;
             } catch (Exception e) {
-                taskFailureCounter.increment(Tags.of("task", taskName, "error", e.getClass().getSimpleName()));
+                recordFailure(taskName, e);
                 throw e;
             } finally {
-                sample.stop(Timer.builder("task.execution.time")
-                    .tag("task", taskName)
-                    .register(meterRegistry));
+                recordDuration(sample, taskName);
             }
         };
     }
@@ -1551,34 +1528,31 @@ public class ThreadingMetricsCollector {
             Timer.Sample sample = Timer.start(meterRegistry);
             try {
                 runnable.run();
-                taskCompletionCounter.increment(Tags.of("task", taskName, "result", "success"));
+                recordCompletion(taskName);
             } catch (Exception e) {
-                taskFailureCounter.increment(Tags.of("task", taskName, "error", e.getClass().getSimpleName()));
+                recordFailure(taskName, e);
                 throw e;
             } finally {
-                sample.stop(Timer.builder("task.execution.time")
-                    .tag("task", taskName)
-                    .register(meterRegistry));
+                recordDuration(sample, taskName);
             }
         };
     }
 
-    @EventListener
-    @Async
-    public void handleThreadPoolMetrics(ThreadPoolMetricsEvent event) {
-        meterRegistry.gauge("thread.pool.utilization",
-            Tags.of("pool", event.getPoolName()),
-            event.getUtilization());
+    private void recordCompletion(String taskName) {
+        meterRegistry.counter("task.completions", "task", taskName).increment();
     }
 
-    @Data
-    @AllArgsConstructor
-    public static class ThreadPoolMetricsEvent {
-        private String poolName;
-        private double utilization;
-        private int activeThreads;
-        private int totalThreads;
-        private int queueSize;
+    private void recordFailure(String taskName, Exception e) {
+        meterRegistry.counter("task.failures",
+            "task", taskName,
+            "error", e.getClass().getSimpleName()).increment();
+    }
+
+    private void recordDuration(Timer.Sample sample, String taskName) {
+        sample.stop(Timer.builder("task.execution.time")
+            .description("Task execution time")
+            .tag("task", taskName)
+            .register(meterRegistry));
     }
 }
 ```
