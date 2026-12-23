@@ -317,7 +317,7 @@ Q3 每次都要重讀 30 天的 `user_id` 來算精確的不重複數。HyperLog
 
 ```sql
 -- 每日建一列 sketch（Trino / Athena engine v3）
--- 重建某一天時先刪後寫（或 INSERT OVERWRITE 該分區），不可只追加
+-- 重建某一天時先刪後寫（Spark 可用 INSERT OVERWRITE 該分區），不可只追加
 DELETE FROM gold.daily_user_hll WHERE dt = '2026-11-23';
 INSERT INTO gold.daily_user_hll
 SELECT dt, country, CAST(approx_set(user_id) AS varbinary) AS hll
@@ -392,7 +392,7 @@ Star schema 與寬表的取捨見 Part 4 第五節；從效率角度補一句：
 
 ZSTD 比 Snappy 省多少取決於資料，要用自己的資料量測。以「省 20%」作為試算假設：每天 80 GB 變 64 GB，長尾的 $7,480 掃描費也同比例下降約 $1,500，儲存費也少 20%。
 
-編碼比 codec 更依賴資料排列。字典編碼把低基數字串換成整數代碼；RLE（run-length encoding）把連續相同值壓成「值 × 次數」；delta 編碼適合遞增的時間戳。**排序會同時提升 RLE 的效果**：依國家排序後，`country` 欄變成一長串連續相同值。另外兩個常見的浪費：把時間戳與數字存成字串：未壓縮時比 int64 大兩三倍，查詢時又常要轉型，轉型一旦套在欄位上就讓 min/max 跳過失效。
+編碼比 codec 更依賴資料排列。字典編碼把低基數字串換成整數代碼；RLE（run-length encoding）把連續相同值壓成「值 × 次數」；delta 編碼適合遞增的時間戳。**排序會同時提升 RLE 的效果**：依國家排序後，`country` 欄變成一長串連續相同值。另一個常見的浪費是把時間戳與數字存成字串：未壓縮時比 int64 大兩三倍，查詢時又常要轉型，轉型一旦套在欄位上就讓 min/max 跳過失效。
 
 ### 6.2 儲存分層、保留與降採樣
 

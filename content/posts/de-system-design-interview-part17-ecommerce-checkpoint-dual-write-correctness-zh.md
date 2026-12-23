@@ -337,8 +337,8 @@ state size (peak)         ≈ 180 M × 100 B      ≈ 18 GB  → RocksDB state s
 
 ```
  lateness distribution (assumed, mobile-heavy traffic)
- ≤ 10 s     ████████████████████████████████████ 95.0%
- ≤ 1 min    ███████████████████████████████████▉ 99.0%
+ ≤ 10 s     ██████████████████████████████████▎ 95.0%
+ ≤ 1 min    ███████████████████████████████████▋ 99.0%
  ≤ 1 h      ████████████████████████████████████ 99.9%
  ≤ 3 days   ████████████████████████████████████ 99.99%  (offline apps)
 ```
@@ -418,7 +418,7 @@ GROUP BY 1;
 | Kafka B 的筆數略多於 S3，差異集中在某幾個時段 | Spark 在寫完 B、寫 commit log 前 crash，batch 重跑 | Driver 重啟時間、`commits/` 缺漏的 batchId |
 | 重建 checkpoint 後，Silver 少了一段資料 | Delta 的 `txnVersion` 從 0 重新開始，被誤判為已寫過 | 表的交易紀錄中 `txnAppId` 的最大版本 |
 | Executor OOM，發生在流量尖峰 | 去重 state 在記憶體 state store 中成長 | State 運算子的 `numRowsTotal`、`memoryUsedBytes` |
-| `numRowsDroppedByWatermark` 持續大於 0 | 晚到事件超過 watermark，視窗聚合把它丟了 | 晚到分佈；決定拉長 watermark 或交給批次重建 |
+| `numRowsDroppedByWatermark` 持續大於 0 | 晚到事件超過 watermark，去重或視窗聚合把它丟了 | 晚到分佈；決定拉長 watermark 或交給批次重建 |
 | 某天的淨 GMV 為負數 | 依退款日歸屬，且當天退款大於購買（例如促銷後） | 指標定義；確認不是退款重複計算 |
 | 重跑回補後 GMV 變成兩倍 | 回補用累加而不是覆寫 | 回補 job 的寫入模式 |
 

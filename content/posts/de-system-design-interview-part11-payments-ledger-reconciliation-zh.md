@@ -97,6 +97,7 @@ Parquet/day        = 60 GB / 6 (assumed)     ≈ 10 GB
 ```
 entry_id        string     -- 全域唯一，(txn_id, entry_seq) 也唯一
 txn_id          string     -- 交易識別；一筆交易的所有分錄共用
+entry_seq       int        -- 同一筆交易內的分錄序號，從 1 開始
 idempotency_key string     -- 上游呼叫端提供，防止同一請求被記兩次
 account_id      string     -- 商戶帳、手續費帳、待清算帳 ...
 direction       string     -- DEBIT / CREDIT
@@ -281,7 +282,7 @@ external_ref    string     -- 收單銀行的參考號，對帳用
 面試官在這類題目中常用的追問，以及回答時應該帶到的重點。
 
 **「同一筆交易被記了兩次怎麼辦？」**
-分三層防線。來源端以 `idempotency_key` 防止同一請求重複入帳；同步層以 `entry_id` 去重，CDC 重送不會產生重複資料列；檢查層驗證 `(txn_id, entry_seq)` 唯一。若三層都沒擋住，對帳會出現 `MISSING_EXTERNAL`（我們多記了一筆），這也是對帳存在的意義。
+分三層防線。來源端以 `idempotency_key` 防止同一請求重複入帳；同步層以 `entry_id` 去重，CDC 重送不會產生重複資料列；檢查層驗證 `(txn_id, entry_seq)` 唯一。若三層都沒擋住，對帳會出現 `DUPLICATE`（兩筆帶同一個 `external_ref`）或 `MISSING_EXTERNAL`（多記的那筆在銀行檔案裡找不到對應），這也是對帳存在的意義。
 
 **「多幣別怎麼處理？」**
 每筆分錄保留原幣別金額。換算成報表幣別時，同時記錄使用的匯率、匯率來源與時間，換算結果另存欄位。對帳一律用原幣別比對；用換算後的金額比對會把匯率差異誤判成交易差異。

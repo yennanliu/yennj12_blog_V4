@@ -244,7 +244,7 @@ DE 需要處理的地方：
 | Redis | 非同步 | `WAIT` 可等副本確認，但故障轉移仍可能遺失 |
 | ClickHouse ReplicatedMergeTree | 非同步 | `insert_quorum` |
 | Spanner / CockroachDB | 共識協定（同步多數決） | 副本位置決定延遲 |
-| S3 跨區域複寫（CRR） | 非同步，多數物件在 15 分鐘內完成 | Replication Time Control 承諾 99.99% 物件在 15 分鐘內 |
+| S3 跨區域複寫（CRR） | 非同步，多數物件在 15 分鐘內完成 | Replication Time Control 承諾 99.9% 物件在 15 分鐘內 |
 
 ---
 

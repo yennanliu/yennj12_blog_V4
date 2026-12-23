@@ -385,7 +385,7 @@ ClickHouse hot 30d: 12 nodes × $1.0/h × 730 h ≈ $8.8K
 S3: Iceberg 1 year (137 TB, Standard→IA) + raw 90d      ≈  $2.5K
 Athena: ~200 TB scanned × $5/TB                         ≈  $1.0K
 Postgres (alerts, incidents, config) + enrichment cache ≈  $2.5K
-KMS: 2,000 keys × $1                                    ≈  $2.0K
+KMS: 2,000 keys × $1 (upper bound: a key per tenant)    ≈  $2.0K
 cross-AZ traffic, monitoring, misc                      ≈  $3.0K
 ──────────────────────────────────────────────────────────────────
 total                                                   ≈ $34.7K / month
