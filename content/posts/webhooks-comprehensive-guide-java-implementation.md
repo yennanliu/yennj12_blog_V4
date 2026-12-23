@@ -6,12 +6,12 @@ description: "Webhooks vs polling vs HTTP calls, then a production Spring Boot r
 categories: ["all", "engineering", "architecture"]
 tags: ["Java", "Spring Boot", "API Integration", "GitHub", "Shopify", "HTTP", "REST API", "Integration"]
 authors: ["yen"]
-readTime: "32 min"
+readTime: "20 min"
 ---
 
 ## 🎯 Introduction
 
-Webhooks are HTTP callbacks that enable real-time, event-driven communication between applications. Instead of continuously polling for updates, webhooks allow systems to push data immediately when events occur. This comprehensive guide explores webhook architecture, compares different integration approaches, and provides production-ready Java implementations with real-world examples from Stripe, Shopify, and GitHub.
+Webhooks are HTTP callbacks that enable real-time, event-driven communication between applications. Instead of continuously polling for updates, webhooks allow systems to push data immediately when events occur. This comprehensive guide explores webhook architecture, compares different integration approaches, and builds a Spring Boot receiver for Stripe, Shopify and GitHub that verifies signatures, ignores duplicates and retries failures.
 
 Webhooks have become essential for modern distributed systems, enabling efficient, scalable, and responsive integrations that power everything from payment processing to CI/CD pipelines and e-commerce automation.
 
@@ -31,11 +31,13 @@ sequenceDiagram
     E->>E: Event occurs
     E->>W: HTTP POST with event data
     W->>W: Validate signature
-    W->>A: Process event
-    A->>D: Update data
+    W->>D: Store event (unique provider + event ID)
     W->>E: Return 200 OK
 
-    Note over E,D: Real-time notification completed
+    A->>D: Pick up stored event
+    A->>D: Update data, mark event processed
+
+    Note over E,D: Slow or failing work never delays the 200
 ```
 
 Webhooks are user-defined HTTP callbacks triggered by specific events in external systems. When an event occurs, the source application makes an HTTP POST request to a configured URL endpoint with event details.
@@ -49,14 +51,15 @@ graph TD
     C --> D[Your Webhook Endpoint]
 
     D --> E[Signature Validation]
-    E --> F[Event Processing]
-    F --> G[Business Logic]
+    E --> F[Store Event<br/>skip duplicates]
+    F --> G[Background Worker<br/>Business Logic]
 
     G --> H[Database Updates]
     G --> I[External API Calls]
     G --> J[Queue Messages]
+    G -->|on error| K[Error Handling]
 
-    K[Error Handling] --> L[Retry Logic]
+    K --> L[Retry Logic]
     K --> M[Dead Letter Queue]
     K --> N[Monitoring/Alerts]
 
@@ -121,36 +124,34 @@ public class PollingService {
 
     private final RestTemplate restTemplate;
     private final ScheduledExecutorService scheduler;
+    private Instant lastCheck = Instant.now(); // only used by the polling thread
 
     public PollingService(RestTemplate restTemplate) {
         this.restTemplate = restTemplate;
-        this.scheduler = Executors.newScheduledThreadPool(5);
+        this.scheduler = Executors.newSingleThreadScheduledExecutor();
     }
 
     // Inefficient polling approach
     @PostConstruct
     public void startPolling() {
-        scheduler.scheduleAtFixedRate(() -> {
-            try {
-                // Poll every 30 seconds
-                checkForUpdates();
-            } catch (Exception e) {
-                log.error("Polling failed", e);
-            }
-        }, 0, 30, TimeUnit.SECONDS);
+        // Poll every 30 seconds, whether or not anything changed
+        scheduler.scheduleAtFixedRate(this::checkForUpdates, 0, 30, TimeUnit.SECONDS);
     }
 
     private void checkForUpdates() {
+        Instant startedAt = Instant.now();
         try {
             ResponseEntity<PaymentUpdate[]> response = restTemplate.getForEntity(
-                "https://api.example.com/payments/updates?since=" + getLastCheckTime(),
-                PaymentUpdate[].class
+                "https://api.example.com/payments/updates?since={since}",
+                PaymentUpdate[].class,
+                lastCheck
             );
 
             if (response.getStatusCode().is2xxSuccessful() && response.getBody() != null) {
                 Arrays.stream(response.getBody())
                     .forEach(this::processUpdate);
             }
+            lastCheck = startedAt; // advance only on success, so a failed poll loses nothing
 
         } catch (Exception e) {
             log.error("Failed to poll for updates", e);
@@ -160,10 +161,6 @@ public class PollingService {
     private void processUpdate(PaymentUpdate update) {
         log.info("Processing polled update: {}", update.getId());
         // Process update...
-    }
-
-    private String getLastCheckTime() {
-        return Instant.now().minus(Duration.ofSeconds(30)).toString();
     }
 
     public static class PaymentUpdate {
@@ -186,57 +183,7 @@ public class PollingService {
 
 #### Webhook Implementation (Efficient)
 
-```java
-@RestController
-@RequestMapping("/webhooks")
-@Slf4j
-public class WebhookController {
-
-    private final PaymentService paymentService;
-    private final WebhookValidator webhookValidator;
-
-    public WebhookController(PaymentService paymentService, WebhookValidator webhookValidator) {
-        this.paymentService = paymentService;
-        this.webhookValidator = webhookValidator;
-    }
-
-    // Efficient webhook approach - immediate processing
-    @PostMapping("/payments")
-    public ResponseEntity<Void> handlePaymentWebhook(
-            @RequestBody String payload,
-            @RequestHeader("X-Signature") String signature,
-            @RequestHeader(value = "X-Event-Type", required = false) String eventType) {
-
-        try {
-            // Validate webhook signature
-            if (!webhookValidator.validateSignature(payload, signature)) {
-                log.warn("Invalid webhook signature received");
-                return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
-            }
-
-            // Parse and process immediately
-            PaymentWebhookEvent event = parseWebhookEvent(payload);
-            paymentService.processPaymentUpdate(event);
-
-            log.info("Successfully processed webhook event: {}", event.getId());
-            return ResponseEntity.ok().build();
-
-        } catch (Exception e) {
-            log.error("Failed to process webhook", e);
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
-        }
-    }
-
-    private PaymentWebhookEvent parseWebhookEvent(String payload) {
-        try {
-            ObjectMapper mapper = new ObjectMapper();
-            return mapper.readValue(payload, PaymentWebhookEvent.class);
-        } catch (Exception e) {
-            throw new IllegalArgumentException("Invalid webhook payload", e);
-        }
-    }
-}
-```
+With a webhook there is no schedule and no "since" cursor: the provider calls you when something happens. In exchange you take on three jobs that polling does not have, namely proving that the caller is genuine, coping with the same event arriving twice, and answering quickly. The rest of this post builds a receiver that does all three.
 
 ## 🎯 When to Use Webhooks
 
@@ -275,9 +222,21 @@ public class WebhookController {
 4. **Environments with strict firewall restrictions**
 5. **When polling frequency is very low** (daily/weekly)
 
-## 🛠️ Production-Ready Java Implementation
+## 🛠️ Java Implementation
 
-### 1. Spring Boot Webhook Framework
+### 1. Design and Dependencies
+
+The three providers behave differently when a delivery fails, and the design has to work for all of them:
+
+| | Respond within | After a failure | Event ID |
+|---|---|---|---|
+| **Stripe** | quickly, before any complex logic | retries for up to three days in live mode | `id` in the body |
+| **GitHub** | 10 seconds | no automatic retry; you redeliver by hand or by API | `X-GitHub-Delivery` header |
+| **Shopify** | a few seconds | retries up to eight times over four hours | `X-Shopify-Webhook-Id` header |
+
+(From the [Stripe](https://docs.stripe.com/webhooks), [GitHub](https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries) and [Shopify](https://shopify.dev/docs/apps/build/webhooks/troubleshooting-webhooks) documentation, checked December 2026.)
+
+So the controller does only two things: verify the signature and store the event. The business logic runs afterwards in a worker that reads the stored events, and that worker owns the only retry loop. Once the event is stored, a bug in your order code no longer depends on the provider sending the event again, which GitHub would not do.
 
 **Maven Dependencies:**
 
@@ -290,34 +249,14 @@ public class WebhookController {
 
     <dependency>
         <groupId>org.springframework.boot</groupId>
-        <artifactId>spring-boot-starter-security</artifactId>
-    </dependency>
-
-    <dependency>
-        <groupId>org.springframework.boot</groupId>
-        <artifactId>spring-boot-starter-validation</artifactId>
-    </dependency>
-
-    <dependency>
-        <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-data-jpa</artifactId>
     </dependency>
 
+    <!-- @Getter, @Setter, @Slf4j in the examples -->
     <dependency>
-        <groupId>com.fasterxml.jackson.core</groupId>
-        <artifactId>jackson-databind</artifactId>
-    </dependency>
-
-    <!-- For webhook signature validation -->
-    <dependency>
-        <groupId>commons-codec</groupId>
-        <artifactId>commons-codec</artifactId>
-    </dependency>
-
-    <!-- For retry mechanisms -->
-    <dependency>
-        <groupId>org.springframework.retry</groupId>
-        <artifactId>spring-retry</artifactId>
+        <groupId>org.projectlombok</groupId>
+        <artifactId>lombok</artifactId>
+        <optional>true</optional>
     </dependency>
 
     <!-- For monitoring -->
@@ -333,1481 +272,548 @@ public class WebhookController {
 </dependencies>
 ```
 
+Add your database driver as well. If the application already uses Spring Security, its defaults reject these requests: permit `/api/webhooks/**` and exempt it from CSRF protection, since the signature is what authenticates the caller.
+
 ### 2. Webhook Security and Validation
 
 > **Two practical notes before the code:**
-> - **Sign over the exact raw bytes.** The provider computes the HMAC over the request body exactly as sent. Binding `@RequestBody String payload` works only if nothing upstream re-parses or re-serialises the JSON (a filter, a logging wrapper, a gateway that pretty-prints). Any change in whitespace or key order breaks verification. If in doubt, read the raw body as `byte[]` and verify before deserialising.
+> - **Sign over the exact raw bytes.** The provider computes the HMAC over the request body exactly as sent. Any change in whitespace, key order or character encoding breaks verification, so the code below takes the body as `byte[]` and verifies it before parsing any JSON.
 > - **Prefer the provider's SDK where one exists.** For Stripe, `com.stripe.net.Webhook.constructEvent(payload, sigHeader, endpointSecret)` handles header parsing, multiple `v1` signatures and the timestamp tolerance for you. The hand-rolled validator below shows what that call does.
 
 **Signature Validation Service:**
 
 ```java
-@Service
-@Slf4j
+@Component
 public class WebhookValidator {
 
-    private final Map<String, WebhookConfig> webhookConfigs;
+    private static final long STRIPE_TOLERANCE_SECONDS = 300;
 
-    public WebhookValidator() {
-        this.webhookConfigs = new HashMap<>();
-        initializeWebhookConfigs();
+    private final String stripeSecret;
+    private final String githubSecret;
+    private final String shopifySecret;
+
+    // No defaults: the application must not start with a missing secret
+    public WebhookValidator(@Value("${webhook.stripe.secret}") String stripeSecret,
+                            @Value("${webhook.github.secret}") String githubSecret,
+                            @Value("${webhook.shopify.secret}") String shopifySecret) {
+        this.stripeSecret = stripeSecret;
+        this.githubSecret = githubSecret;
+        this.shopifySecret = shopifySecret;
     }
 
-    private void initializeWebhookConfigs() {
-        // Stripe configuration
-        webhookConfigs.put("stripe", new WebhookConfig(
-            "stripe_webhook_secret",
-            "sha256",
-            "Stripe-Signature",
-            "v1"
-        ));
-
-        // GitHub configuration
-        webhookConfigs.put("github", new WebhookConfig(
-            "github_webhook_secret",
-            "sha256",
-            "X-Hub-Signature-256",  // legacy X-Hub-Signature (SHA-1) is kept only for compatibility
-            null
-        ));
-
-        // Shopify configuration
-        webhookConfigs.put("shopify", new WebhookConfig(
-            "shopify_webhook_secret",
-            "sha256",
-            "X-Shopify-Hmac-Sha256",
-            null
-        ));
-    }
-
-    public boolean validateStripeSignature(String payload, String signatureHeader) {
-        try {
-            WebhookConfig config = webhookConfigs.get("stripe");
-            String secret = getSecretFromConfig(config.getSecretKey());
-
-            // Stripe signature format: t=timestamp,v1=signature
-            Map<String, String> signatureParts = parseStripeSignature(signatureHeader);
-            String timestamp = signatureParts.get("t");
-            String signature = signatureParts.get("v1");
-
-            if (timestamp == null || signature == null) {
-                log.warn("Invalid Stripe signature format");
-                return false;
-            }
-
-            // Check timestamp (prevent replay attacks)
-            long webhookTime = Long.parseLong(timestamp);
-            long currentTime = System.currentTimeMillis() / 1000;
-            if (Math.abs(currentTime - webhookTime) > 300) { // 5 minute tolerance
-                log.warn("Stripe webhook timestamp too old: {}", webhookTime);
-                return false;
-            }
-
-            // Validate signature
-            String expectedSignature = computeHmacSha256(timestamp + "." + payload, secret);
-            return MessageDigest.isEqual(signature.getBytes(), expectedSignature.getBytes());
-
-        } catch (Exception e) {
-            log.error("Stripe signature validation failed", e);
+    // Header: t=<unix seconds>,v1=<hex>[,v1=<hex>...]; signed content: "<t>.<body>"
+    public boolean validateStripeSignature(byte[] payload, String signatureHeader) {
+        String timestamp = null;
+        List<String> signatures = new ArrayList<>(); // two v1 entries while a secret is being rolled
+        for (String element : signatureHeader.split(",")) {
+            String[] pair = element.trim().split("=", 2);
+            if (pair.length != 2) continue;
+            if (pair[0].equals("t")) timestamp = pair[1];
+            if (pair[0].equals("v1")) signatures.add(pair[1]);
+        }
+        if (timestamp == null || !timestamp.matches("\\d{1,12}")) {
             return false;
         }
-    }
 
-    public boolean validateGitHubSignature(String payload, String signatureHeader) {
-        try {
-            WebhookConfig config = webhookConfigs.get("github");
-            String secret = getSecretFromConfig(config.getSecretKey());
-
-            // GitHub signature format (X-Hub-Signature-256): sha256=<hex signature>
-            // GitHub recommends this header over the legacy SHA-1 X-Hub-Signature.
-            if (!signatureHeader.startsWith("sha256=")) {
-                return false;
-            }
-
-            String signature = signatureHeader.substring(7);
-            String expectedSignature = computeHmacSha256(payload, secret);
-
-            return MessageDigest.isEqual(signature.getBytes(), expectedSignature.getBytes());
-
-        } catch (Exception e) {
-            log.error("GitHub signature validation failed", e);
+        // Reject old deliveries, so a captured request cannot be replayed later
+        long age = Instant.now().getEpochSecond() - Long.parseLong(timestamp);
+        if (Math.abs(age) > STRIPE_TOLERANCE_SECONDS) {
             return false;
         }
+
+        byte[] prefix = (timestamp + ".").getBytes(StandardCharsets.UTF_8);
+        String expected = HexFormat.of().formatHex(hmacSha256(stripeSecret, prefix, payload));
+        return signatures.stream().anyMatch(signature -> constantTimeEquals(expected, signature));
     }
 
-    public boolean validateShopifySignature(String payload, String signatureHeader) {
+    // Header X-Hub-Signature-256: sha256=<hex> (the SHA-1 X-Hub-Signature is legacy)
+    public boolean validateGitHubSignature(byte[] payload, String signatureHeader) {
+        String expected = "sha256=" + HexFormat.of().formatHex(hmacSha256(githubSecret, payload));
+        return constantTimeEquals(expected, signatureHeader);
+    }
+
+    // Header X-Shopify-Hmac-Sha256: <base64>
+    public boolean validateShopifySignature(byte[] payload, String signatureHeader) {
+        String expected = Base64.getEncoder().encodeToString(hmacSha256(shopifySecret, payload));
+        return constantTimeEquals(expected, signatureHeader);
+    }
+
+    // equals() returns at the first different character, and that timing leaks information
+    private static boolean constantTimeEquals(String expected, String actual) {
+        return MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8),
+                                     actual.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static byte[] hmacSha256(String secret, byte[]... parts) {
         try {
-            WebhookConfig config = webhookConfigs.get("shopify");
-            String secret = getSecretFromConfig(config.getSecretKey());
-
-            String expectedSignature = computeHmacSha256Base64(payload, secret);
-            return MessageDigest.isEqual(signatureHeader.getBytes(), expectedSignature.getBytes());
-
-        } catch (Exception e) {
-            log.error("Shopify signature validation failed", e);
-            return false;
-        }
-    }
-
-    private Map<String, String> parseStripeSignature(String signatureHeader) {
-        Map<String, String> result = new HashMap<>();
-        String[] elements = signatureHeader.split(",");
-
-        for (String element : elements) {
-            String[] keyValue = element.split("=", 2);
-            if (keyValue.length == 2) {
-                result.put(keyValue[0], keyValue[1]);
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            for (byte[] part : parts) {
+                mac.update(part);
             }
+            return mac.doFinal();
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("HmacSHA256 is not available", e);
         }
-
-        return result;
-    }
-
-    private String computeHmacSha256(String data, String secret) throws Exception {
-        Mac sha256Hmac = Mac.getInstance("HmacSHA256");
-        SecretKeySpec secretKey = new SecretKeySpec(secret.getBytes("UTF-8"), "HmacSHA256");
-        sha256Hmac.init(secretKey);
-        byte[] hash = sha256Hmac.doFinal(data.getBytes("UTF-8"));
-        return Hex.encodeHexString(hash);
-    }
-
-    private String computeHmacSha1(String data, String secret) throws Exception {
-        Mac sha1Hmac = Mac.getInstance("HmacSHA1");
-        SecretKeySpec secretKey = new SecretKeySpec(secret.getBytes("UTF-8"), "HmacSHA1");
-        sha1Hmac.init(secretKey);
-        byte[] hash = sha1Hmac.doFinal(data.getBytes("UTF-8"));
-        return Hex.encodeHexString(hash);
-    }
-
-    private String computeHmacSha256Base64(String data, String secret) throws Exception {
-        Mac sha256Hmac = Mac.getInstance("HmacSHA256");
-        SecretKeySpec secretKey = new SecretKeySpec(secret.getBytes("UTF-8"), "HmacSHA256");
-        sha256Hmac.init(secretKey);
-        byte[] hash = sha256Hmac.doFinal(data.getBytes("UTF-8"));
-        return Base64.getEncoder().encodeToString(hash);
-    }
-
-    private String getSecretFromConfig(String configKey) {
-        // In production, load from secure configuration
-        return System.getenv(configKey.toUpperCase().replace("_", "_"));
-    }
-
-    // Configuration class
-    private static class WebhookConfig {
-        private final String secretKey;
-        private final String algorithm;
-        private final String headerName;
-        private final String version;
-
-        public WebhookConfig(String secretKey, String algorithm, String headerName, String version) {
-            this.secretKey = secretKey;
-            this.algorithm = algorithm;
-            this.headerName = headerName;
-            this.version = version;
-        }
-
-        // Getters
-        public String getSecretKey() { return secretKey; }
-        public String getAlgorithm() { return algorithm; }
-        public String getHeaderName() { return headerName; }
-        public String getVersion() { return version; }
     }
 }
 ```
 
-### 3. Comprehensive Webhook Controller
+The secrets come from configuration, never from the source code:
+
+```yaml
+# application.yml
+webhook:
+  stripe:
+    secret: ${STRIPE_WEBHOOK_SECRET}   # whsec_..., one per endpoint
+  github:
+    secret: ${GITHUB_WEBHOOK_SECRET}
+  shopify:
+    secret: ${SHOPIFY_WEBHOOK_SECRET}
+```
+
+### 3. Storing Events Exactly Once
+
+Every delivery becomes one row. The unique constraint is what makes duplicates harmless: two copies of the same event can arrive at the same moment on two servers, and only one insert succeeds. Checking first and inserting afterwards would let both through.
+
+```java
+@Entity
+@Table(name = "webhook_events",
+       uniqueConstraints = @UniqueConstraint(columnNames = {"provider", "event_id"}))
+@Getter
+@Setter
+@NoArgsConstructor
+public class WebhookEvent {
+
+    public enum Status { PENDING, PROCESSED, FAILED }
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @Column(nullable = false)
+    private String provider;
+
+    @Column(name = "event_id", nullable = false)
+    private String eventId;
+
+    @Column(nullable = false)
+    private String eventType;
+
+    @Column(nullable = false, columnDefinition = "TEXT") // MEDIUMTEXT on MySQL
+    private String payload;
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false)
+    private Status status = Status.PENDING;
+
+    private int attempts;
+
+    @Column(nullable = false)
+    private Instant nextAttemptAt = Instant.now();
+
+    private String lastError;
+
+    public WebhookEvent(String provider, String eventId, String eventType, String payload) {
+        this.provider = provider;
+        this.eventId = eventId;
+        this.eventType = eventType;
+        this.payload = payload;
+    }
+}
+```
+
+```java
+public interface WebhookEventRepository extends JpaRepository<WebhookEvent, Long> {
+
+    boolean existsByProviderAndEventId(String provider, String eventId);
+
+    long countByStatus(WebhookEvent.Status status);
+
+    @Query("""
+        select e.id from WebhookEvent e
+        where e.status = 'PENDING' and e.nextAttemptAt <= :now
+        order by e.nextAttemptAt
+        """)
+    List<Long> findDueIds(@Param("now") Instant now, Pageable limit);
+
+    // Locks the row for the current transaction. -2 is Hibernate's SKIP LOCKED:
+    // if another worker holds the row, this returns empty instead of waiting.
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @QueryHints(@QueryHint(name = "jakarta.persistence.lock.timeout", value = "-2"))
+    @Query("select e from WebhookEvent e where e.id = :id and e.status = 'PENDING'")
+    Optional<WebhookEvent> lockPending(@Param("id") Long id);
+}
+```
+
+The controller then has one short method per provider. They differ only in where the signature, the event ID and the event type are found:
 
 ```java
 @RestController
 @RequestMapping("/api/webhooks")
-@Validated
 @Slf4j
 public class WebhookController {
 
-    private final WebhookValidator webhookValidator;
-    private final WebhookEventProcessor eventProcessor;
-    private final WebhookAuditService auditService;
+    private final WebhookValidator validator;
+    private final WebhookEventRepository repository;
+    private final ObjectMapper objectMapper;
     private final MeterRegistry meterRegistry;
 
-    public WebhookController(WebhookValidator webhookValidator,
-                            WebhookEventProcessor eventProcessor,
-                            WebhookAuditService auditService,
-                            MeterRegistry meterRegistry) {
-        this.webhookValidator = webhookValidator;
-        this.eventProcessor = eventProcessor;
-        this.auditService = auditService;
+    public WebhookController(WebhookValidator validator, WebhookEventRepository repository,
+                             ObjectMapper objectMapper, MeterRegistry meterRegistry) {
+        this.validator = validator;
+        this.repository = repository;
+        this.objectMapper = objectMapper;
         this.meterRegistry = meterRegistry;
     }
 
-    // Stripe Payment Webhooks
-    @PostMapping("/stripe/payments")
-    public ResponseEntity<Void> handleStripeWebhook(
-            @RequestBody String payload,
-            @RequestHeader("Stripe-Signature") String signature,
-            HttpServletRequest request) {
-
-        Timer.Sample sample = Timer.start(meterRegistry);
-        String webhookId = generateWebhookId();
-
-        try {
-            // Log incoming webhook
-            log.info("Received Stripe webhook: {}", webhookId);
-            auditService.logIncomingWebhook("stripe", webhookId, payload, request.getRemoteAddr());
-
-            // Validate signature
-            if (!webhookValidator.validateStripeSignature(payload, signature)) {
-                meterRegistry.counter("webhook.validation.failed", "provider", "stripe").increment();
-                auditService.logValidationFailure(webhookId, "Invalid signature");
-                return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
-            }
-
-            // Parse event
-            StripeWebhookEvent event = parseStripeEvent(payload);
-
-            // Process based on event type
-            switch (event.getType()) {
-                case "payment_intent.succeeded":
-                    eventProcessor.processPaymentSuccess(event);
-                    break;
-                case "payment_intent.payment_failed":
-                    eventProcessor.processPaymentFailure(event);
-                    break;
-                case "customer.subscription.created":
-                    eventProcessor.processSubscriptionCreated(event);
-                    break;
-                case "customer.subscription.updated":
-                    eventProcessor.processSubscriptionUpdated(event);
-                    break;
-                case "invoice.payment_succeeded":
-                    eventProcessor.processInvoicePaymentSuccess(event);
-                    break;
-                default:
-                    log.info("Unhandled Stripe event type: {}", event.getType());
-                    meterRegistry.counter("webhook.events.unhandled", "provider", "stripe", "type", event.getType()).increment();
-            }
-
-            meterRegistry.counter("webhook.events.processed", "provider", "stripe", "type", event.getType()).increment();
-            auditService.logSuccessfulProcessing(webhookId);
-
-            return ResponseEntity.ok().build();
-
-        } catch (Exception e) {
-            log.error("Failed to process Stripe webhook: {}", webhookId, e);
-            meterRegistry.counter("webhook.processing.failed", "provider", "stripe").increment();
-            auditService.logProcessingFailure(webhookId, e.getMessage());
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
-
-        } finally {
-            sample.stop(Timer.builder("webhook.processing.duration")
-                .tag("provider", "stripe")
-                .register(meterRegistry));
+    @PostMapping("/stripe")
+    public ResponseEntity<Void> stripe(@RequestBody byte[] payload,
+                                       @RequestHeader("Stripe-Signature") String signature) throws IOException {
+        if (!validator.validateStripeSignature(payload, signature)) {
+            return rejected("stripe");
         }
+        JsonNode event = objectMapper.readTree(payload);
+        return store("stripe", event.path("id").asText(), event.path("type").asText(), payload);
     }
 
-    // GitHub Repository Webhooks
-    @PostMapping("/github/repository")
-    public ResponseEntity<Void> handleGitHubWebhook(
-            @RequestBody String payload,
-            @RequestHeader("X-Hub-Signature-256") String signature,
-            @RequestHeader("X-GitHub-Event") String eventType,
-            @RequestHeader(value = "X-GitHub-Delivery", required = false) String deliveryId,
-            HttpServletRequest request) {
-
-        Timer.Sample sample = Timer.start(meterRegistry);
-        String webhookId = deliveryId != null ? deliveryId : generateWebhookId();
-
-        try {
-            log.info("Received GitHub webhook: {} ({})", webhookId, eventType);
-            auditService.logIncomingWebhook("github", webhookId, payload, request.getRemoteAddr());
-
-            // Validate signature
-            if (!webhookValidator.validateGitHubSignature(payload, signature)) {
-                meterRegistry.counter("webhook.validation.failed", "provider", "github").increment();
-                return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
-            }
-
-            // Parse event
-            GitHubWebhookEvent event = parseGitHubEvent(payload, eventType);
-
-            // Process based on event type
-            switch (eventType) {
-                case "push":
-                    eventProcessor.processGitHubPush(event);
-                    break;
-                case "pull_request":
-                    eventProcessor.processGitHubPullRequest(event);
-                    break;
-                case "issues":
-                    eventProcessor.processGitHubIssue(event);
-                    break;
-                case "release":
-                    eventProcessor.processGitHubRelease(event);
-                    break;
-                case "workflow_run":
-                    eventProcessor.processGitHubWorkflowRun(event);
-                    break;
-                default:
-                    log.info("Unhandled GitHub event type: {}", eventType);
-                    meterRegistry.counter("webhook.events.unhandled", "provider", "github", "type", eventType).increment();
-            }
-
-            meterRegistry.counter("webhook.events.processed", "provider", "github", "type", eventType).increment();
-            return ResponseEntity.ok().build();
-
-        } catch (Exception e) {
-            log.error("Failed to process GitHub webhook: {}", webhookId, e);
-            meterRegistry.counter("webhook.processing.failed", "provider", "github").increment();
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
-
-        } finally {
-            sample.stop(Timer.builder("webhook.processing.duration")
-                .tag("provider", "github")
-                .register(meterRegistry));
+    @PostMapping("/github")
+    public ResponseEntity<Void> github(@RequestBody byte[] payload,
+                                       @RequestHeader("X-Hub-Signature-256") String signature,
+                                       @RequestHeader("X-GitHub-Event") String eventType,
+                                       @RequestHeader("X-GitHub-Delivery") String deliveryId) {
+        if (!validator.validateGitHubSignature(payload, signature)) {
+            return rejected("github");
         }
+        return store("github", deliveryId, eventType, payload);
     }
 
-    // Shopify E-commerce Webhooks
-    @PostMapping("/shopify/orders")
-    public ResponseEntity<Void> handleShopifyWebhook(
-            @RequestBody String payload,
-            @RequestHeader("X-Shopify-Hmac-Sha256") String signature,
-            @RequestHeader("X-Shopify-Topic") String topic,
-            @RequestHeader("X-Shopify-Shop-Domain") String shopDomain,
-            HttpServletRequest request) {
-
-        Timer.Sample sample = Timer.start(meterRegistry);
-        String webhookId = generateWebhookId();
-
-        try {
-            log.info("Received Shopify webhook: {} ({}) from {}", webhookId, topic, shopDomain);
-            auditService.logIncomingWebhook("shopify", webhookId, payload, request.getRemoteAddr());
-
-            // Validate signature
-            if (!webhookValidator.validateShopifySignature(payload, signature)) {
-                meterRegistry.counter("webhook.validation.failed", "provider", "shopify").increment();
-                return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
-            }
-
-            // Parse event
-            ShopifyWebhookEvent event = parseShopifyEvent(payload, topic, shopDomain);
-
-            // Process based on topic
-            switch (topic) {
-                case "orders/create":
-                    eventProcessor.processShopifyOrderCreate(event);
-                    break;
-                case "orders/updated":
-                    eventProcessor.processShopifyOrderUpdate(event);
-                    break;
-                case "orders/paid":
-                    eventProcessor.processShopifyOrderPaid(event);
-                    break;
-                case "orders/cancelled":
-                    eventProcessor.processShopifyOrderCancelled(event);
-                    break;
-                case "customers/create":
-                    eventProcessor.processShopifyCustomerCreate(event);
-                    break;
-                case "products/create":
-                    eventProcessor.processShopifyProductCreate(event);
-                    break;
-                case "products/update":
-                    eventProcessor.processShopifyProductUpdate(event);
-                    break;
-                default:
-                    log.info("Unhandled Shopify event topic: {}", topic);
-                    meterRegistry.counter("webhook.events.unhandled", "provider", "shopify", "topic", topic).increment();
-            }
-
-            meterRegistry.counter("webhook.events.processed", "provider", "shopify", "topic", topic).increment();
-            return ResponseEntity.ok().build();
-
-        } catch (Exception e) {
-            log.error("Failed to process Shopify webhook: {}", webhookId, e);
-            meterRegistry.counter("webhook.processing.failed", "provider", "shopify").increment();
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
-
-        } finally {
-            sample.stop(Timer.builder("webhook.processing.duration")
-                .tag("provider", "shopify")
-                .register(meterRegistry));
+    @PostMapping("/shopify")
+    public ResponseEntity<Void> shopify(@RequestBody byte[] payload,
+                                        @RequestHeader("X-Shopify-Hmac-Sha256") String signature,
+                                        @RequestHeader("X-Shopify-Topic") String topic,
+                                        @RequestHeader("X-Shopify-Webhook-Id") String webhookId) {
+        if (!validator.validateShopifySignature(payload, signature)) {
+            return rejected("shopify");
         }
+        return store("shopify", webhookId, topic, payload);
     }
 
-    // Generic webhook endpoint for testing
-    @PostMapping("/generic")
-    public ResponseEntity<Map<String, Object>> handleGenericWebhook(
-            @RequestBody(required = false) String payload,
-            HttpServletRequest request,
-            HttpServletResponse response) {
-
-        String webhookId = generateWebhookId();
-        Map<String, Object> responseData = new HashMap<>();
-
+    private ResponseEntity<Void> store(String provider, String eventId, String eventType, byte[] payload) {
         try {
-            log.info("Received generic webhook: {}", webhookId);
-
-            // Collect headers
-            Map<String, String> headers = new HashMap<>();
-            Enumeration<String> headerNames = request.getHeaderNames();
-            while (headerNames.hasMoreElements()) {
-                String headerName = headerNames.nextElement();
-                headers.put(headerName, request.getHeader(headerName));
+            repository.save(new WebhookEvent(provider, eventId, eventType,
+                                             new String(payload, StandardCharsets.UTF_8)));
+            count(provider, "accepted");
+        } catch (DataIntegrityViolationException e) {
+            if (!repository.existsByProviderAndEventId(provider, eventId)) {
+                throw e; // some other constraint: answer 500 so the provider keeps the event
             }
-
-            // Collect request info
-            Map<String, Object> requestInfo = new HashMap<>();
-            requestInfo.put("method", request.getMethod());
-            requestInfo.put("contentType", request.getContentType());
-            requestInfo.put("contentLength", request.getContentLength());
-            requestInfo.put("remoteAddr", request.getRemoteAddr());
-            requestInfo.put("userAgent", request.getHeader("User-Agent"));
-
-            responseData.put("webhookId", webhookId);
-            responseData.put("timestamp", Instant.now().toString());
-            responseData.put("headers", headers);
-            responseData.put("request", requestInfo);
-            responseData.put("payloadLength", payload != null ? payload.length() : 0);
-
-            if (payload != null && !payload.isEmpty()) {
-                try {
-                    // Try to parse as JSON
-                    ObjectMapper mapper = new ObjectMapper();
-                    Object parsedPayload = mapper.readValue(payload, Object.class);
-                    responseData.put("payload", parsedPayload);
-                } catch (Exception e) {
-                    responseData.put("payload", payload);
-                }
-            }
-
-            auditService.logIncomingWebhook("generic", webhookId, payload, request.getRemoteAddr());
-            meterRegistry.counter("webhook.events.processed", "provider", "generic").increment();
-
-            return ResponseEntity.ok(responseData);
-
-        } catch (Exception e) {
-            log.error("Failed to process generic webhook: {}", webhookId, e);
-            responseData.put("error", e.getMessage());
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(responseData);
+            count(provider, "duplicate"); // already stored, so 200 is the right answer
         }
+        return ResponseEntity.ok().build();
     }
 
-    // Utility methods
-    private String generateWebhookId() {
-        return "wh_" + System.currentTimeMillis() + "_" + UUID.randomUUID().toString().substring(0, 8);
+    private ResponseEntity<Void> rejected(String provider) {
+        log.warn("Rejected {} webhook: invalid signature", provider);
+        count(provider, "invalid_signature");
+        return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
     }
 
-    private StripeWebhookEvent parseStripeEvent(String payload) throws Exception {
-        ObjectMapper mapper = new ObjectMapper();
-        return mapper.readValue(payload, StripeWebhookEvent.class);
-    }
-
-    private GitHubWebhookEvent parseGitHubEvent(String payload, String eventType) throws Exception {
-        ObjectMapper mapper = new ObjectMapper();
-        GitHubWebhookEvent event = mapper.readValue(payload, GitHubWebhookEvent.class);
-        event.setEventType(eventType);
-        return event;
-    }
-
-    private ShopifyWebhookEvent parseShopifyEvent(String payload, String topic, String shopDomain) throws Exception {
-        ObjectMapper mapper = new ObjectMapper();
-        ShopifyWebhookEvent event = mapper.readValue(payload, ShopifyWebhookEvent.class);
-        event.setTopic(topic);
-        event.setShopDomain(shopDomain);
-        return event;
+    private void count(String provider, String outcome) {
+        meterRegistry.counter("webhook.received", "provider", provider, "outcome", outcome).increment();
     }
 }
 ```
 
-Note on the `parse*Event` helpers above: a default `new ObjectMapper()` has `FAIL_ON_UNKNOWN_PROPERTIES=true` and expects camelCase, so a real Stripe/GitHub/Shopify payload (`pending_webhooks`, `api_version`, `full_name` — including this post's own test JSON later) fails to deserialise. Configure `PropertyNamingStrategies.SNAKE_CASE` and disable `FAIL_ON_UNKNOWN_PROPERTIES`, or use each provider's SDK types.
+Any other exception, such as an unreachable database, becomes a 500. That is deliberate: a 200 for an event you did not store loses it.
 
-### 4. Event Processing Service
+### 4. Processing with a Single Retry Path
 
-Three caveats on the processor below. (1) `extractPaymentIntent` casts `event.getData().getObject()` to `PaymentIntent`, but that field is declared `Object` in the DTO, so Jackson materialises it as a `LinkedHashMap` and the cast throws `ClassCastException` on every event — use the Stripe SDK (`Webhook.constructEvent(...)` and `event.getDataObjectDeserializer()`), or type `data.object` as a `JsonNode`/polymorphic type. (2) `@Retryable` already retries three times, and the `catch` block *also* calls `retryService.scheduleRetry(...)` before rethrowing, so one failure is retried by Spring Retry and re-queued by the retry service; because the method is `@Async`, the controller's try/catch never sees any of it. Pick one retry path. (3) `WebhookRetryService` is referenced but never defined in this post.
+The worker picks up due events and hands each one to the processor. A failure is recorded with an exponentially growing delay, and after the last attempt the event is parked as `FAILED`, which is your dead letter queue. There is no `@Retryable` and no `@Async` on top of this. Stacking retry mechanisms multiplies the attempts, and an exception thrown inside an `@Async` method never reaches the caller.
+
+```java
+@Component // needs @EnableScheduling on a configuration class
+@Slf4j
+public class WebhookWorker {
+
+    private final WebhookEventRepository repository;
+    private final WebhookProcessor processor;
+
+    public WebhookWorker(WebhookEventRepository repository, WebhookProcessor processor) {
+        this.repository = repository;
+        this.processor = processor;
+    }
+
+    @Scheduled(fixedDelayString = "${webhook.worker.delay-ms:1000}")
+    public void processDueEvents() {
+        for (Long id : repository.findDueIds(Instant.now(), PageRequest.of(0, 50))) {
+            try {
+                processor.process(id);
+            } catch (Exception e) {
+                log.error("Processing webhook event {} failed", id, e);
+                processor.recordFailure(id, e);
+            }
+        }
+    }
+}
+```
 
 ```java
 @Service
-@Slf4j
-public class WebhookEventProcessor {
+public class WebhookProcessor {
 
+    private static final int MAX_ATTEMPTS = 8;
+
+    private final WebhookEventRepository repository;
+    private final ObjectMapper objectMapper;
     private final PaymentService paymentService;
     private final OrderService orderService;
-    private final CustomerService customerService;
-    private final ProductService productService;
-    private final NotificationService notificationService;
-    private final WebhookRetryService retryService;
+    private final DeploymentService deploymentService;
 
-    public WebhookEventProcessor(PaymentService paymentService,
-                               OrderService orderService,
-                               CustomerService customerService,
-                               ProductService productService,
-                               NotificationService notificationService,
-                               WebhookRetryService retryService) {
+    public WebhookProcessor(WebhookEventRepository repository, ObjectMapper objectMapper,
+                            PaymentService paymentService, OrderService orderService,
+                            DeploymentService deploymentService) {
+        this.repository = repository;
+        this.objectMapper = objectMapper;
         this.paymentService = paymentService;
         this.orderService = orderService;
-        this.customerService = customerService;
-        this.productService = productService;
-        this.notificationService = notificationService;
-        this.retryService = retryService;
+        this.deploymentService = deploymentService;
     }
 
-    // Stripe Event Processors
-    @Async
-    @Retryable(value = {Exception.class}, maxAttempts = 3, backoff = @Backoff(delay = 1000))
-    public void processPaymentSuccess(StripeWebhookEvent event) {
-        try {
-            log.info("Processing payment success: {}", event.getId());
+    // One transaction: the business changes and the PROCESSED status commit together,
+    // or roll back together. Checked exceptions must roll back too.
+    @Transactional(rollbackFor = Exception.class)
+    public void process(Long id) throws IOException {
+        WebhookEvent event = repository.lockPending(id).orElse(null);
+        if (event == null) {
+            return; // another instance is working on it, or it is already done
+        }
 
-            PaymentIntent paymentIntent = extractPaymentIntent(event);
+        JsonNode payload = objectMapper.readTree(event.getPayload());
+        switch (event.getProvider()) {
+            case "stripe" -> handleStripe(event.getEventType(), payload);
+            case "github" -> handleGitHub(event.getEventType(), payload);
+            case "shopify" -> handleShopify(event.getEventType(), payload);
+            default -> throw new IllegalStateException("Unknown provider " + event.getProvider());
+        }
+        event.setStatus(WebhookEvent.Status.PROCESSED);
+    }
 
-            // Update payment status in database
-            paymentService.markPaymentAsSucceeded(paymentIntent.getId(), paymentIntent.getAmount());
-
-            // Send confirmation email
-            String customerEmail = paymentIntent.getCustomerEmail();
-            if (customerEmail != null) {
-                notificationService.sendPaymentSuccessEmail(customerEmail, paymentIntent);
+    @Transactional
+    public void recordFailure(Long id, Exception error) {
+        repository.lockPending(id).ifPresent(event -> {
+            int attempts = event.getAttempts() + 1;
+            event.setAttempts(attempts);
+            event.setLastError(error.getClass().getSimpleName());
+            if (attempts >= MAX_ATTEMPTS) {
+                event.setStatus(WebhookEvent.Status.FAILED);
+            } else {
+                // 30 s, 1 min, 2 min, 4 min, ...
+                event.setNextAttemptAt(Instant.now().plusSeconds(30L << (attempts - 1)));
             }
+        });
+    }
 
-            // Update order status if applicable
-            String orderId = paymentIntent.getMetadata().get("order_id");
-            if (orderId != null) {
-                orderService.markOrderAsPaid(orderId);
+    private void handleStripe(String type, JsonNode event) {
+        JsonNode intent = event.path("data").path("object");
+        String orderId = intent.path("metadata").path("order_id").asText(null);
+        switch (type) {
+            case "payment_intent.succeeded" -> {
+                paymentService.markPaymentAsSucceeded(
+                    intent.path("id").asText(), intent.path("amount_received").asLong());
+                if (orderId != null) {
+                    orderService.markOrderAsPaid(orderId);
+                }
             }
-
-            log.info("Successfully processed payment success: {}", event.getId());
-
-        } catch (Exception e) {
-            log.error("Failed to process payment success event: {}", event.getId(), e);
-            retryService.scheduleRetry("payment_success", event.getId(), event);
-            throw e;
+            case "payment_intent.payment_failed" -> paymentService.markPaymentAsFailed(
+                intent.path("id").asText(),
+                intent.path("last_payment_error").path("message").asText(null));
+            default -> { } // event types we do not use are simply marked as processed
         }
     }
 
-    @Async
-    @Retryable(value = {Exception.class}, maxAttempts = 3, backoff = @Backoff(delay = 1000))
-    public void processPaymentFailure(StripeWebhookEvent event) {
-        try {
-            log.info("Processing payment failure: {}", event.getId());
-
-            PaymentIntent paymentIntent = extractPaymentIntent(event);
-
-            // Update payment status
-            paymentService.markPaymentAsFailed(paymentIntent.getId(), paymentIntent.getLastPaymentError());
-
-            // Send failure notification
-            String customerEmail = paymentIntent.getCustomerEmail();
-            if (customerEmail != null) {
-                notificationService.sendPaymentFailureEmail(customerEmail, paymentIntent);
+    private void handleGitHub(String type, JsonNode event) {
+        String repo = event.path("repository").path("full_name").asText();
+        switch (type) {
+            case "push" -> {
+                boolean toMain = "refs/heads/main".equals(event.path("ref").asText());
+                if (toMain && !event.path("deleted").asBoolean()) {
+                    deploymentService.requestBuild(repo, event.path("after").asText());
+                }
             }
-
-            // Handle order implications
-            String orderId = paymentIntent.getMetadata().get("order_id");
-            if (orderId != null) {
-                orderService.handlePaymentFailure(orderId, paymentIntent.getLastPaymentError());
+            case "pull_request" -> {
+                boolean merged = event.path("pull_request").path("merged").asBoolean();
+                if ("closed".equals(event.path("action").asText()) && merged) {
+                    deploymentService.pullRequestMerged(repo, event.path("number").asInt());
+                }
             }
-
-            log.info("Successfully processed payment failure: {}", event.getId());
-
-        } catch (Exception e) {
-            log.error("Failed to process payment failure event: {}", event.getId(), e);
-            throw e;
+            default -> { }
         }
     }
 
-    @Async
-    public void processSubscriptionCreated(StripeWebhookEvent event) {
-        try {
-            log.info("Processing subscription created: {}", event.getId());
-
-            Subscription subscription = extractSubscription(event);
-
-            // Create subscription record
-            customerService.createSubscription(
-                subscription.getCustomer(),
-                subscription.getId(),
-                subscription.getPlan(),
-                subscription.getStatus()
-            );
-
-            // Send welcome email
-            String customerEmail = customerService.getCustomerEmail(subscription.getCustomer());
-            if (customerEmail != null) {
-                notificationService.sendSubscriptionWelcomeEmail(customerEmail, subscription);
-            }
-
-            log.info("Successfully processed subscription created: {}", event.getId());
-
-        } catch (Exception e) {
-            log.error("Failed to process subscription created event: {}", event.getId(), e);
-            throw e;
+    private void handleShopify(String topic, JsonNode order) {
+        switch (topic) {
+            case "orders/create" -> orderService.createShopifyOrder(order.path("id").asLong(), order);
+            case "orders/paid" -> orderService.markShopifyOrderAsPaid(order.path("id").asLong());
+            default -> { }
         }
-    }
-
-    // GitHub Event Processors
-    @Async
-    public void processGitHubPush(GitHubWebhookEvent event) {
-        try {
-            log.info("Processing GitHub push: {}", event.getRepository().getFullName());
-
-            String repository = event.getRepository().getFullName();
-            String branch = event.getRef().replace("refs/heads/", "");
-            List<Commit> commits = event.getCommits();
-
-            // Trigger CI/CD pipeline if push to main branch
-            if ("main".equals(branch) || "master".equals(branch)) {
-                triggerCICD(repository, branch, commits);
-            }
-
-            // Update deployment status
-            updateDeploymentTracking(repository, branch, commits);
-
-            // Send notifications to development team
-            notificationService.sendPushNotification(repository, branch, commits);
-
-            log.info("Successfully processed GitHub push for {}", repository);
-
-        } catch (Exception e) {
-            log.error("Failed to process GitHub push event", e);
-            throw e;
-        }
-    }
-
-    @Async
-    public void processGitHubPullRequest(GitHubWebhookEvent event) {
-        try {
-            log.info("Processing GitHub pull request: {}", event.getPullRequest().getNumber());
-
-            PullRequest pr = event.getPullRequest();
-            String action = event.getAction();
-
-            switch (action) {
-                case "opened":
-                    // Trigger automated testing
-                    triggerPRTests(pr);
-
-                    // Assign reviewers
-                    assignReviewers(pr);
-
-                    // Send notifications
-                    notificationService.sendPROpenedNotification(pr);
-                    break;
-
-                case "closed":
-                    if (pr.isMerged()) {
-                        // Handle merge
-                        handlePRMerge(pr);
-                    }
-                    break;
-
-                case "review_requested":
-                    notificationService.sendReviewRequestNotification(pr);
-                    break;
-            }
-
-            log.info("Successfully processed GitHub PR: {}", pr.getNumber());
-
-        } catch (Exception e) {
-            log.error("Failed to process GitHub pull request event", e);
-            throw e;
-        }
-    }
-
-    // Shopify Event Processors
-    @Async
-    public void processShopifyOrderCreate(ShopifyWebhookEvent event) {
-        try {
-            log.info("Processing Shopify order create: {}", event.getId());
-
-            ShopifyOrder order = extractShopifyOrder(event);
-
-            // Create order record
-            orderService.createShopifyOrder(order);
-
-            // Update inventory
-            updateInventoryForOrder(order);
-
-            // Send order confirmation
-            notificationService.sendOrderConfirmation(order.getCustomer().getEmail(), order);
-
-            // Trigger fulfillment process
-            triggerFulfillment(order);
-
-            log.info("Successfully processed Shopify order create: {}", order.getId());
-
-        } catch (Exception e) {
-            log.error("Failed to process Shopify order create event", e);
-            throw e;
-        }
-    }
-
-    @Async
-    public void processShopifyOrderPaid(ShopifyWebhookEvent event) {
-        try {
-            log.info("Processing Shopify order paid: {}", event.getId());
-
-            ShopifyOrder order = extractShopifyOrder(event);
-
-            // Update order payment status
-            orderService.markShopifyOrderAsPaid(order.getId());
-
-            // Send payment confirmation
-            notificationService.sendPaymentConfirmation(order.getCustomer().getEmail(), order);
-
-            // Trigger shipping process
-            triggerShipping(order);
-
-            log.info("Successfully processed Shopify order paid: {}", order.getId());
-
-        } catch (Exception e) {
-            log.error("Failed to process Shopify order paid event", e);
-            throw e;
-        }
-    }
-
-    // Utility methods
-    private PaymentIntent extractPaymentIntent(StripeWebhookEvent event) {
-        return (PaymentIntent) event.getData().getObject();
-    }
-
-    private Subscription extractSubscription(StripeWebhookEvent event) {
-        return (Subscription) event.getData().getObject();
-    }
-
-    private ShopifyOrder extractShopifyOrder(ShopifyWebhookEvent event) {
-        // Parse Shopify order from event data
-        return event.getOrder();
-    }
-
-    private void triggerCICD(String repository, String branch, List<Commit> commits) {
-        // Implementation would trigger CI/CD pipeline
-        log.info("Triggering CI/CD for {}/{} with {} commits", repository, branch, commits.size());
-    }
-
-    private void updateDeploymentTracking(String repository, String branch, List<Commit> commits) {
-        // Implementation would update deployment tracking
-        log.info("Updating deployment tracking for {}/{}", repository, branch);
-    }
-
-    private void triggerPRTests(PullRequest pr) {
-        // Implementation would trigger automated tests
-        log.info("Triggering tests for PR #{}", pr.getNumber());
-    }
-
-    private void assignReviewers(PullRequest pr) {
-        // Implementation would assign reviewers based on code changes
-        log.info("Assigning reviewers for PR #{}", pr.getNumber());
-    }
-
-    private void handlePRMerge(PullRequest pr) {
-        // Implementation would handle post-merge actions
-        log.info("Handling merge for PR #{}", pr.getNumber());
-    }
-
-    private void updateInventoryForOrder(ShopifyOrder order) {
-        // Implementation would update inventory levels
-        log.info("Updating inventory for order {}", order.getId());
-    }
-
-    private void triggerFulfillment(ShopifyOrder order) {
-        // Implementation would trigger fulfillment process
-        log.info("Triggering fulfillment for order {}", order.getId());
-    }
-
-    private void triggerShipping(ShopifyOrder order) {
-        // Implementation would trigger shipping process
-        log.info("Triggering shipping for order {}", order.getId());
     }
 }
 ```
 
-### 5. Event Models and DTOs
+`PaymentService`, `OrderService` and `DeploymentService` stand for your own code. Three rules apply to them:
 
-Caveat on the DTOs below: they are camelCase POJOs (`pendingWebhooks`, `previousAttributes`, `customerEmail`, `fullName`) but Stripe, GitHub and Shopify send snake_case (`pending_webhooks`, `api_version`, `full_name`) — see the `ObjectMapper` note above. Also, a Stripe `PaymentIntent` carries `receipt_email`, not `customer_email`; the customer's address lives on the `Customer` object.
+- **Database changes must join this transaction.** Then a crash halfway rolls back both the change and the `PROCESSED` status, and the next attempt starts clean.
+- **External calls cannot be rolled back.** If `requestBuild` calls a CI server or a mail provider directly, a later failure repeats the call. Write the request to a table in this transaction and send it from there, or pass the event ID as an idempotency key.
+- **Do not assume order.** Stripe [does not guarantee](https://docs.stripe.com/webhooks) that events arrive in the order they happened. `markPaymentAsFailed` must not overwrite a payment that already succeeded, and `markShopifyOrderAsPaid` must cope with an order it has not seen yet. For anything important, fetch the current object from the provider's API instead of trusting the snapshot.
 
-```java
-// Stripe Event Models
-public class StripeWebhookEvent {
-    private String id;
-    private String object;
-    private String type;
-    private boolean livemode;
-    private long created;
-    private EventData data;
-    private String pendingWebhooks;
-    private EventRequest request;
+### 5. Reading the Payload
 
-    // Constructors, getters, setters...
-    public StripeWebhookEvent() {}
-
-    public static class EventData {
-        private Object object;
-        private Object previousAttributes;
-
-        // Constructors, getters, setters...
-        public EventData() {}
-        public Object getObject() { return object; }
-        public void setObject(Object object) { this.object = object; }
-        public Object getPreviousAttributes() { return previousAttributes; }
-        public void setPreviousAttributes(Object previousAttributes) { this.previousAttributes = previousAttributes; }
-    }
-
-    public static class EventRequest {
-        private String id;
-        private String idempotencyKey;
-
-        // Constructors, getters, setters...
-        public EventRequest() {}
-        public String getId() { return id; }
-        public void setId(String id) { this.id = id; }
-        public String getIdempotencyKey() { return idempotencyKey; }
-        public void setIdempotencyKey(String idempotencyKey) { this.idempotencyKey = idempotencyKey; }
-    }
-
-    // Getters and setters
-    public String getId() { return id; }
-    public void setId(String id) { this.id = id; }
-    public String getObject() { return object; }
-    public void setObject(String object) { this.object = object; }
-    public String getType() { return type; }
-    public void setType(String type) { this.type = type; }
-    public boolean isLivemode() { return livemode; }
-    public void setLivemode(boolean livemode) { this.livemode = livemode; }
-    public long getCreated() { return created; }
-    public void setCreated(long created) { this.created = created; }
-    public EventData getData() { return data; }
-    public void setData(EventData data) { this.data = data; }
-    public String getPendingWebhooks() { return pendingWebhooks; }
-    public void setPendingWebhooks(String pendingWebhooks) { this.pendingWebhooks = pendingWebhooks; }
-    public EventRequest getRequest() { return request; }
-    public void setRequest(EventRequest request) { this.request = request; }
-}
-
-public class PaymentIntent {
-    private String id;
-    private String object;
-    private long amount;
-    private String currency;
-    private String status;
-    private String customerEmail;
-    private Map<String, String> metadata;
-    private PaymentError lastPaymentError;
-
-    // Constructors, getters, setters...
-    public PaymentIntent() {
-        this.metadata = new HashMap<>();
-    }
-
-    public static class PaymentError {
-        private String type;
-        private String code;
-        private String message;
-
-        // Constructors, getters, setters...
-        public PaymentError() {}
-        public String getType() { return type; }
-        public void setType(String type) { this.type = type; }
-        public String getCode() { return code; }
-        public void setCode(String code) { this.code = code; }
-        public String getMessage() { return message; }
-        public void setMessage(String message) { this.message = message; }
-    }
-
-    // Getters and setters
-    public String getId() { return id; }
-    public void setId(String id) { this.id = id; }
-    public String getObject() { return object; }
-    public void setObject(String object) { this.object = object; }
-    public long getAmount() { return amount; }
-    public void setAmount(long amount) { this.amount = amount; }
-    public String getCurrency() { return currency; }
-    public void setCurrency(String currency) { this.currency = currency; }
-    public String getStatus() { return status; }
-    public void setStatus(String status) { this.status = status; }
-    public String getCustomerEmail() { return customerEmail; }
-    public void setCustomerEmail(String customerEmail) { this.customerEmail = customerEmail; }
-    public Map<String, String> getMetadata() { return metadata; }
-    public void setMetadata(Map<String, String> metadata) { this.metadata = metadata; }
-    public PaymentError getLastPaymentError() { return lastPaymentError; }
-    public void setLastPaymentError(PaymentError lastPaymentError) { this.lastPaymentError = lastPaymentError; }
-}
-
-// GitHub Event Models
-public class GitHubWebhookEvent {
-    private String eventType;
-    private String action;
-    private Repository repository;
-    private String ref;
-    private List<Commit> commits;
-    private PullRequest pullRequest;
-
-    // Constructors, getters, setters...
-    public GitHubWebhookEvent() {
-        this.commits = new ArrayList<>();
-    }
-
-    public static class Repository {
-        private long id;
-        private String name;
-        private String fullName;
-        private String url;
-        private String defaultBranch;
-
-        // Constructors, getters, setters...
-        public Repository() {}
-        public long getId() { return id; }
-        public void setId(long id) { this.id = id; }
-        public String getName() { return name; }
-        public void setName(String name) { this.name = name; }
-        public String getFullName() { return fullName; }
-        public void setFullName(String fullName) { this.fullName = fullName; }
-        public String getUrl() { return url; }
-        public void setUrl(String url) { this.url = url; }
-        public String getDefaultBranch() { return defaultBranch; }
-        public void setDefaultBranch(String defaultBranch) { this.defaultBranch = defaultBranch; }
-    }
-
-    public static class Commit {
-        private String id;
-        private String message;
-        private String url;
-        private Author author;
-        private List<String> added;
-        private List<String> removed;
-        private List<String> modified;
-
-        // Constructors, getters, setters...
-        public Commit() {
-            this.added = new ArrayList<>();
-            this.removed = new ArrayList<>();
-            this.modified = new ArrayList<>();
-        }
-
-        public static class Author {
-            private String name;
-            private String email;
-            private String username;
-
-            // Constructors, getters, setters...
-            public Author() {}
-            public String getName() { return name; }
-            public void setName(String name) { this.name = name; }
-            public String getEmail() { return email; }
-            public void setEmail(String email) { this.email = email; }
-            public String getUsername() { return username; }
-            public void setUsername(String username) { this.username = username; }
-        }
-
-        // Getters and setters
-        public String getId() { return id; }
-        public void setId(String id) { this.id = id; }
-        public String getMessage() { return message; }
-        public void setMessage(String message) { this.message = message; }
-        public String getUrl() { return url; }
-        public void setUrl(String url) { this.url = url; }
-        public Author getAuthor() { return author; }
-        public void setAuthor(Author author) { this.author = author; }
-        public List<String> getAdded() { return added; }
-        public void setAdded(List<String> added) { this.added = added; }
-        public List<String> getRemoved() { return removed; }
-        public void setRemoved(List<String> removed) { this.removed = removed; }
-        public List<String> getModified() { return modified; }
-        public void setModified(List<String> modified) { this.modified = modified; }
-    }
-
-    public static class PullRequest {
-        private long number;
-        private String title;
-        private String body;
-        private String state;
-        private boolean merged;
-        private String url;
-        private User user;
-        private String head;
-        private String base;
-
-        public static class User {
-            private String login;
-            private String email;
-
-            // Constructors, getters, setters...
-            public User() {}
-            public String getLogin() { return login; }
-            public void setLogin(String login) { this.login = login; }
-            public String getEmail() { return email; }
-            public void setEmail(String email) { this.email = email; }
-        }
-
-        // Constructors, getters, setters...
-        public PullRequest() {}
-        public long getNumber() { return number; }
-        public void setNumber(long number) { this.number = number; }
-        public String getTitle() { return title; }
-        public void setTitle(String title) { this.title = title; }
-        public String getBody() { return body; }
-        public void setBody(String body) { this.body = body; }
-        public String getState() { return state; }
-        public void setState(String state) { this.state = state; }
-        public boolean isMerged() { return merged; }
-        public void setMerged(boolean merged) { this.merged = merged; }
-        public String getUrl() { return url; }
-        public void setUrl(String url) { this.url = url; }
-        public User getUser() { return user; }
-        public void setUser(User user) { this.user = user; }
-        public String getHead() { return head; }
-        public void setHead(String head) { this.head = head; }
-        public String getBase() { return base; }
-        public void setBase(String base) { this.base = base; }
-    }
-
-    // Getters and setters
-    public String getEventType() { return eventType; }
-    public void setEventType(String eventType) { this.eventType = eventType; }
-    public String getAction() { return action; }
-    public void setAction(String action) { this.action = action; }
-    public Repository getRepository() { return repository; }
-    public void setRepository(Repository repository) { this.repository = repository; }
-    public String getRef() { return ref; }
-    public void setRef(String ref) { this.ref = ref; }
-    public List<Commit> getCommits() { return commits; }
-    public void setCommits(List<Commit> commits) { this.commits = commits; }
-    public PullRequest getPullRequest() { return pullRequest; }
-    public void setPullRequest(PullRequest pullRequest) { this.pullRequest = pullRequest; }
-}
-
-// Shopify Event Models
-public class ShopifyWebhookEvent {
-    private String topic;
-    private String shopDomain;
-    private ShopifyOrder order;
-    private ShopifyCustomer customer;
-    private ShopifyProduct product;
-
-    // Constructors, getters, setters...
-    public ShopifyWebhookEvent() {}
-
-    public static class ShopifyOrder {
-        private long id;
-        private String name;
-        private String email;
-        private String financialStatus;
-        private String fulfillmentStatus;
-        private String totalPrice;
-        private String currency;
-        private ShopifyCustomer customer;
-        private List<LineItem> lineItems;
-
-        public static class LineItem {
-            private long id;
-            private long productId;
-            private String title;
-            private int quantity;
-            private String price;
-
-            // Constructors, getters, setters...
-            public LineItem() {}
-            public long getId() { return id; }
-            public void setId(long id) { this.id = id; }
-            public long getProductId() { return productId; }
-            public void setProductId(long productId) { this.productId = productId; }
-            public String getTitle() { return title; }
-            public void setTitle(String title) { this.title = title; }
-            public int getQuantity() { return quantity; }
-            public void setQuantity(int quantity) { this.quantity = quantity; }
-            public String getPrice() { return price; }
-            public void setPrice(String price) { this.price = price; }
-        }
-
-        // Constructors, getters, setters...
-        public ShopifyOrder() {
-            this.lineItems = new ArrayList<>();
-        }
-        public long getId() { return id; }
-        public void setId(long id) { this.id = id; }
-        public String getName() { return name; }
-        public void setName(String name) { this.name = name; }
-        public String getEmail() { return email; }
-        public void setEmail(String email) { this.email = email; }
-        public String getFinancialStatus() { return financialStatus; }
-        public void setFinancialStatus(String financialStatus) { this.financialStatus = financialStatus; }
-        public String getFulfillmentStatus() { return fulfillmentStatus; }
-        public void setFulfillmentStatus(String fulfillmentStatus) { this.fulfillmentStatus = fulfillmentStatus; }
-        public String getTotalPrice() { return totalPrice; }
-        public void setTotalPrice(String totalPrice) { this.totalPrice = totalPrice; }
-        public String getCurrency() { return currency; }
-        public void setCurrency(String currency) { this.currency = currency; }
-        public ShopifyCustomer getCustomer() { return customer; }
-        public void setCustomer(ShopifyCustomer customer) { this.customer = customer; }
-        public List<LineItem> getLineItems() { return lineItems; }
-        public void setLineItems(List<LineItem> lineItems) { this.lineItems = lineItems; }
-    }
-
-    public static class ShopifyCustomer {
-        private long id;
-        private String email;
-        private String firstName;
-        private String lastName;
-        private String phone;
-
-        // Constructors, getters, setters...
-        public ShopifyCustomer() {}
-        public long getId() { return id; }
-        public void setId(long id) { this.id = id; }
-        public String getEmail() { return email; }
-        public void setEmail(String email) { this.email = email; }
-        public String getFirstName() { return firstName; }
-        public void setFirstName(String firstName) { this.firstName = firstName; }
-        public String getLastName() { return lastName; }
-        public void setLastName(String lastName) { this.lastName = lastName; }
-        public String getPhone() { return phone; }
-        public void setPhone(String phone) { this.phone = phone; }
-    }
-
-    public static class ShopifyProduct {
-        private long id;
-        private String title;
-        private String handle;
-        private String productType;
-        private String vendor;
-
-        // Constructors, getters, setters...
-        public ShopifyProduct() {}
-        public long getId() { return id; }
-        public void setId(long id) { this.id = id; }
-        public String getTitle() { return title; }
-        public void setTitle(String title) { this.title = title; }
-        public String getHandle() { return handle; }
-        public void setHandle(String handle) { this.handle = handle; }
-        public String getProductType() { return productType; }
-        public void setProductType(String productType) { this.productType = productType; }
-        public String getVendor() { return vendor; }
-        public void setVendor(String vendor) { this.vendor = vendor; }
-    }
-
-    // Getters and setters
-    public String getTopic() { return topic; }
-    public void setTopic(String topic) { this.topic = topic; }
-    public String getShopDomain() { return shopDomain; }
-    public void setShopDomain(String shopDomain) { this.shopDomain = shopDomain; }
-    public ShopifyOrder getOrder() { return order; }
-    public void setOrder(ShopifyOrder order) { this.order = order; }
-    public ShopifyCustomer getCustomer() { return customer; }
-    public void setCustomer(ShopifyCustomer customer) { this.customer = customer; }
-    public ShopifyProduct getProduct() { return product; }
-    public void setProduct(ShopifyProduct product) { this.product = product; }
-    public String getId() { return order != null ? String.valueOf(order.getId()) : null; }
-}
-```
+The processor reads fields from a `JsonNode` instead of mapping the whole payload onto classes. Provider payloads are large, use snake_case (`full_name`, `amount_received`) and gain new fields without notice. A hand-written class read by a default `new ObjectMapper()` fails on the first field it does not know. If you prefer types, use the provider's SDK. With `stripe-java` that is `Webhook.constructEvent(...)` followed by `event.getDataObjectDeserializer().getObject()`; that `Optional` is empty when the event's API version differs from the one the SDK was built for, so handle that case.
 
 ## 📊 Monitoring and Observability
 
-### 1. Webhook Audit Service
+The `webhook_events` table already records what arrived, what failed and why, so no separate audit log is needed. Two numbers deserve an alert: events parked as `FAILED`, and a growing number of `PENDING` events, which means the worker is stuck or too slow.
 
 ```java
-@Service
-@Slf4j
-public class WebhookAuditService {
+@Configuration
+public class WebhookMetrics {
 
-    private final WebhookAuditRepository auditRepository;
-    private final MeterRegistry meterRegistry;
-
-    public WebhookAuditService(WebhookAuditRepository auditRepository, MeterRegistry meterRegistry) {
-        this.auditRepository = auditRepository;
-        this.meterRegistry = meterRegistry;
-    }
-
-    @Async
-    public void logIncomingWebhook(String provider, String webhookId, String payload, String remoteAddr) {
-        try {
-            WebhookAuditLog auditLog = new WebhookAuditLog();
-            auditLog.setWebhookId(webhookId);
-            auditLog.setProvider(provider);
-            auditLog.setPayload(truncatePayload(payload));
-            auditLog.setRemoteAddr(remoteAddr);
-            auditLog.setStatus(WebhookStatus.RECEIVED);
-            auditLog.setCreatedAt(Instant.now());
-
-            auditRepository.save(auditLog);
-
-            meterRegistry.counter("webhook.audit.logged", "provider", provider, "status", "received").increment();
-
-        } catch (Exception e) {
-            log.error("Failed to log incoming webhook: {}", webhookId, e);
-        }
-    }
-
-    @Async
-    public void logValidationFailure(String webhookId, String reason) {
-        try {
-            updateWebhookStatus(webhookId, WebhookStatus.VALIDATION_FAILED, reason);
-            meterRegistry.counter("webhook.audit.validation_failed").increment();
-        } catch (Exception e) {
-            log.error("Failed to log validation failure: {}", webhookId, e);
-        }
-    }
-
-    @Async
-    public void logSuccessfulProcessing(String webhookId) {
-        try {
-            updateWebhookStatus(webhookId, WebhookStatus.PROCESSED, null);
-            meterRegistry.counter("webhook.audit.processed").increment();
-        } catch (Exception e) {
-            log.error("Failed to log successful processing: {}", webhookId, e);
-        }
-    }
-
-    @Async
-    public void logProcessingFailure(String webhookId, String errorMessage) {
-        try {
-            updateWebhookStatus(webhookId, WebhookStatus.PROCESSING_FAILED, errorMessage);
-            meterRegistry.counter("webhook.audit.processing_failed").increment();
-        } catch (Exception e) {
-            log.error("Failed to log processing failure: {}", webhookId, e);
-        }
-    }
-
-    private void updateWebhookStatus(String webhookId, WebhookStatus status, String errorMessage) {
-        WebhookAuditLog auditLog = auditRepository.findByWebhookId(webhookId);
-        if (auditLog != null) {
-            auditLog.setStatus(status);
-            auditLog.setErrorMessage(errorMessage);
-            auditLog.setUpdatedAt(Instant.now());
-            auditRepository.save(auditLog);
-        }
-    }
-
-    private String truncatePayload(String payload) {
-        if (payload != null && payload.length() > 10000) {
-            return payload.substring(0, 10000) + "... [TRUNCATED]";
-        }
-        return payload;
-    }
-
-    // Supporting classes
-    @Entity
-    @Table(name = "webhook_audit_logs")
-    public static class WebhookAuditLog {
-        @Id
-        @GeneratedValue(strategy = GenerationType.IDENTITY)
-        private Long id;
-
-        @Column(name = "webhook_id", nullable = false)
-        private String webhookId;
-
-        @Column(name = "provider", nullable = false)
-        private String provider;
-
-        @Column(name = "payload", columnDefinition = "TEXT")
-        private String payload;
-
-        @Column(name = "remote_addr")
-        private String remoteAddr;
-
-        @Enumerated(EnumType.STRING)
-        @Column(name = "status", nullable = false)
-        private WebhookStatus status;
-
-        @Column(name = "error_message")
-        private String errorMessage;
-
-        @Column(name = "created_at", nullable = false)
-        private Instant createdAt;
-
-        @Column(name = "updated_at")
-        private Instant updatedAt;
-
-        // Constructors, getters, setters...
-        public WebhookAuditLog() {}
-
-        // Getters and setters
-        public Long getId() { return id; }
-        public void setId(Long id) { this.id = id; }
-        public String getWebhookId() { return webhookId; }
-        public void setWebhookId(String webhookId) { this.webhookId = webhookId; }
-        public String getProvider() { return provider; }
-        public void setProvider(String provider) { this.provider = provider; }
-        public String getPayload() { return payload; }
-        public void setPayload(String payload) { this.payload = payload; }
-        public String getRemoteAddr() { return remoteAddr; }
-        public void setRemoteAddr(String remoteAddr) { this.remoteAddr = remoteAddr; }
-        public WebhookStatus getStatus() { return status; }
-        public void setStatus(WebhookStatus status) { this.status = status; }
-        public String getErrorMessage() { return errorMessage; }
-        public void setErrorMessage(String errorMessage) { this.errorMessage = errorMessage; }
-        public Instant getCreatedAt() { return createdAt; }
-        public void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }
-        public Instant getUpdatedAt() { return updatedAt; }
-        public void setUpdatedAt(Instant updatedAt) { this.updatedAt = updatedAt; }
-    }
-
-    public enum WebhookStatus {
-        RECEIVED,
-        VALIDATION_FAILED,
-        PROCESSED,
-        PROCESSING_FAILED,
-        RETRYING
-    }
-
-    @Repository
-    public interface WebhookAuditRepository extends JpaRepository<WebhookAuditLog, Long> {
-        WebhookAuditLog findByWebhookId(String webhookId);
-
-        List<WebhookAuditLog> findByProviderAndCreatedAtBetween(
-            String provider, Instant startTime, Instant endTime);
-
-        List<WebhookAuditLog> findByStatusAndCreatedAtBefore(
-            WebhookStatus status, Instant before);
+    @Bean
+    MeterBinder webhookEventGauges(WebhookEventRepository repository) {
+        return registry -> {
+            for (WebhookEvent.Status status :
+                    List.of(WebhookEvent.Status.PENDING, WebhookEvent.Status.FAILED)) {
+                Gauge.builder("webhook.events", repository, r -> r.countByStatus(status))
+                    .tag("status", status.name())
+                    .register(registry);
+            }
+        };
     }
 }
 ```
+
+Together with the `webhook.received` counter from the controller, this also shows a rise in `invalid_signature`, which usually means a rotated secret rather than an attack. Use only fixed values as metric tags. An event ID or a type string taken from the request would create an unbounded number of time series.
+
+Payloads contain names, addresses and email addresses. Delete processed rows after a retention period, but keep them longer than the provider's retry window, or a late retry will be processed as new.
 
 ## 🔧 Testing Webhooks
 
 ### 1. Integration Tests
 
 ```java
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
-@TestPropertySource(properties = {
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
     "webhook.stripe.secret=test_secret",
     "webhook.github.secret=test_secret",
-    "webhook.shopify.secret=test_secret"
+    "webhook.shopify.secret=test_secret",
+    "webhook.worker.delay-ms=3600000" // the tests call the worker themselves
 })
-class WebhookControllerIntegrationTest {
+class WebhookIntegrationTest {
 
-    @Autowired
-    private TestRestTemplate restTemplate;
+    @Autowired TestRestTemplate restTemplate;
+    @Autowired WebhookEventRepository repository;
+    @Autowired WebhookWorker worker;
 
-    @MockBean
-    private WebhookEventProcessor eventProcessor;
+    // Spring Boot 3.4+; use @MockBean on older versions
+    @MockitoBean PaymentService paymentService;
+    @MockitoBean OrderService orderService;
+    @MockitoBean DeploymentService deploymentService;
 
-    @Test
-    void testStripePaymentSuccessWebhook() throws Exception {
-        // Prepare test data
-        String payload = createStripePaymentSuccessPayload();
-        String signature = createStripeSignature(payload, "test_secret");
+    // Shortened, but with the snake_case and extra fields a real event has
+    private static final String STRIPE_EVENT = """
+        {
+          "id": "evt_test_1", "object": "event", "api_version": "2025-09-30.clover",
+          "created": 1759100000, "livemode": false, "pending_webhooks": 1,
+          "request": {"id": "req_1", "idempotency_key": null},
+          "type": "payment_intent.succeeded",
+          "data": {"object": {
+            "id": "pi_test_1", "object": "payment_intent",
+            "amount": 2000, "amount_received": 2000, "currency": "usd",
+            "receipt_email": null, "status": "succeeded",
+            "metadata": {"order_id": "order_123"}
+          }}
+        }
+        """;
 
-        HttpHeaders headers = new HttpHeaders();
-        headers.set("Stripe-Signature", signature);
-        headers.setContentType(MediaType.APPLICATION_JSON);
-
-        HttpEntity<String> request = new HttpEntity<>(payload, headers);
-
-        // Send webhook
-        ResponseEntity<Void> response = restTemplate.postForEntity(
-            "/api/webhooks/stripe/payments", request, Void.class);
-
-        // Verify response
-        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
-
-        // Verify event processor was called
-        verify(eventProcessor, times(1)).processPaymentSuccess(any(StripeWebhookEvent.class));
+    @BeforeEach
+    void clean() {
+        repository.deleteAll();
     }
 
     @Test
-    void testInvalidSignatureReturnsUnauthorized() {
-        String payload = createStripePaymentSuccessPayload();
-        String invalidSignature = "t=1234567890,v1=invalid_signature";
+    void sameStripeEventTwiceIsProcessedOnce() throws Exception {
+        assertThat(postStripe(STRIPE_EVENT, STRIPE_EVENT)).isEqualTo(HttpStatus.OK);
+        assertThat(postStripe(STRIPE_EVENT, STRIPE_EVENT)).isEqualTo(HttpStatus.OK);
+        assertThat(repository.count()).isEqualTo(1);
 
-        HttpHeaders headers = new HttpHeaders();
-        headers.set("Stripe-Signature", invalidSignature);
-        headers.setContentType(MediaType.APPLICATION_JSON);
+        worker.processDueEvents();
+        worker.processDueEvents();
 
-        HttpEntity<String> request = new HttpEntity<>(payload, headers);
-
-        ResponseEntity<Void> response = restTemplate.postForEntity(
-            "/api/webhooks/stripe/payments", request, Void.class);
-
-        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
-        verifyNoInteractions(eventProcessor);
+        verify(paymentService, times(1)).markPaymentAsSucceeded("pi_test_1", 2000L);
+        verify(orderService, times(1)).markOrderAsPaid("order_123");
     }
 
     @Test
-    void testGitHubPushWebhook() throws Exception {
-        String payload = createGitHubPushPayload();
-        String signature = createGitHubSignature(payload, "test_secret");
+    void bodyChangedAfterSigningIsRejected() throws Exception {
+        String tampered = STRIPE_EVENT.replace("2000", "1");
 
+        assertThat(postStripe(STRIPE_EVENT, tampered)).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(repository.count()).isZero();
+    }
+
+    @Test
+    void failedEventIsKeptForRetry() throws Exception {
+        doThrow(new IllegalStateException("orders are down")).when(orderService).markOrderAsPaid(any());
+        postStripe(STRIPE_EVENT, STRIPE_EVENT);
+
+        worker.processDueEvents();
+
+        WebhookEvent event = repository.findAll().get(0);
+        assertThat(event.getStatus()).isEqualTo(WebhookEvent.Status.PENDING);
+        assertThat(event.getAttempts()).isEqualTo(1);
+        assertThat(event.getNextAttemptAt()).isAfter(Instant.now());
+    }
+
+    @Test
+    void gitHubPushToMainRequestsBuild() throws Exception {
+        String payload = """
+            {"ref": "refs/heads/main", "after": "abc123", "deleted": false,
+             "repository": {"id": 1, "full_name": "testuser/test-repo"}, "commits": []}
+            """;
         HttpHeaders headers = new HttpHeaders();
-        headers.set("X-Hub-Signature-256", signature);
+        headers.set("X-Hub-Signature-256", "sha256=" + hmacHex(payload));
         headers.set("X-GitHub-Event", "push");
-        headers.set("X-GitHub-Delivery", "test-delivery-id");
+        headers.set("X-GitHub-Delivery", "delivery-1");
+
+        assertThat(post("/api/webhooks/github", payload, headers)).isEqualTo(HttpStatus.OK);
+        worker.processDueEvents();
+
+        verify(deploymentService).requestBuild("testuser/test-repo", "abc123");
+    }
+
+    private HttpStatusCode postStripe(String signedBody, String sentBody) throws Exception {
+        long timestamp = Instant.now().getEpochSecond();
+        HttpHeaders headers = new HttpHeaders();
+        headers.set("Stripe-Signature", "t=" + timestamp + ",v1=" + hmacHex(timestamp + "." + signedBody));
+        return post("/api/webhooks/stripe", sentBody, headers);
+    }
+
+    private HttpStatusCode post(String path, String body, HttpHeaders headers) {
         headers.setContentType(MediaType.APPLICATION_JSON);
-
-        HttpEntity<String> request = new HttpEntity<>(payload, headers);
-
-        ResponseEntity<Void> response = restTemplate.postForEntity(
-            "/api/webhooks/github/repository", request, Void.class);
-
-        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
-        verify(eventProcessor, times(1)).processGitHubPush(any(GitHubWebhookEvent.class));
+        return restTemplate.postForEntity(path, new HttpEntity<>(body, headers), Void.class).getStatusCode();
     }
 
-    private String createStripePaymentSuccessPayload() {
-        return "{\n" +
-            "  \"id\": \"evt_test_webhook\",\n" +
-            "  \"object\": \"event\",\n" +
-            "  \"type\": \"payment_intent.succeeded\",\n" +
-            "  \"data\": {\n" +
-            "    \"object\": {\n" +
-            "      \"id\": \"pi_test_payment\",\n" +
-            "      \"amount\": 2000,\n" +
-            "      \"currency\": \"usd\",\n" +
-            "      \"status\": \"succeeded\",\n" +
-            "      \"metadata\": {\n" +
-            "        \"order_id\": \"test_order_123\"\n" +
-            "      }\n" +
-            "    }\n" +
-            "  }\n" +
-            "}";
-    }
-
-    private String createGitHubPushPayload() {
-        return "{\n" +
-            "  \"ref\": \"refs/heads/main\",\n" +
-            "  \"repository\": {\n" +
-            "    \"id\": 123456789,\n" +
-            "    \"name\": \"test-repo\",\n" +
-            "    \"full_name\": \"testuser/test-repo\"\n" +
-            "  },\n" +
-            "  \"commits\": [\n" +
-            "    {\n" +
-            "      \"id\": \"abc123def456\",\n" +
-            "      \"message\": \"Test commit\",\n" +
-            "      \"author\": {\n" +
-            "        \"name\": \"Test User\",\n" +
-            "        \"email\": \"test@example.com\"\n" +
-            "      }\n" +
-            "    }\n" +
-            "  ]\n" +
-            "}";
-    }
-
-    private String createStripeSignature(String payload, String secret) throws Exception {
-        long timestamp = System.currentTimeMillis() / 1000;
-        String signedPayload = timestamp + "." + payload;
-
-        Mac sha256Hmac = Mac.getInstance("HmacSHA256");
-        SecretKeySpec secretKey = new SecretKeySpec(secret.getBytes(), "HmacSHA256");
-        sha256Hmac.init(secretKey);
-        byte[] hash = sha256Hmac.doFinal(signedPayload.getBytes());
-
-        String signature = Hex.encodeHexString(hash);
-        return String.format("t=%d,v1=%s", timestamp, signature);
-    }
-
-    private String createGitHubSignature(String payload, String secret) throws Exception {
-        Mac sha256Hmac = Mac.getInstance("HmacSHA256");
-        SecretKeySpec secretKey = new SecretKeySpec(
-                secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256");
-        sha256Hmac.init(secretKey);
-        byte[] hash = sha256Hmac.doFinal(payload.getBytes(StandardCharsets.UTF_8));
-
-        return "sha256=" + Hex.encodeHexString(hash);
+    private static String hmacHex(String content) throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec("test_secret".getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        return HexFormat.of().formatHex(mac.doFinal(content.getBytes(StandardCharsets.UTF_8)));
     }
 }
 ```
 
 ### 2. Manual Testing with ngrok
 
-**Testing Script:**
+For Stripe alone the Stripe CLI is simpler. `stripe listen --forward-to localhost:8080/api/webhooks/stripe` prints a signing secret and forwards events, and `stripe trigger payment_intent.succeeded` sends one. For the others, open a tunnel to your machine. The script needs `ngrok`, `jq` and `openssl`.
 
 ```bash
 #!/bin/bash
@@ -1828,6 +834,7 @@ fi
 echo "Starting ngrok tunnel..."
 ngrok http 8080 > /dev/null &
 NGROK_PID=$!
+trap "kill $NGROK_PID" EXIT
 
 # Wait for ngrok to start
 sleep 3
@@ -1835,38 +842,37 @@ sleep 3
 # Get public URL
 WEBHOOK_URL=$(curl -s http://localhost:4040/api/tunnels | jq -r '.tunnels[0].public_url')
 
-if [ "$WEBHOOK_URL" = "null" ]; then
+if [ -z "$WEBHOOK_URL" ] || [ "$WEBHOOK_URL" = "null" ]; then
     echo "Error: Failed to get ngrok URL"
-    kill $NGROK_PID
     exit 1
 fi
 
 echo "Webhook URL: $WEBHOOK_URL"
 
 # Test endpoints
-STRIPE_ENDPOINT="$WEBHOOK_URL/api/webhooks/stripe/payments"
-GITHUB_ENDPOINT="$WEBHOOK_URL/api/webhooks/github/repository"
-SHOPIFY_ENDPOINT="$WEBHOOK_URL/api/webhooks/shopify/orders"
-GENERIC_ENDPOINT="$WEBHOOK_URL/api/webhooks/generic"
+STRIPE_ENDPOINT="$WEBHOOK_URL/api/webhooks/stripe"
+GITHUB_ENDPOINT="$WEBHOOK_URL/api/webhooks/github"
+SHOPIFY_ENDPOINT="$WEBHOOK_URL/api/webhooks/shopify"
 
 echo ""
 echo "=== Test Endpoints ==="
 echo "Stripe: $STRIPE_ENDPOINT"
 echo "GitHub: $GITHUB_ENDPOINT"
 echo "Shopify: $SHOPIFY_ENDPOINT"
-echo "Generic: $GENERIC_ENDPOINT"
 
-# Test generic endpoint
+# Send a signed GitHub "ping" through the tunnel. Expect 200;
+# with a wrong secret the answer is 401.
 echo ""
-echo "=== Testing Generic Endpoint ==="
-curl -X POST "$GENERIC_ENDPOINT" \
+echo "=== Testing GitHub Endpoint ==="
+PAYLOAD='{"zen": "Hello from webhook test"}'
+SIGNATURE=$(printf '%s' "$PAYLOAD" \
+    | openssl dgst -sha256 -hmac "$GITHUB_WEBHOOK_SECRET" | sed 's/^.* //')
+curl -s -o /dev/null -w "HTTP %{http_code}\n" -X POST "$GITHUB_ENDPOINT" \
     -H "Content-Type: application/json" \
-    -H "User-Agent: WebhookTester/1.0" \
-    -d '{
-        "test": true,
-        "message": "Hello from webhook test",
-        "timestamp": "'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"
-    }' | jq .
+    -H "X-GitHub-Event: ping" \
+    -H "X-GitHub-Delivery: $(uuidgen)" \
+    -H "X-Hub-Signature-256: sha256=$SIGNATURE" \
+    -d "$PAYLOAD"
 
 echo ""
 echo "=== Webhook URLs for External Services ==="
@@ -1878,7 +884,8 @@ echo "  Events: payment_intent.succeeded, payment_intent.payment_failed"
 echo ""
 echo "GitHub Repository -> Settings -> Webhooks -> Add webhook:"
 echo "  URL: $GITHUB_ENDPOINT"
-echo "  Events: push, pull_request, issues"
+echo "  Content type: application/json"
+echo "  Events: push, pull_request"
 echo ""
 echo "Shopify Admin -> Settings -> Notifications -> Webhooks -> Create webhook:"
 echo "  URL: $SHOPIFY_ENDPOINT"
@@ -1887,8 +894,6 @@ echo ""
 
 # Keep ngrok running
 echo "Press Ctrl+C to stop ngrok and exit..."
-trap "kill $NGROK_PID" EXIT
-
 wait
 ```
 
@@ -1940,7 +945,7 @@ wait
 
 ## 🎯 Conclusion
 
-Webhooks are essential for modern event-driven architectures, providing efficient, real-time integrations between systems. This comprehensive guide covered:
+Webhooks are essential for modern event-driven architectures, providing efficient, real-time integrations between systems.
 
 ### 🔑 Key Takeaways:
 
@@ -1951,9 +956,9 @@ Webhooks are essential for modern event-driven architectures, providing efficien
 
 ### 📋 Best Practices:
 
-1. **Idempotency**: Design webhook handlers to be idempotent — in practice that means persisting `(provider, event_id)` with a unique constraint *before* processing and skipping duplicates, which the code in this post does not yet show; every provider above delivers at-least-once and will retry
+1. **Idempotency**: Store `(provider, event_id)` under a unique constraint before processing and skip duplicates; Stripe and Shopify retry on their own, and GitHub deliveries can be resent by hand
 2. **Validation**: Always verify webhook signatures and payloads
-3. **Async Processing**: Use asynchronous processing for complex operations
+3. **Async Processing**: Verify, store, answer 200, and do the work afterwards from the stored event
 4. **Monitoring**: Implement comprehensive logging and metrics
 5. **Testing**: Build robust testing strategies including signature validation
 

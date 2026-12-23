@@ -3,7 +3,7 @@ title: "購物車系統的高並發改造（二）：Redisson 分散式鎖、讀
 date: 2026-05-25T09:00:00+08:00
 draft: false
 weight: 2
-description: "購物車吞吐量上去後怎麼保證正確性:Redisson 分散式鎖防止超賣與重複下單、AbstractRoutingDataSource + LazyConnectionDataSourceProxy 讀寫分離(含 @Transactional 的坑)、Nginx + MySQL 主從的 Docker HA 擴展。"
+description: "購物車吞吐量上去後怎麼保證正確性:Redisson 分散式鎖防止購物車重複與重複下單、AbstractRoutingDataSource + LazyConnectionDataSourceProxy 讀寫分離(含 @Transactional 的坑)、Nginx + MySQL 主從的 Docker HA 擴展。"
 categories: ["all", "engineering", "architecture"]
 tags: ["Spring Boot", "Java", "Docker", "High Concurrency", "Backend"]
 authors: ["yen"]
@@ -13,7 +13,7 @@ series: ["shopping-cart-high-concurrency"]
 
 ## 前言
 
-> 本文環境：Spring Boot 3.2.5 / JDK 21（Virtual Threads 需 JDK 21；本篇 Dockerfile 與 PR #227 的 CI 映像為 JDK 17，見「多階段 Docker Build」的說明）。
+> 本文環境：Spring Boot 3.2.5 / JDK 21。程式碼以 PR #228 為基礎；與 PR 不同的地方（購物車的加量邏輯、結帳的鎖 key）會在文中說明。
 
 [第一篇](/posts/shopping-cart-high-concurrency-part1-zh/)解決了系統的吞吐量問題：Virtual Threads 讓執行緒不再阻塞在 I/O 上，HikariCP 調校讓資料庫連線不再是瓶頸，Redis 快取讓熱點讀取從記憶體直接回傳。
 
@@ -48,11 +48,12 @@ public void addToCart(AddToCartDto addToCartDto, Product product, User user) {
 當同一個用戶同時發出兩個「加入購物車」請求時：
 
 ```
-Thread A: new Cart(productX, qty=1, user) → save → 購物車有 1 個 productX
-Thread B: new Cart(productX, qty=1, user) → save → 購物車有 2 個 productX（重複！）
+Thread A: 查詢 → 沒有 productX → INSERT（productX, qty=1）
+Thread B: 查詢 → 沒有 productX → INSERT（productX, qty=1）
+結果：購物車出現兩列 productX，而不是一列 qty=2
 ```
 
-`cartRepository.save()` 是 INSERT，沒有天然的唯一性保護。兩個並發的 INSERT 都會成功，導致購物車重複項目。
+上面的版本更直接，連查詢都沒有，每次都 INSERT。但就算補上「先查詢，有就加量、沒有才新增」，查詢和寫入之間仍有空隙，兩個並發請求會同時看到「沒有」。所以需要兩樣東西：「有則加量」的邏輯，以及讓查詢與寫入不被打斷的鎖。
 
 `OrderService.placeOrder()` 的問題更嚴重：
 
@@ -89,29 +90,33 @@ public class RedissonConfig {
         config.useSingleServer()
               .setAddress("redis://" + redisHost + ":" + redisPort)
               .setConnectionMinimumIdleSize(4)
-              .setConnectionPoolSize(64);  // 從 10 提升到 64，避免高並發下 Redis 連線池本身成為瓶頸
+              .setConnectionPoolSize(64);  // 太小的話，高並發下 Redis 連線池本身會成為瓶頸
         return Redisson.create(config);
     }
 }
 ```
 
-連線池從預設的 10 提升到 64，理由和 HikariCP 類似：在高並發場景下，Redisson 需要同時持有大量連線來處理鎖的取得、心跳（watchdog）、以及快取操作。
+64 也是 Redisson 的預設值，這裡明確寫出來是為了不被改小：每次取得和釋放鎖都要一次 Redis 往返，連線不夠時，請求會先卡在 Redis 連線池，而不是卡在鎖上。
 
 ### CartService：加入購物車的鎖
 
-先說清楚下面這段程式碼的兩個問題，免得被直接複製。第一，`CartService` 是**類別層級** `@Transactional`，而鎖在 `finally` 裡釋放——也就是鎖在事務 commit **之前**就放掉了，正是下一節 `OrderService` 診斷出來的「錯誤設計：鎖在事務內部」；正確做法同 `OrderService`：拿掉類別層級的 `@Transactional`，改用 `TransactionTemplate` 在鎖內開事務。第二，鎖保護的主體仍然是無條件的 `new Cart(...)` + `save`，所以開頭「購物車有 2 個 productX（重複！）」的競態只是被**序列化**，不是被**消除**——鎖內要先 `findByUserAndProduct` 再「有則加量、無則新增」，並在 `(user_id, product_id)` 上加唯一索引作為最後防線。
+順序是這段程式碼的重點：**先取得鎖，再開事務；事務 commit 之後才放鎖**。原因在下一節的 `OrderService` 詳細說明。類別上不能標 `@Transactional`，否則事務會包在鎖的外面，順序就反了。
 
 ```java
 @Slf4j
-@Service
-@Transactional
+@Service  // 注意：類別層級沒有 @Transactional
 public class CartService {
 
-    @Autowired
-    private CartRepository cartRepository;
+    private final CartRepository cartRepository;
+    private final RedissonClient redissonClient;
+    private final TransactionTemplate transactionTemplate;
 
-    @Autowired
-    private RedissonClient redissonClient;
+    public CartService(CartRepository cartRepository, RedissonClient redissonClient,
+                       TransactionTemplate transactionTemplate) {
+        this.cartRepository = cartRepository;
+        this.redissonClient = redissonClient;
+        this.transactionTemplate = transactionTemplate;
+    }
 
     public void addToCart(AddToCartDto addToCartDto, Product product, User user) {
 
@@ -127,25 +132,47 @@ public class CartService {
                     "Could not acquire cart lock for user " + user.getId()
                     + " — another request is already updating this cart");
             }
-            Cart cart = new Cart(product, addToCartDto.getQuantity(), user);
-            cartRepository.save(cart);
+            transactionTemplate.executeWithoutResult(
+                status -> addOrIncrease(addToCartDto.getQuantity(), product, user));  // commit
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new RuntimeException("Interrupted while acquiring cart lock", e);
         } finally {
-            // isHeldByCurrentThread() 防止 ABA 問題：
-            // 如果 leaseTime 到了，鎖可能已被其他執行緒取得，此時不應 unlock
+            // 如果 leaseTime 到了，鎖可能已經屬於別人，
+            // 此時 unlock() 會拋出 IllegalMonitorStateException
             if (lock.isHeldByCurrentThread()) lock.unlock();
         }
+    }
+
+    // 有則加量、無則新增
+    private void addOrIncrease(int quantity, Product product, User user) {
+        Cart cart = cartRepository.findByUserAndProduct(user, product)
+                .orElseGet(() -> new Cart(product, 0, user));
+        cart.setQuantity(cart.getQuantity() + quantity);
+        cartRepository.save(cart);
     }
 
     // ... 其他方法
 }
 ```
 
+```java
+public interface CartRepository extends JpaRepository<Cart, Integer> {
+    Optional<Cart> findByUserAndProduct(User user, Product product);
+}
+
+// 最後防線：鎖有期限，Redis 也可能故障，資料庫的唯一約束不會
+@Entity
+@Table(name = "cart",
+       uniqueConstraints = @UniqueConstraint(columnNames = {"user_id", "product_id"}))
+public class Cart { /* ... */ }
+```
+
+PR #228 的 `addToCart` 在鎖內仍然是無條件 INSERT，所以同一個商品會出現多列；上面的版本補上了加量邏輯與唯一約束。既有資料要先合併重複的列，唯一約束才加得上去。
+
 #### 關鍵設計決策：`tryLock` 而非 `lock`
 
-`lock()` 是阻塞等待，直到獲得鎖為止。在 Redis 延遲偶發性升高時（網路抖動、Redis GC），可能有數百個執行緒同時阻塞在 `lock()` 等待，迅速耗盡執行緒池。
+`lock()` 是阻塞等待，直到獲得鎖為止。在 Redis 延遲偶發性升高時（網路抖動、慢指令卡住 Redis 主執行緒），可能有數百個執行緒同時阻塞在 `lock()` 等待，迅速耗盡執行緒池。
 
 `tryLock(waitTime=3s)` 最多等 3 秒。如果 3 秒內拿不到鎖，立刻失敗並回傳錯誤。這是**fail-fast 策略**：對用戶的影響是看到一個錯誤訊息，但系統的整體可用性不受影響。
 
@@ -211,13 +238,15 @@ public class OrderService {
 
     // 由 Spring Boot 自動配置提供（spring-boot-starter-data-jpa 會註冊 TransactionTemplate bean）
     private final TransactionTemplate transactionTemplate;
+    // redissonClient、cartService、orderRepository、orderItemsRepository 與建構子省略
 
     // 1. 鎖的取得：在事務開始之前
     // 2. doPlaceOrder 執行（含事務 commit）
     // 3. 鎖釋放：在事務 commit 之後
     public void placeOrder(User user, String sessionId) {
 
-        RLock lock = redissonClient.getLock("order:user:" + user.getId());
+        // 和 addToCart 用同一把鎖：結帳讀完購物車、還沒清空之前，不能讓商品加進來
+        RLock lock = redissonClient.getLock("cart:user:" + user.getId());
         try {
             if (!lock.tryLock(3, 30, TimeUnit.SECONDS)) {
                 throw new RuntimeException(
@@ -299,7 +328,7 @@ public class OrderService {
 
 ```
 Thread A 呼叫 placeOrder：
-  1. tryLock("order:user:7") → 成功，取得鎖
+  1. tryLock("cart:user:7") → 成功，取得鎖
   2. TransactionTemplate 開始事務，執行 doPlaceOrder()
   3. 讀取購物車 → 有商品
   4. 建立訂單、清空購物車
@@ -307,7 +336,7 @@ Thread A 呼叫 placeOrder：
   6. finally: unlock() → 釋放鎖
 
 Thread B 同時呼叫 placeOrder（在 A 持有鎖期間）：
-  1. tryLock("order:user:7") → 等待
+  1. tryLock("cart:user:7") → 等待
   2. A 釋放鎖（已 commit）→ B 取得鎖
   3. doPlaceOrder() 執行
   4. 讀取購物車 → 已空（A 已清空）
@@ -315,13 +344,25 @@ Thread B 同時呼叫 placeOrder（在 A 持有鎖期間）：
   6. 沒有重複訂單 ✅
 ```
 
+#### 為什麼結帳和購物車要共用一把鎖
+
+PR #228 的結帳用的是另一個 key（`order:user:<id>`）。它擋得住兩次結帳，卻擋不住結帳途中的 `addToCart`：
+
+```
+結帳：讀取購物車 [iPhone]
+加入購物車：INSERT AirPods，commit       ← 不同的鎖，不會等待
+結帳：依 [iPhone] 建立訂單，清空整個購物車  ← AirPods 消失，也不在訂單裡
+```
+
+兩邊都會改動同一份購物車，就必須用同一把鎖。
+
 #### `leaseTime=30s` 的選擇
 
 `placeOrder` 的 leaseTime 設為 30 秒（比 addToCart 的 10 秒長），因為它需要：
 - 多次資料庫操作（讀購物車 + N 次 INSERT + 清空購物車）
 - 可能的網路延遲
 
-如果擔心 JVM crash 導致鎖永遠不釋放，Redisson 的 watchdog 機制會在 `leaseTime` 到期前自動續期（但只有使用 `lock()` 而非 `tryLock(leaseTime)` 時才會啟動 watchdog）。使用固定 leaseTime 的 `tryLock`，鎖會在 leaseTime 後自動過期，不依賴 watchdog，但需要確認業務操作能在 leaseTime 內完成。
+如果擔心 JVM crash 導致鎖永遠不釋放，Redisson 的 watchdog 機制會在 `leaseTime` 到期前自動續期（但只有使用 `lock()` 而非 `tryLock(leaseTime)` 時才會啟動 watchdog）。使用固定 leaseTime 的 `tryLock`，鎖會在 leaseTime 後自動過期，不依賴 watchdog，但需要確認業務操作能在 leaseTime 內完成。萬一事務拖得比 leaseTime 久，第二個請求就會拿到鎖，所以訂單同樣需要資料庫的最後防線：在 `orders.session_id` 加上唯一約束，同一個付款 session 就不可能產生兩張訂單。
 
 ### 鎖的單元測試設計
 
@@ -333,13 +374,17 @@ class CartServiceLockTest {
     @Mock RedissonClient redissonClient;
     @Mock RLock rLock;
 
-    @InjectMocks CartService cartService;
+    CartService cartService;
 
     @BeforeEach
     void setUp() throws InterruptedException {
+        // 真的 TransactionTemplate，配上假的 transaction manager：callback 會執行，但不碰 DB
+        cartService = new CartService(cartRepository, redissonClient,
+                new TransactionTemplate(mock(PlatformTransactionManager.class)));
         when(redissonClient.getLock(anyString())).thenReturn(rLock);
-        when(rLock.tryLock(anyLong(), anyLong(), any(TimeUnit.class))).thenReturn(true);
-        when(rLock.isHeldByCurrentThread()).thenReturn(true);
+        // lenient：「拿不到鎖」的測試會覆寫或用不到這兩個 stub
+        lenient().when(rLock.tryLock(anyLong(), anyLong(), any(TimeUnit.class))).thenReturn(true);
+        lenient().when(rLock.isHeldByCurrentThread()).thenReturn(true);
     }
 
     // 驗證鎖的 key 是 per-user 的
@@ -361,9 +406,19 @@ class CartServiceLockTest {
     // 驗證拿不到鎖時，DB 操作完全不執行
     @Test
     void addToCart_shouldThrow_whenTryLockFails() throws InterruptedException {
-        when(rLock.tryLock(anyLong(), anyLong(), any())).thenReturn(false);
+        when(rLock.tryLock(anyLong(), anyLong(), any(TimeUnit.class))).thenReturn(false);
         assertThrows(RuntimeException.class, () -> cartService.addToCart(dto, product, user));
         verify(cartRepository, never()).save(any());  // ← DB 完全不觸碰
+    }
+
+    // 驗證已經在購物車裡的商品是加量，而不是多一列
+    @Test
+    void addToCart_shouldIncreaseQuantity_whenProductAlreadyInCart() {
+        Cart existing = new Cart(product, 2, user);
+        when(cartRepository.findByUserAndProduct(user, product)).thenReturn(Optional.of(existing));
+        cartService.addToCart(dto, product, user);  // dto.getQuantity() = 1
+        verify(cartRepository).save(existing);
+        assertEquals(3, existing.getQuantity());
     }
 
     // 驗證不同用戶使用不同的鎖
@@ -384,6 +439,8 @@ class CartServiceLockTest {
     }
 }
 ```
+
+這些測試只驗證呼叫順序。要確認「真的不會重複」，還需要一個整合測試：用真的 Redis 與資料庫，讓多個執行緒同時對同一個用戶呼叫 `addToCart`，最後檢查只有一列，而且數量等於請求數。
 
 ---
 
@@ -459,8 +516,19 @@ public class DataSourceConfig {
 # 生產環境才啟用
 app.datasource.replica.enabled=true
 app.datasource.primary.jdbc-url=jdbc:mysql://primary-host:3306/shopping_cart
+app.datasource.primary.username=${DB_USER}
+app.datasource.primary.password=${DB_PASSWORD}
+app.datasource.primary.maximum-pool-size=20
 app.datasource.replica.jdbc-url=jdbc:mysql://replica-host:3306/shopping_cart
+app.datasource.replica.username=${DB_USER}
+app.datasource.replica.password=${DB_PASSWORD}
+app.datasource.replica.maximum-pool-size=20
+
+# 必須關閉，原因見下方 LazyConnectionDataSourceProxy 一節
+spring.jpa.open-in-view=false
 ```
+
+兩個容易漏掉的細節：Hikari 的屬性名稱是 `jdbc-url`，不是 `url`；而且這兩個 DataSource 是自己建立的，**不會繼承** `spring.datasource.hikari.*`，第一篇調好的連線池參數要在這裡重寫一次，否則會回到預設的 10 條。
 
 用功能開關（feature flag）控制是否啟用讀寫分離，讓開發環境和生產環境使用同一份程式碼，而不需要修改任何業務邏輯。
 
@@ -501,6 +569,10 @@ app.datasource.replica.jdbc-url=jdbc:mysql://replica-host:3306/shopping_cart
 return new LazyConnectionDataSourceProxy(routing);
 ```
 
+**還有一個前提：`spring.jpa.open-in-view=false`。** Spring Boot 預設是 `true`，整個 HTTP 請求共用一個 Hibernate Session，而 Session 會一直握著第一次拿到的連線。結果是同一個請求裡的第一個事務決定了後面所有事務的去向：先讀寫、後唯讀，唯讀查詢全部留在 Primary；先唯讀、後讀寫更嚴重，**寫入會送到 Replica**。關掉之後，每個事務才會各自取得連線、各自路由。代價是 Controller 裡不能再觸發 lazy loading，需要的關聯要在 Service 的事務內載入完。
+
+另外，Replica 的 MySQL 帳號應該只給唯讀權限，或在 Replica 設定 `super_read_only=ON`。路由萬一出錯，寫入會直接報錯，而不是悄悄讓兩邊資料分岔。
+
 ### `jakarta.transaction.Transactional` 的坑
 
 這是一個很容易踩到的細節。Jakarta EE 的 `@Transactional` 不支援 `readOnly` 屬性：
@@ -521,54 +593,50 @@ public List<Order> listOrders(User user) { ... }
 
 當你在 Spring Boot 3.x 從 `javax.*` 遷移到 `jakarta.*` 時，很容易不小心把 `@Transactional` 也一起換成 `jakarta` 版本，導致讀寫分離路由失效。
 
+### 複製延遲：哪些讀取不能走 Replica
+
+MySQL 的複製預設是非同步的，Replica 會落後 Primary，通常很短，但寫入量大時可能到數秒。用戶剛加入商品，馬上重新整理購物車，如果這個查詢走 Replica，就可能看不到剛加的東西。
+
+所以 `readOnly = true` 不是「所有查詢都標」。購物車內容、剛下完單的訂單頁這類「讀自己剛寫的資料」要留在 Primary，也就是用一般的 `@Transactional`；商品列表、分類這類晚幾秒也沒關係的資料才導向 Replica。上面的 `listOrders` 走 Replica，代表訂單列表接受短暫的延遲，下單成功頁則應該直接用剛建立的訂單，不要再查一次。`doPlaceOrder` 裡讀購物車不受影響：它在讀寫事務裡執行，內層的 `readOnly` 不會改變路由。
+
 ### 路由的單元測試
 
 ```java
+// 與 DataSourceConfig 放在同一個 package
 class DataSourceRoutingTest {
 
-    private Object routingDataSource;
-    private Method determineKey;
+    private final DataSourceConfig.RoutingDataSource routing = new DataSourceConfig.RoutingDataSource();
 
-    @BeforeEach
-    void setUp() throws Exception {
-        // 用反射實例化 package-private 的 RoutingDataSource 內部類別
-        Class<?> routingClass = null;
-        for (Class<?> c : DataSourceConfig.class.getDeclaredClasses()) {
-            if (c.getSimpleName().equals("RoutingDataSource")) {
-                routingClass = c;
-                break;
-            }
-        }
-        routingDataSource = routingClass.getDeclaredConstructor().newInstance();
-        determineKey = routingClass.getDeclaredMethod("determineCurrentLookupKey");
-        determineKey.setAccessible(true);
-        TransactionSynchronizationManager.initSynchronization();
+    // readOnly 標記存在 ThreadLocal，不清掉會影響同一條執行緒上的下一個測試
+    @AfterEach
+    void tearDown() {
+        TransactionSynchronizationManager.clear();
     }
 
     @Test
-    void readOnlyTransaction_shouldRouteToReplica() throws Exception {
+    void readOnlyTransaction_shouldRouteToReplica() {
         TransactionSynchronizationManager.setCurrentTransactionReadOnly(true);
-        assertEquals(DataSourceConfig.KEY_REPLICA, determineKey.invoke(routingDataSource));
+        assertEquals(DataSourceConfig.KEY_REPLICA, routing.determineCurrentLookupKey());
     }
 
     @Test
-    void writeTransaction_shouldRouteToPrimary() throws Exception {
+    void writeTransaction_shouldRouteToPrimary() {
         TransactionSynchronizationManager.setCurrentTransactionReadOnly(false);
-        assertEquals(DataSourceConfig.KEY_PRIMARY, determineKey.invoke(routingDataSource));
+        assertEquals(DataSourceConfig.KEY_PRIMARY, routing.determineCurrentLookupKey());
     }
 
     @Test
-    void toggleBetweenReadAndWrite_shouldSwitchCorrectly() throws Exception {
+    void toggleBetweenReadAndWrite_shouldSwitchCorrectly() {
         TransactionSynchronizationManager.setCurrentTransactionReadOnly(true);
-        assertEquals(DataSourceConfig.KEY_REPLICA, determineKey.invoke(routingDataSource));
+        assertEquals(DataSourceConfig.KEY_REPLICA, routing.determineCurrentLookupKey());
 
         TransactionSynchronizationManager.setCurrentTransactionReadOnly(false);
-        assertEquals(DataSourceConfig.KEY_PRIMARY, determineKey.invoke(routingDataSource));
+        assertEquals(DataSourceConfig.KEY_PRIMARY, routing.determineCurrentLookupKey());
     }
 }
 ```
 
-這個測試直接操作 `TransactionSynchronizationManager`，驗證路由邏輯本身，不需要任何資料庫或 Spring Context。
+這個測試直接操作 `TransactionSynchronizationManager`，驗證路由邏輯本身，不需要任何資料庫或 Spring Context。它測不到上一節的時機問題：`LazyConnectionDataSourceProxy` 有沒有生效，要用兩個真的資料庫（例如兩個 H2）各放不同的資料，再從 `readOnly` 方法讀出來確認。`open-in-view` 的問題也一樣，要在同一個請求裡連續跑唯讀和讀寫兩個事務才看得到。
 
 ---
 
@@ -613,6 +681,8 @@ services:
       - APP_DATASOURCE_REPLICA_ENABLED=true
       - APP_DATASOURCE_PRIMARY_JDBC_URL=jdbc:mysql://mysql-primary:3306/shopping_cart
       - APP_DATASOURCE_REPLICA_JDBC_URL=jdbc:mysql://mysql-replica:3306/shopping_cart
+      # 兩個 DataSource 的 USERNAME / PASSWORD 從 .env 帶入（省略）
+      - SPRING_JPA_OPEN_IN_VIEW=false   # 讀寫分離路由的前提
       - SPRING_DATA_REDIS_HOST=redis
 
   app2:
@@ -630,7 +700,7 @@ services:
   mysql-primary:
     image: mysql:8.0
     environment:
-      MYSQL_ROOT_PASSWORD: rootpass
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set it in .env}
       MYSQL_DATABASE: shopping_cart
     command:
       - --server-id=1
@@ -638,46 +708,72 @@ services:
       - --binlog-format=ROW
       - --gtid-mode=ON            # 啟用 GTID 複製，比傳統 binlog position 更可靠
       - --enforce-gtid-consistency=ON
+      - --max-connections=200     # 每個實例 20 條，留空間給更多實例與維運工具
 
   # MySQL Replica（唯讀，只接受從 Primary 複製的寫入）
   mysql-replica:
     image: mysql:8.0
     environment:
-      MYSQL_ROOT_PASSWORD: rootpass
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set it in .env}
       MYSQL_DATABASE: shopping_cart
     command:
       - --server-id=2
-      - --read-only=ON            # 拒絕直接的寫入請求
+      - --read-only=ON            # 拒絕一般帳號的寫入（root 不受限制，App 不要用 root 連線）
       - --gtid-mode=ON
       - --enforce-gtid-consistency=ON
 ```
 
+只啟動這兩個 MySQL 容器還**不會**開始複製，Replica 會一直是空的。要先在 Primary 建立複製用的帳號，再讓 Replica 指向它（MySQL 8.0.23 以上的語法；PR #228 用 init script 自動執行同樣的步驟）：
+
+```sql
+-- 在 Primary 執行
+CREATE USER 'repl'@'%' IDENTIFIED BY '<複製帳號密碼>';
+GRANT REPLICATION SLAVE ON *.* TO 'repl'@'%';
+
+-- 在 Replica 執行
+CHANGE REPLICATION SOURCE TO
+    SOURCE_HOST = 'mysql-primary',
+    SOURCE_USER = 'repl',
+    SOURCE_PASSWORD = '<複製帳號密碼>',
+    SOURCE_AUTO_POSITION = 1,        -- 用 GTID 自動定位
+    GET_SOURCE_PUBLIC_KEY = 1;       -- caching_sha2_password 在非 TLS 連線下需要
+START REPLICA;
+SHOW REPLICA STATUS;                 -- Replica_IO_Running 與 Replica_SQL_Running 都要是 Yes
+```
+
 ### Nginx 設定
 
-注意下面的 `limit_req_zone` 寫在 `server {}` 裡，但 nginx 只允許它出現在 `http {}` 上下文——照抄會在 `nginx -t` 時收到 "directive is not allowed here"，整個 HA stack 起不來。把 `limit_req_zone` 移到 `http {}`，`limit_req` 留在 `server`/`location` 即可。
+`limit_req_zone` 只能放在 `http` 區塊，`limit_req` 才放在 `server` 或 `location`。這個檔案會整個取代容器裡的 `/etc/nginx/nginx.conf`，所以 `events` 和 `http` 都要寫。
 
 ```nginx
-upstream shopping_cart_backend {
-    least_conn;                     # 把請求導到連線數最少的實例（比 round-robin 更均勻）
-    server app1:9999;
-    server app2:9999;
-    keepalive 32;                   # 保持 32 個長連線，避免每次請求都重新 TCP 握手
+events {
+    worker_connections 4096;
 }
 
-server {
-    listen 80;
-
+http {
     # 限速：每個 IP 每秒最多 100 個請求（防止單一 IP 的惡意攻擊或 bug 導致的請求風暴）
     limit_req_zone $binary_remote_addr zone=api_limit:10m rate=100r/s;
-    limit_req zone=api_limit burst=200 nodelay;
 
-    location / {
-        proxy_pass         http://shopping_cart_backend;
-        proxy_http_version 1.1;
-        proxy_set_header   Connection "";             # 支援 HTTP/1.1 keepalive
-        proxy_set_header   Host $host;
-        proxy_set_header   X-Real-IP $remote_addr;   # 傳遞真實 IP（用於日誌和限速）
-        proxy_read_timeout 30s;
+    upstream shopping_cart_backend {
+        least_conn;                     # 把請求導到連線數最少的實例
+        server app1:9999;
+        server app2:9999;
+        keepalive 32;                   # 每個 worker 保留最多 32 條閒置長連線，避免每次請求都重新 TCP 握手
+    }
+
+    server {
+        listen 80;
+
+        location / {
+            limit_req          zone=api_limit burst=200 nodelay;
+            proxy_pass         http://shopping_cart_backend;
+            proxy_http_version 1.1;
+            proxy_set_header   Connection "";             # 支援 HTTP/1.1 keepalive
+            proxy_set_header   Host $host;
+            proxy_set_header   X-Real-IP $remote_addr;    # 傳遞真實 IP（用於日誌）
+            proxy_set_header   X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_read_timeout 30s;
+        }
     }
 }
 ```
@@ -691,35 +787,38 @@ server {
 請求 2 → App 2（Nginx 負載均衡）：找不到 Session → 要求重新登入
 ```
 
-這個系統用 Token（JWT-like 的 auth_token）做驗證，Token 存在 MySQL 並快取在 Redis，**沒有本地 Session**，天然支援水平擴展。這是微服務和容器化部署的基本前提。
+這個系統用 Token（一個隨機 UUID，本身不帶任何資訊）做驗證，Token 存在 MySQL 並快取在 Redis，**沒有本地 Session**，天然支援水平擴展。這是微服務和容器化部署的基本前提。
 
 ### 多階段 Docker Build
 
-一個版本上的不一致要先交代：下面兩個 stage 都用 JDK/JRE **17** 映像，而第一篇的設定檔寫著 `REQUIRES Java 21`——在 17 的映像裡 `spring.threads.virtual.enabled` 會被忽略，Tomcat 仍是 200 條平台執行緒。要讓 Virtual Threads 真的生效，兩個 stage 都要換成 `-21` 版本（PR #228 後續的 commit 提到「129 tests pass (JDK 21)」，部署前請自行確認映像）。
+兩個 stage 都用 JDK 21，第一篇的 Virtual Threads 設定才會生效。
 
 ```dockerfile
 # Stage 1：用 Maven 編譯
-FROM maven:3.9-eclipse-temurin-17 AS builder
+FROM maven:3.9-eclipse-temurin-21 AS builder
 WORKDIR /build
 COPY pom.xml .
-RUN mvn dependency:go-offline -q   # 預先下載依賴（利用 Docker layer cache）
+# 先下載依賴：只要 pom.xml 沒變，這一層就能重用快取
+RUN mvn dependency:go-offline -q
 COPY src ./src
 RUN mvn package -DskipTests -q
 
 # Stage 2：只複製 JAR，不帶 Maven 工具和源碼
-FROM eclipse-temurin:17-jre-alpine  # Alpine 映像，比 ubuntu 小 80%
+FROM eclipse-temurin:21-jre-alpine
 WORKDIR /app
+# 不要用 root 執行
+RUN addgroup -S spring && adduser -S spring -G spring
+USER spring
 COPY --from=builder /build/target/*.jar app.jar
 
 # JVM 調校（針對容器環境）
-ENV JAVA_OPTS="-XX:+UseContainerSupport \
-               -XX:MaxRAMPercentage=75.0 \
-               -XX:+ExitOnOutOfMemoryError"
-# UseContainerSupport：JVM 讀取 Docker 的 cgroup 限制，而非主機記憶體
-# MaxRAMPercentage：使用容器最大記憶體的 75%（剩餘給 OS 和 off-heap）
+ENV JAVA_OPTS="-XX:MaxRAMPercentage=75.0 -XX:+ExitOnOutOfMemoryError"
+# JVM 預設就會讀取容器的 cgroup 限制（UseContainerSupport），不需要另外開啟
+# MaxRAMPercentage：heap 最多用容器記憶體的 75%（剩餘給 metaspace、執行緒與 off-heap）
 # ExitOnOutOfMemoryError：OOM 時讓 container 重啟，而不是讓 JVM 在殭屍狀態繼續跑
 
-ENTRYPOINT ["sh", "-c", "java $JAVA_OPTS -jar app.jar"]
+# exec 讓 java 取代 sh 成為 PID 1，docker stop 的 SIGTERM 才會送到 JVM
+ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar app.jar"]
 ```
 
 ---
@@ -735,7 +834,7 @@ Nginx（限速 + 負載均衡）
    ↓
 App Instance（Virtual Threads 處理 I/O 密集操作）
    ├── 讀取操作
-   │   ├── Redis 快取命中 → 直接回傳（微秒）
+   │   ├── Redis 快取命中 → 直接回傳
    │   └── 快取未命中
    │       ├── @Transactional(readOnly=true)
    │       └── LazyProxy + RoutingDataSource → MySQL Replica
@@ -744,8 +843,8 @@ App Instance（Virtual Threads 處理 I/O 密集操作）
        ├── Redisson 分散式鎖（per-user，fail-fast）
        │   └── tryLock 成功 → 繼續
        │       tryLock 失敗 → 立刻返回錯誤（保護執行緒池）
-       ├── @Transactional → MySQL Primary（HikariCP pool size=50）
-       └── Commit 後釋放鎖 + 同步更新 Redis 快取（@CacheEvict）
+       ├── TransactionTemplate → MySQL Primary（每個實例 pool size=20）
+       └── Commit 後釋放鎖；商品等有快取的資料另外 @CacheEvict
 ```
 
 ### 各層故障的影響分析
@@ -753,9 +852,9 @@ App Instance（Virtual Threads 處理 I/O 密集操作）
 | 元件故障 | 影響範圍 | 降級策略 |
 |---------|---------|---------|
 | Nginx 單點 | 全站不可用 | 多 Nginx 實例 + VIP（Keepalived） |
-| App 一個實例 | Nginx 自動將流量切到其他實例 | 健康檢查 + 自動剔除 |
-| Redis 故障 | 快取失效（讀壓力轉到 DB）、鎖失效（可能重複下單） | Redis Sentinel / Cluster |
-| MySQL Replica 故障 | 讀取全走 Primary，負載增加 | `@ConditionalOnProperty` 切回單一 DataSource |
+| App 一個實例 | 進行中的請求失敗，之後 Nginx 改送其他實例 | 開源版 Nginx 只有被動檢查（`max_fails`）：請求失敗後才暫時剔除 |
+| Redis 故障 | `@Cacheable` 預設會直接拋例外，不會自動改查 DB；取不到鎖，加入購物車與結帳都失敗 | 設定 `LoggingCacheErrorHandler` 讓快取錯誤退回查 DB；Redis Sentinel / Cluster |
+| MySQL Replica 故障 | 走 Replica 的讀取失敗，不會自動改走 Primary | 把 `app.datasource.replica.enabled` 改回 `false` 並重啟，或在路由層加健康檢查 |
 | MySQL Primary 故障 | 寫入不可用 | 手動或自動 promote Replica |
 
 ---
