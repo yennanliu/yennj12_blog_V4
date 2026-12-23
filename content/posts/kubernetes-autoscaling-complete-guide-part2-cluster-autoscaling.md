@@ -5,23 +5,24 @@ draft: false
 weight: 2
 authors: ["yen"]
 categories: ["all", "engineering", "infrastructure"]
-tags: ["Kubernetes", "K8S", "Autoscaling", "Cluster Autoscaler", "Karpenter", "EKS", "GKE", "Cloud Native", "Infrastructure", "Cost Optimization", "DevOps", "Cloud"]
-summary: "Part 2 of the Kubernetes Autoscaling series: Comprehensive guide to cluster-level autoscaling covering Cluster Autoscaler, Karpenter, cloud provider-specific solutions (EKS, GKE, AKS), and emerging technologies for intelligent node provisioning and cost optimization."
-description: "Part 2 of the Kubernetes Autoscaling series: Comprehensive guide to cluster-level autoscaling covering Cluster Autoscaler, Karpenter, cloud provider-specific solutions (EKS, GKE, AKS), and emerging technologies for intelligent node provisioning and cost optimization."
+tags: ["Kubernetes", "Autoscaling", "EKS", "GKE", "Infrastructure", "Cost Optimization", "DevOps", "Cloud"]
+description: "Scale nodes, not just pods: Cluster Autoscaler vs Karpenter, plus EKS, GKE and AKS native options, compared on node selection, bin packing and Spot support."
 readTime: "32 min"
 series: ["kubernetes-autoscaling-complete-guide"]
 ---
+
+> Versions, APIs and prices in this guide are as of 2025-11 (the post date); Kubernetes, Karpenter, KEDA and the AWS services change frequently — verify against the current docs.
 
 ## Series Overview
 
 This is **Part 2** of the Kubernetes Autoscaling Complete Guide series:
 
-- **[Part 1: Horizontal Pod Autoscaler](./kubernetes-autoscaling-complete-guide-part1-horizontal-pod-autoscaler.md)** - Application-level autoscaling with HPA, custom metrics, and KEDA
+- **[Part 1: Horizontal Pod Autoscaler](/posts/kubernetes-autoscaling-complete-guide-part1-horizontal-pod-autoscaler/)** - Application-level autoscaling with HPA, custom metrics, and KEDA
 - **Part 2 (This Post)**: Cluster Autoscaling & Cloud Providers - Infrastructure-level autoscaling with Cluster Autoscaler, Karpenter, and cloud-specific solutions
 
 ---
 
-While Horizontal Pod Autoscaler (HPA) manages application-level scaling by adjusting pod replicas (covered in [Part 1](./kubernetes-autoscaling-complete-guide-part1-horizontal-pod-autoscaler.md)), production Kubernetes environments require intelligent cluster-level autoscaling that dynamically provisions and deprovisions compute resources. This comprehensive guide explores advanced autoscaling strategies across node management, cloud provider integrations, and cutting-edge autoscaling technologies.
+While Horizontal Pod Autoscaler (HPA) manages application-level scaling by adjusting pod replicas (covered in [Part 1](/posts/kubernetes-autoscaling-complete-guide-part1-horizontal-pod-autoscaler/)), production Kubernetes environments require intelligent cluster-level autoscaling that dynamically provisions and deprovisions compute resources. This comprehensive guide explores advanced autoscaling strategies across node management, cloud provider integrations, and cutting-edge autoscaling technologies.
 
 ## The Complete Autoscaling Picture
 
@@ -61,15 +62,12 @@ Effective Kubernetes autoscaling operates across three interconnected layers:
 
 ### Why Cluster Autoscaling Matters
 
-**Business Impact:**
-
-| Metric | Without Cluster Autoscaling | With Cluster Autoscaling |
+| Aspect | Without Cluster Autoscaling | With Cluster Autoscaling |
 |--------|----------------------------|--------------------------|
-| **Infrastructure Costs** | Over-provisioned 24/7 | 40-60% cost reduction |
+| **Capacity** | Sized for peak, paid for 24/7 | Follows pod requests, within min/max bounds |
 | **Incident Response** | Manual node provisioning | Automated capacity addition |
-| **Resource Utilization** | 20-30% average utilization | 60-80% utilization |
 | **Scaling Time** | Hours (manual) | Minutes (automated) |
-| **Operational Burden** | High (capacity planning) | Low (self-managing) |
+| **Operational Burden** | High (capacity planning) | Lower (limits, PDBs and requests still need care) |
 
 ## Approach 1: Kubernetes Cluster Autoscaler (CA)
 
@@ -128,8 +126,11 @@ The Cluster Autoscaler is the official Kubernetes project that automatically adj
         "autoscaling:DescribeLaunchConfigurations",
         "autoscaling:DescribeScalingActivities",
         "autoscaling:DescribeTags",
+        "ec2:DescribeImages",
         "ec2:DescribeInstanceTypes",
-        "ec2:DescribeLaunchTemplateVersions"
+        "ec2:DescribeLaunchTemplateVersions",
+        "ec2:GetInstanceTypesFromInstanceRequirements",
+        "eks:DescribeNodegroup"
       ],
       "Resource": ["*"]
     },
@@ -137,16 +138,21 @@ The Cluster Autoscaler is the official Kubernetes project that automatically adj
       "Effect": "Allow",
       "Action": [
         "autoscaling:SetDesiredCapacity",
-        "autoscaling:TerminateInstanceInAutoScalingGroup",
-        "ec2:DescribeImages",
-        "ec2:GetInstanceTypesFromInstanceRequirements",
-        "eks:DescribeNodegroup"
+        "autoscaling:TerminateInstanceInAutoScalingGroup"
       ],
-      "Resource": ["*"]
+      "Resource": ["*"],
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/k8s.io/cluster-autoscaler/enabled": "true",
+          "aws:ResourceTag/k8s.io/cluster-autoscaler/my-cluster-name": "owned"
+        }
+      }
     }
   ]
 }
 ```
+
+The condition limits the two write actions to Auto Scaling groups that carry the tags from Step 2, so a compromised autoscaler cannot resize or terminate anything else in the account.
 
 **Step 2: Auto Scaling Group Tags**
 
@@ -154,17 +160,8 @@ The Cluster Autoscaler is the official Kubernetes project that automatically adj
 # Tag ASG for Cluster Autoscaler discovery
 aws autoscaling create-or-update-tags \
   --tags \
-    ResourceId=my-asg-name \
-    ResourceType=auto-scaling-group \
-    Key=k8s.io/cluster-autoscaler/enabled \
-    Value=true \
-    PropagateAtLaunch=false \
-  --tags \
-    ResourceId=my-asg-name \
-    ResourceType=auto-scaling-group \
-    Key=k8s.io/cluster-autoscaler/my-cluster-name \
-    Value=owned \
-    PropagateAtLaunch=false
+    ResourceId=my-asg-name,ResourceType=auto-scaling-group,Key=k8s.io/cluster-autoscaler/enabled,Value=true,PropagateAtLaunch=false \
+    ResourceId=my-asg-name,ResourceType=auto-scaling-group,Key=k8s.io/cluster-autoscaler/my-cluster-name,Value=owned,PropagateAtLaunch=false
 ```
 
 **Step 3: Cluster Autoscaler Deployment**
@@ -213,11 +210,11 @@ rules:
   resources: ["statefulsets", "replicasets", "daemonsets"]
   verbs: ["watch", "list", "get"]
 - apiGroups: ["storage.k8s.io"]
-  resources: ["storageclasses", "csinodes", "csidrivers", "csistoragecapacities"]
+  resources: ["storageclasses", "csinodes", "csidrivers", "csistoragecapacities", "volumeattachments"]
   verbs: ["watch", "list", "get"]
 - apiGroups: ["batch"]
-  resources: ["jobs", "cronjobs"]
-  verbs: ["watch", "list", "get"]
+  resources: ["jobs"]
+  verbs: ["watch", "list", "get", "patch"]
 - apiGroups: ["coordination.k8s.io"]
   resources: ["leases"]
   verbs: ["create"]
@@ -225,6 +222,37 @@ rules:
   resourceNames: ["cluster-autoscaler"]
   resources: ["leases"]
   verbs: ["get", "update"]
+
+---
+# Status report and the priority-expander ConfigMap
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cluster-autoscaler
+  namespace: kube-system
+rules:
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["create", "list", "watch"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  resourceNames: ["cluster-autoscaler-status", "cluster-autoscaler-priority-expander"]
+  verbs: ["delete", "get", "update", "watch"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cluster-autoscaler
+  namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: cluster-autoscaler
+subjects:
+- kind: ServiceAccount
+  name: cluster-autoscaler
+  namespace: kube-system
 
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -264,8 +292,8 @@ spec:
       priorityClassName: system-cluster-critical
       serviceAccountName: cluster-autoscaler
       containers:
-      # The CA minor version must match the cluster minor version (e.g. v1.28.x for EKS 1.28)
-      - image: registry.k8s.io/autoscaling/cluster-autoscaler:v1.28.2
+      # The CA minor version must match the cluster minor version (v1.33.x for the EKS 1.33 cluster in Part 3)
+      - image: registry.k8s.io/autoscaling/cluster-autoscaler:v1.33.0
         name: cluster-autoscaler
         resources:
           limits:
@@ -292,7 +320,7 @@ spec:
         # Advanced options
         - --max-node-provision-time=15m
         - --max-graceful-termination-sec=600
-        - --max-empty-bulk-delete=10
+        - --max-scale-down-parallelism=10
         - --max-total-unready-percentage=45
         - --ok-total-unready-count=3
         - --new-pod-scale-up-delay=0s
@@ -319,7 +347,7 @@ spec:
 | **most-pods** | Fit most pending pods | High pod density |
 | **priority** | User-defined priorities | Multi-tier workloads |
 | **random** | Random selection | Testing/development |
-| **price** | Lowest cost nodes | Budget-constrained |
+| **price** | Lowest cost nodes | Only on providers that implement pricing (GCE, not AWS) |
 
 **Scale-Down Configuration:**
 
@@ -332,7 +360,7 @@ spec:
 # Aggressive scale-down (dev/staging)
 --scale-down-delay-after-add=5m
 --scale-down-unneeded-time=5m
---scale-down-utilization-threshold=0.3   # Below 30% utilization
+--scale-down-utilization-threshold=0.7  # Below 70%: a HIGHER threshold makes more nodes removable
 ```
 
 ### Advanced: Multi-Node Group Configuration
@@ -341,16 +369,21 @@ spec:
 # Multiple node groups with different characteristics
 command:
 - ./cluster-autoscaler
-- --node-group-auto-discovery=asg:tag=k8s.io/cluster-autoscaler/enabled,k8s.io/cluster-autoscaler/my-cluster
+- --cloud-provider=aws
+# Priority first; least-waste breaks ties inside one priority level
+- --expander=priority,least-waste
 
-# Manual node group specification
+# Explicit node groups (use these or --node-group-auto-discovery, not both for the same ASG)
 - --nodes=1:10:my-cluster-general-asg      # General purpose
 - --nodes=0:20:my-cluster-spot-asg         # Spot instances
 - --nodes=0:5:my-cluster-gpu-asg           # GPU nodes
 - --nodes=2:8:my-cluster-memory-asg        # Memory-optimized
+```
 
-# Priority-based expander configuration
----
+The `priority` expander reads the ConfigMap below. The **highest** number wins, and only node groups that can actually fit the pending pod are compared, so a GPU pod still gets a GPU node. The name and namespace are fixed: the autoscaler looks for exactly this ConfigMap.
+
+```yaml
+# Priority-based expander configuration: prefer spot, GPU last
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -358,12 +391,14 @@ metadata:
   namespace: kube-system
 data:
   priorities: |
-    10:
-      - .*-spot-.*        # Prefer spot instances
-    50:
-      - .*-general-.*     # Then general purpose
     100:
-      - .*-gpu-.*         # GPU nodes last resort
+      - .*-spot-.*
+    50:
+      - .*-general-.*
+    20:
+      - .*-memory-.*
+    10:
+      - .*-gpu-.*
 ```
 
 ### Preventing Unwanted Scale-Down
@@ -405,7 +440,7 @@ spec:
 | **Mature & Stable** | 5+ years production use | Battle-tested reliability |
 | **Cloud-Agnostic** | Works on all major clouds | Portability across providers |
 | **Active Community** | Official CNCF project | Regular updates, wide support |
-| **Cost Optimization** | Automatic scale-down | 40-60% infrastructure savings |
+| **Cost Optimization** | Automatic scale-down | Depends on how idle the cluster was before |
 | **PDB Awareness** | Respects disruption budgets | Safe scaling operations |
 
 **Limitations:**
@@ -506,8 +541,8 @@ CLUSTER AUTOSCALER APPROACH:
 ┌─────────────────────────────────────────────────────┐
 │  Pending Pod → Check ASGs → Select ASG → Scale ASG │
 │      ↓             ↓            ↓           ↓       │
-│  Fixed      Pre-defined    Limited     Slow (3-5    │
-│  Node Types   Configs      Choices      minutes)    │
+│  Fixed      Pre-defined    Limited     ASG launches │
+│  Node Types   Configs      Choices     the instance │
 └─────────────────────────────────────────────────────┘
 
 KARPENTER APPROACH:
@@ -515,7 +550,7 @@ KARPENTER APPROACH:
 │  Pending Pod → Analyze Needs → Provision Exactly    │
 │      ↓              ↓               ↓                │
 │  Dynamic      Pod Requests    Right-sized           │
-│  Selection    Constraints     Node (30-60s)         │
+│  Selection    Constraints     Node via EC2 Fleet    │
 └─────────────────────────────────────────────────────┘
 ```
 
@@ -524,7 +559,7 @@ KARPENTER APPROACH:
 1. **Just-in-Time Provisioning**: Creates nodes tailored to pending pods
 2. **No Node Groups**: Direct EC2 API interaction
 3. **Bin-Packing Optimization**: Intelligent consolidation
-4. **Fast Provisioning**: 30-60 second node startup
+4. **Fast Provisioning**: Launches instances directly instead of waiting for an ASG to react
 5. **Spot Optimization**: Intelligent diversification
 
 ### Architecture Overview
@@ -576,7 +611,23 @@ export AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output tex
 # https://github.com/aws/karpenter-provider-aws/releases
 export KARPENTER_VERSION="<latest-1.x-release>"
 
-# Create Karpenter IAM role
+# 1. The project's CloudFormation template creates the node role
+#    (KarpenterNodeRole-<cluster>), the least-privilege controller policies, and the
+#    SQS interruption queue (named after the cluster) with its EventBridge rules
+curl -fsSL "https://raw.githubusercontent.com/aws/karpenter-provider-aws/v${KARPENTER_VERSION}/website/content/en/preview/getting-started/getting-started-with-karpenter/cloudformation.yaml" \
+  -o karpenter-cfn.yaml
+aws cloudformation deploy \
+  --stack-name "Karpenter-${CLUSTER_NAME}" \
+  --template-file karpenter-cfn.yaml \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --parameter-overrides "ClusterName=${CLUSTER_NAME}"
+
+# 2. Controller role, assumable only by the karpenter ServiceAccount (IRSA).
+#    The cluster needs an IAM OIDC provider (CDK creates one; otherwise use
+#    `eksctl utils associate-iam-oidc-provider`)
+export OIDC_PROVIDER=$(aws eks describe-cluster --name ${CLUSTER_NAME} \
+  --query "cluster.identity.oidc.issuer" --output text | sed 's|https://||')
+
 cat <<EOF > karpenter-controller-trust-policy.json
 {
   "Version": "2012-10-17",
@@ -584,13 +635,13 @@ cat <<EOF > karpenter-controller-trust-policy.json
     {
       "Effect": "Allow",
       "Principal": {
-        "Federated": "arn:aws:iam::${AWS_ACCOUNT_ID}:oidc-provider/oidc.eks.${AWS_REGION}.amazonaws.com/id/OIDC_ID"
+        "Federated": "arn:aws:iam::${AWS_ACCOUNT_ID}:oidc-provider/${OIDC_PROVIDER}"
       },
       "Action": "sts:AssumeRoleWithWebIdentity",
       "Condition": {
         "StringEquals": {
-          "oidc.eks.${AWS_REGION}.amazonaws.com/id/OIDC_ID:aud": "sts.amazonaws.com",
-          "oidc.eks.${AWS_REGION}.amazonaws.com/id/OIDC_ID:sub": "system:serviceaccount:karpenter:karpenter"
+          "${OIDC_PROVIDER}:aud": "sts.amazonaws.com",
+          "${OIDC_PROVIDER}:sub": "system:serviceaccount:karpenter:karpenter"
         }
       }
     }
@@ -598,15 +649,30 @@ cat <<EOF > karpenter-controller-trust-policy.json
 }
 EOF
 
-# Create IAM role
 aws iam create-role \
   --role-name KarpenterControllerRole-${CLUSTER_NAME} \
   --assume-role-policy-document file://karpenter-controller-trust-policy.json
 
-# Attach policies
-aws iam attach-role-policy \
-  --role-name KarpenterControllerRole-${CLUSTER_NAME} \
-  --policy-arn arn:aws:iam::${AWS_ACCOUNT_ID}:policy/KarpenterControllerPolicy
+# Attach every managed policy the stack created (newer releases split them into several)
+for policy_arn in $(aws cloudformation describe-stack-resources \
+    --stack-name "Karpenter-${CLUSTER_NAME}" \
+    --query "StackResources[?ResourceType=='AWS::IAM::ManagedPolicy'].PhysicalResourceId" \
+    --output text | tr '\t' '\n'); do
+  aws iam attach-role-policy \
+    --role-name KarpenterControllerRole-${CLUSTER_NAME} \
+    --policy-arn "$policy_arn"
+done
+
+# 3. Let nodes that use the node role join the cluster
+aws eks create-access-entry \
+  --cluster-name ${CLUSTER_NAME} \
+  --principal-arn arn:aws:iam::${AWS_ACCOUNT_ID}:role/KarpenterNodeRole-${CLUSTER_NAME} \
+  --type EC2_LINUX
+
+# 4. Tag the private subnets and the node security group so the EC2NodeClass can find them
+aws ec2 create-tags \
+  --resources <private-subnet-ids> <node-security-group-id> \
+  --tags Key=karpenter.sh/discovery,Value=${CLUSTER_NAME}
 ```
 
 **Step 2: Install Karpenter via Helm**
@@ -629,6 +695,8 @@ helm upgrade --install karpenter oci://public.ecr.aws/karpenter/karpenter \
 ```
 
 **Step 3: Create NodePool Configuration**
+
+Replace `${CLUSTER_NAME}` before applying, for example with `envsubst < nodepool.yaml | kubectl apply -f -`.
 
 ```yaml
 apiVersion: karpenter.sh/v1
@@ -689,10 +757,9 @@ spec:
   amiSelectorTerms:
   - alias: al2023@latest
 
-  # v1: kubelet settings moved from the NodePool to the EC2NodeClass
-  kubelet:
-    clusterDNS: ["10.100.0.10"]
-    maxPods: 110
+  # v1: kubelet settings moved from the NodePool to the EC2NodeClass (spec.kubelet).
+  # The defaults are right for most clusters: Karpenter discovers the cluster DNS IP, and
+  # raising maxPods to 110 needs VPC CNI prefix delegation or pods run out of IPs.
 
   # Subnet discovery
   subnetSelectorTerms:
@@ -704,8 +771,8 @@ spec:
   - tags:
       karpenter.sh/discovery: ${CLUSTER_NAME}
 
-  # IAM instance profile
-  instanceProfile: KarpenterNodeInstanceProfile-${CLUSTER_NAME}
+  # Node role from the CloudFormation stack; Karpenter manages the instance profile
+  role: KarpenterNodeRole-${CLUSTER_NAME}
 
   # No custom userData needed: Karpenter generates the AL2023 (nodeadm)
   # bootstrap config itself. /etc/eks/bootstrap.sh only exists on AL2 AMIs.
@@ -723,7 +790,7 @@ spec:
   metadataOptions:
     httpEndpoint: enabled
     httpProtocolIPv6: disabled
-    httpPutResponseHopLimit: 2
+    httpPutResponseHopLimit: 1   # Pods cannot reach the node role's credentials
     httpTokens: required
 
   # Tags applied to EC2 instances
@@ -735,7 +802,7 @@ spec:
 
 ### Advanced: Multi-NodePool Strategy
 
-**Production-Ready Multi-Tier Configuration:**
+**Multi-Tier Configuration** (the `general` and `gpu` EC2NodeClasses follow the `default` one above):
 
 ```yaml
 # General purpose workloads (spot-optimized)
@@ -836,10 +903,10 @@ spec:
         values: ["on-demand", "spot"]
       - key: karpenter.k8s.aws/instance-family
         operator: In
-        values: ["p3", "p4", "g5"]
-      - key: node.kubernetes.io/instance-type
+        values: ["g5", "g6"]
+      - key: karpenter.k8s.aws/instance-size
         operator: In
-        values: ["p3.2xlarge", "g5.xlarge", "g5.2xlarge"]
+        values: ["xlarge", "2xlarge"]
       nodeClassRef:
         group: karpenter.k8s.aws
         kind: EC2NodeClass
@@ -905,7 +972,13 @@ metadata:
   name: web-app
 spec:
   replicas: 10
+  selector:
+    matchLabels:
+      app: web-app
   template:
+    metadata:
+      labels:
+        app: web-app
     spec:
       # Select spot nodes
       nodeSelector:
@@ -928,14 +1001,21 @@ spec:
             memory: "1Gi"
 
 ---
-# Critical database workload
+# Critical database workload (storage and replication omitted)
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: database
 spec:
+  serviceName: database
   replicas: 3
+  selector:
+    matchLabels:
+      app: database
   template:
+    metadata:
+      labels:
+        app: database
     spec:
       # Force on-demand nodes
       nodeSelector:
@@ -970,7 +1050,7 @@ spec:
 
 ### Karpenter Best Practices
 
-**1. Consolidation Configuration:**
+**1. Consolidation Configuration** (pick one):
 
 ```yaml
 # Aggressive consolidation (cost-optimized)
@@ -1024,18 +1104,18 @@ requirements:
 
 | Benefit | Description | Impact |
 |---------|-------------|--------|
-| **Fast Provisioning** | 30-60s vs 3-5min | 5x faster scale-out |
-| **Cost Optimization** | Right-sized nodes | 20-40% additional savings |
+| **Fast Provisioning** | No ASG in the path; time is EC2 launch plus node bootstrap | Faster scale-out |
+| **Cost Optimization** | Right-sized nodes | Less unused capacity per node |
 | **No Node Groups** | Direct EC2 API | Simplified management |
 | **Intelligent Consolidation** | Automatic bin-packing | Continuous optimization |
-| **Spot Optimization** | Diversification + handling | 70-90% cost reduction |
+| **Spot Optimization** | Diversification + handling | Up to 90% off On-Demand (AWS list claim; varies by type and AZ) |
 | **Just-in-Time** | Provisions exact needs | Eliminates waste |
 
 **Limitations:**
 
 | Challenge | Impact | Consideration |
 |-----------|--------|---------------|
-| **AWS-Specific** | EKS only (currently) | Not portable to other clouds |
+| **Provider-Specific** | Originated on AWS; an Azure provider (AKS node auto-provisioning) also exists | Not a drop-in across every cloud |
 | **Newer Technology** | Less battle-tested | Thorough testing required |
 | **Complexity** | More configuration options | Learning curve |
 | **Breaking Changes** | Rapid API evolution | Stay updated on versions |
@@ -1052,44 +1132,45 @@ requirements:
 
 **Migration Path from Cluster Autoscaler:**
 
-```bash
-# Phase 1: Deploy Karpenter alongside Cluster Autoscaler
-# Phase 2: Create NodePools for new workloads
-# Phase 3: Gradually migrate workloads to Karpenter nodes
-# Phase 4: Scale down old ASGs
-# Phase 5: Remove Cluster Autoscaler
+Both controllers react to unschedulable pods, so running them against the same workloads provisions capacity twice. Keep the overlap short:
 
-# Coexistence example
-kubectl label nodes -l eks.amazonaws.com/nodegroup=old-ng \
-  karpenter.sh/managed=false
+```bash
+# 1. Install Karpenter (steps above) and create the NodePools
+
+# 2. Stop Cluster Autoscaler before relying on Karpenter
+kubectl scale deployment cluster-autoscaler -n kube-system --replicas=0
+
+# 3. Shrink the old node group in steps; evicted pods become pending and Karpenter
+#    provisions for them. Keep enough managed nodes to run Karpenter itself.
+aws eks update-nodegroup-config \
+  --cluster-name ${CLUSTER_NAME} \
+  --nodegroup-name old-ng \
+  --scaling-config minSize=2,maxSize=2,desiredSize=2
+
+# 4. Once stable, remove Cluster Autoscaler
+kubectl delete deployment cluster-autoscaler -n kube-system
 ```
 
 ### Monitoring Karpenter
 
-```yaml
-# Prometheus metrics
-apiVersion: v1
-kind: Service
-metadata:
-  name: karpenter-metrics
-  namespace: karpenter
-spec:
-  selector:
-    app.kubernetes.io/name: karpenter
-  ports:
-  - port: 8080
-    name: metrics
+The chart already creates the metrics Service. Turn on its ServiceMonitor instead of writing one:
 
----
-# Key Karpenter metrics
-karpenter_nodes_created
-karpenter_nodes_terminated
+```bash
+helm upgrade karpenter oci://public.ecr.aws/karpenter/karpenter \
+  --namespace karpenter --version ${KARPENTER_VERSION} --reuse-values \
+  --set serviceMonitor.enabled=true \
+  --set serviceMonitor.additionalLabels.release=prometheus
+```
+
+Key metrics (v1 names, from the [Karpenter metrics reference](https://karpenter.sh/docs/reference/metrics/)):
+
+```
+karpenter_nodeclaims_created_total
+karpenter_nodeclaims_terminated_total
 karpenter_pods_state
-karpenter_disruption_decisions_total
-karpenter_interruption_received_messages
-
-# Grafana dashboard
-# https://github.com/aws/karpenter/tree/main/website/content/en/preview/getting-started/getting-started-with-karpenter/grafana-dashboard
+karpenter_voluntary_disruption_decisions_total
+karpenter_interruption_received_messages_total
+karpenter_cloudprovider_instance_type_offering_available
 ```
 
 ## Approach 3: AWS EKS-Specific Autoscaling
@@ -1103,7 +1184,8 @@ karpenter_interruption_received_messages
 import * as eks from 'aws-cdk-lib/aws-eks';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 
-// Create managed node group with autoscaling
+// The group only defines the bounds. Nothing scales it until Cluster Autoscaler
+// (or an equivalent) runs in the cluster.
 const nodeGroup = cluster.addNodegroupCapacity('standard-nodes', {
   instanceTypes: [
     ec2.InstanceType.of(ec2.InstanceClass.M5, ec2.InstanceSize.LARGE),
@@ -1117,7 +1199,7 @@ const nodeGroup = cluster.addNodegroupCapacity('standard-nodes', {
   capacityType: eks.CapacityType.SPOT,
 
   // Scaling configuration
-  amiType: eks.NodegroupAmiType.AL2_X86_64,
+  amiType: eks.NodegroupAmiType.AL2023_X86_64_STANDARD, // No AL2 AMIs for EKS 1.33+
   diskSize: 50,
 
   // Labels and taints
@@ -1125,10 +1207,8 @@ const nodeGroup = cluster.addNodegroupCapacity('standard-nodes', {
     'workload-type': 'general',
   },
 
-  // Remote access
-  remoteAccess: {
-    sshKeyName: 'my-key',
-  },
+  // No remoteAccess: a key without source security groups opens SSH to 0.0.0.0/0.
+  // Use SSM Session Manager instead.
 });
 ```
 
@@ -1138,23 +1218,21 @@ const nodeGroup = cluster.addNodegroupCapacity('standard-nodes', {
 
 **Fully Managed Compute:**
 
-```yaml
-# EKS Auto Mode removes need for node management entirely
-# AWS manages:
-# - Node provisioning
-# - Auto-scaling
-# - Security patching
-# - Capacity optimization
+AWS runs node provisioning, scaling, patching and consolidation. Compute, block storage and load balancing must be enabled together, and the cluster and node roles must already exist with the Auto Mode managed policies attached.
 
-# Enable during cluster creation
-# (Auto Mode requires compute, block storage and load balancing to be enabled together;
-#  role/subnet flags omitted for brevity)
+```bash
 aws eks create-cluster \
   --name my-cluster \
-  --compute-config enabled=true \
+  --role-arn arn:aws:iam::<ACCOUNT_ID>:role/<auto-mode-cluster-role> \
+  --resources-vpc-config subnetIds=<subnet-a>,<subnet-b> \
+  --access-config authenticationMode=API \
+  --no-bootstrap-self-managed-addons \
+  --compute-config '{"enabled":true,"nodePools":["general-purpose","system"],"nodeRoleArn":"arn:aws:iam::<ACCOUNT_ID>:role/<auto-mode-node-role>"}' \
   --kubernetes-network-config '{"elasticLoadBalancing":{"enabled":true}}' \
   --storage-config '{"blockStorage":{"enabled":true}}'
+```
 
+```yaml
 # Workload specifications drive capacity
 apiVersion: apps/v1
 kind: Deployment
@@ -1162,10 +1240,17 @@ metadata:
   name: app
 spec:
   replicas: 10
+  selector:
+    matchLabels:
+      app: app
   template:
+    metadata:
+      labels:
+        app: app
     spec:
       containers:
       - name: app
+        image: myapp:v1.0
         resources:
           requests:
             cpu: "1000m"
@@ -1177,27 +1262,18 @@ spec:
 
 **Serverless Kubernetes:**
 
-```yaml
-# Fargate profile
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: fargate-profile
-data:
-  profile: |
-    {
-      "fargateProfileName": "serverless-apps",
-      "selectors": [
-        {
-          "namespace": "serverless",
-          "labels": {
-            "compute-type": "fargate"
-          }
-        }
-      ]
-    }
+A Fargate profile is an EKS API object, not a Kubernetes resource. Pods that match its selectors run on Fargate (private subnets only):
 
----
+```bash
+aws eks create-fargate-profile \
+  --cluster-name my-cluster \
+  --fargate-profile-name serverless-apps \
+  --pod-execution-role-arn arn:aws:iam::<ACCOUNT_ID>:role/<fargate-pod-execution-role> \
+  --subnets <private-subnet-a> <private-subnet-b> \
+  --selectors 'namespace=serverless,labels={compute-type=fargate}'
+```
+
+```yaml
 # Pods automatically run on Fargate
 apiVersion: v1
 kind: Pod
@@ -1217,7 +1293,7 @@ spec:
 # No node management needed!
 ```
 
-**Fargate Pricing Model:**
+**Fargate Pricing Model** (us-east-1 Linux/x86 list price, checked 2026-12):
 
 ```
 Cost = (vCPU × $0.04048/hour) + (GB RAM × $0.004445/hour)
@@ -1228,7 +1304,10 @@ Example:
                  = $0.09874 per hour
                  = $71/month (24/7)
 
-vs EC2 t3.medium (2vCPU, 4GB) = $30/month
+vs EC2 t3.medium (2vCPU, 4GB) = $0.0416/hour = $30/month (720 hours)
+
+EKS adds 256 MB to each pod's memory request and rounds up to the next Fargate size,
+so a pod that requests exactly 4 GB is billed for 5 GB.
 
 Fargate Cost-Effective When:
 - Intermittent workloads (not 24/7)
@@ -1242,7 +1321,7 @@ Fargate Cost-Effective When:
 
 **Native GKE Integration:**
 
-```yaml
+```bash
 # GKE cluster with autoscaling
 gcloud container clusters create my-cluster \
   --enable-autoscaling \
@@ -1262,12 +1341,18 @@ gcloud container clusters create my-cluster \
 
 **Intelligent Node Pool Creation:**
 
-```yaml
+```bash
 # GKE automatically creates node pools based on workload needs
 gcloud container clusters update my-cluster \
   --enable-autoprovisioning \
   --autoprovisioning-config-file=config.yaml
 
+# The scale-down profile is a cluster flag, not part of config.yaml
+gcloud container clusters update my-cluster \
+  --autoscaling-profile=optimize-utilization   # or balanced
+```
+
+```yaml
 # config.yaml
 resourceLimits:
 - resourceType: cpu
@@ -1276,11 +1361,9 @@ resourceLimits:
 - resourceType: memory
   minimum: 1
   maximum: 1000
-- resourceType: nvidia-tesla-k80
+- resourceType: nvidia-l4
   minimum: 0
   maximum: 4
-
-autoscalingProfile: OPTIMIZE_UTILIZATION  # or BALANCED
 
 management:
   autoUpgrade: true
@@ -1322,24 +1405,7 @@ kubectl apply -f deployment.yaml
 # - Handles node upgrades
 ```
 
-**Autopilot Pricing:**
-
-```
-Cost = Sum of pod resource requests
-
-Example Deployment:
-10 pods × (0.5 vCPU + 1GB RAM)
-= 5 vCPU + 10GB RAM
-= (5 × $0.04208) + (10 × $0.00463)
-= $0.2104 + $0.0463
-= $0.2567 per hour
-= $185/month
-
-Includes:
-- Compute resources
-- GKE management fee
-- Networking egress (within limits)
-```
+**Autopilot Pricing:** general-purpose Autopilot pods are billed on the CPU, memory and ephemeral storage they *request*, whether or not they use it, plus the per-cluster management fee and egress. Right-sizing requests (Part 5) therefore cuts the bill directly. Unit prices vary by region and compute class; see the [GKE pricing page](https://cloud.google.com/kubernetes-engine/pricing).
 
 ### Pros and Cons
 
@@ -1351,7 +1417,7 @@ Includes:
 | **Autopilot Mode** | Zero node management |
 | **Integrated Monitoring** | Built-in Cloud Monitoring |
 | **Fast Provisioning** | GCE startup optimization |
-| **Preemptible VM Support** | 80% cost savings |
+| **Spot VM Support** | Discounted capacity that can be reclaimed at any time |
 
 **Limitations:**
 
@@ -1423,118 +1489,42 @@ spec:
 | Feature | EKS | GKE | AKS |
 |---------|-----|-----|-----|
 | **Cluster Autoscaler** | ✅ Standard | ✅ Standard | ✅ Standard |
-| **Advanced Autoscaler** | Karpenter | NAP | Standard CA |
+| **Advanced Autoscaler** | Karpenter | Node auto-provisioning (NAP) | Node auto-provisioning (Karpenter-based) |
 | **Serverless Pods** | Fargate | Autopilot | ACI Virtual Nodes |
 | **Fully Managed** | EKS Auto Mode | Autopilot | AKS Automatic |
-| **Spot Instance Support** | ✅ Excellent | ✅ Preemptible | ✅ Spot VMs |
-| **Provisioning Speed** | 2-5 min (30s Karpenter) | 1-3 min | 2-4 min |
-| **Cost Optimization** | Karpenter best-in-class | NAP intelligent | Standard |
-| **Multi-Architecture** | ✅ ARM64 support | ✅ ARM64 support | Limited |
+| **Spot Instance Support** | ✅ Excellent | ✅ Spot VMs | ✅ Spot VMs |
+| **Multi-Architecture** | ✅ ARM64 support | ✅ ARM64 support | ✅ ARM64 support |
 
-## Emerging Autoscaling Technologies
+## Testing Without Real Nodes: KWOK
 
-### 1. Kamaji (Multi-Tenant Control Planes)
-
-```yaml
-# Virtual control plane per tenant
-apiVersion: kamaji.clastix.io/v1alpha1
-kind: TenantControlPlane
-metadata:
-  name: tenant-a
-spec:
-  controlPlane:
-    deployment:
-      replicas: 2
-  network:
-    serviceType: LoadBalancer
-  addons:
-    coreDNS: {}
-    konnectivity: {}
-
-# Each tenant gets isolated autoscaling
-```
-
-### 2. Kwok (Kubernetes WithOut Kubelet)
+[KWOK](https://kwok.sigs.k8s.io/) (Kubernetes WithOut Kubelet) simulates nodes, so you can exercise scheduling and autoscaling logic at large node counts without paying for instances:
 
 ```bash
-# Simulate thousands of nodes for testing autoscaling
 kwok \
   --kubeconfig=~/.kube/config \
   --manage-all-nodes=false \
-  --manage-nodes-with-annotation-selector=kwok.x-k8s.io/node=fake \
-  --disregard-status-with-annotation-selector=kwok.x-k8s.io/status=custom
-
-# Test autoscaling logic without real infrastructure cost
-```
-
-### 3. Volcano (Batch Job Scheduling)
-
-```yaml
-# Advanced scheduling for ML/batch workloads
-apiVersion: batch.volcano.sh/v1alpha1
-kind: Job
-metadata:
-  name: ml-training
-spec:
-  minAvailable: 4
-  schedulerName: volcano
-  policies:
-  - event: PodEvicted
-    action: RestartJob
-  tasks:
-  - replicas: 8
-    name: worker
-    template:
-      spec:
-        containers:
-        - name: worker
-          image: ml-trainer:v1.0
-          resources:
-            requests:
-              nvidia.com/gpu: 1
-
-# Volcano coordinates autoscaling with job scheduling
+  --manage-nodes-with-annotation-selector=kwok.x-k8s.io/node=fake
 ```
 
 ## Production Best Practices
 
 ### 1. Hybrid Autoscaling Strategy
 
-```yaml
-# Baseline: Cluster Autoscaler for stability
-# Dynamic: Karpenter for optimization
-# Serverless: Fargate/Autopilot for burstiness
-
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: autoscaling-strategy
-data:
-  strategy: |
-    Tier 1 (Critical): On-demand nodes, Cluster Autoscaler
-    Tier 2 (Standard): Mix spot/on-demand, Karpenter
-    Tier 3 (Batch): Pure spot, Karpenter with aggressive consolidation
-    Tier 4 (Burst): Fargate/Autopilot, scale-to-zero
-```
+| Tier | Capacity | Scaled by |
+|------|----------|-----------|
+| **Critical** | On-demand nodes | Fixed-size managed node group, or an on-demand NodePool |
+| **Standard** | Mixed spot / on-demand | Karpenter |
+| **Batch** | Spot only | Karpenter with aggressive consolidation |
+| **Burst** | Fargate / Autopilot | One pod, one unit of capacity |
 
 ### 2. Cost Optimization Tactics
 
-```yaml
-# Multi-dimensional cost optimization
-priorities:
-  1. Spot instances (70-90% savings)
-  2. Right-sizing via Karpenter
-  3. Consolidation during low traffic
-  4. Reserved instances for baseline
-  5. Savings Plans for predictable workloads
+In the order most clusters should try them:
 
-# Example cost breakdown
-baseline: 10 on-demand nodes (reserved) = $1,500/month
-dynamic: 0-50 spot nodes (Karpenter) = $500-3000/month
-burst: Fargate for spikes = $200/month
-Total: $2,200-4,700/month vs $15,000 static
-Savings: 68-85%
-```
+1. Right-size requests (Part 5); every later step multiplies this one
+2. Consolidate during low traffic
+3. Move interruption-tolerant workloads to spot
+4. Cover the remaining steady baseline with Savings Plans or Reserved Instances
 
 ### 3. Monitoring and Alerting
 
@@ -1558,21 +1548,23 @@ spec:
         summary: "Cluster near full capacity"
 
     - alert: HighSpotInterruptionRate
-      expr: rate(karpenter_interruption_received_messages[5m]) > 0.1
+      expr: |
+        sum(increase(karpenter_interruption_received_messages_total{message_type="spot_interrupted"}[15m])) > 5
       annotations:
         summary: "High spot interruption rate"
 
     - alert: AutoscalingDisabled
-      expr: up{job="cluster-autoscaler"} == 0
+      expr: up{job="cluster-autoscaler"} == 0 or absent(up{job="cluster-autoscaler"})
       for: 5m
       annotations:
         summary: "Cluster autoscaler is down"
 
     - alert: NodeProvisioningDelayed
+      # kube_pod_status_unschedulable comes from kube-state-metrics
       expr: |
-        sum(karpenter_pending_pods_total) > 10
-        AND
-        rate(karpenter_nodes_created[5m]) == 0
+        sum(kube_pod_status_unschedulable) > 10
+        and
+        sum(increase(karpenter_nodeclaims_created_total[10m])) == 0
       for: 10m
       annotations:
         summary: "Nodes not provisioning despite pending pods"
@@ -1581,23 +1573,21 @@ spec:
 ### 4. Testing Autoscaling
 
 ```bash
-# Load testing script
-#!/bin/bash
-
 # Test scale-up
 kubectl run load-generator-1 --image=busybox:1.28 \
-  --restart=Never --rm -i --tty -- /bin/sh -c \
-  "while true; do wget -q -O- http://test-service; sleep 0.01; done" &
+  --restart=Never -- /bin/sh -c \
+  "while true; do wget -q -O- http://test-service; sleep 0.01; done"
 
 # Monitor scaling
 watch -n 5 'kubectl get nodes; kubectl get hpa; kubectl top nodes'
 
 # Test scale-down
-# Stop load and observe consolidation
+kubectl delete pod load-generator-1   # then observe consolidation
 
 # Test spot interruption (Karpenter)
-# Manually terminate spot instance to verify graceful handling
-aws ec2 terminate-instances --instance-ids i-xxxxx
+# terminate-instances skips the two-minute notice, so it does not test the interruption
+# queue. Use an AWS FIS experiment with the aws:ec2:send-spot-instance-interruptions action
+aws fis start-experiment --experiment-template-id <template-id>
 
 # Verify:
 # - New node provisions
@@ -1610,14 +1600,14 @@ aws ec2 terminate-instances --instance-ids i-xxxxx
 For comprehensive Kubernetes knowledge, explore these related posts:
 
 ### Horizontal Pod Autoscaling
-- **[Part 1: Horizontal Pod Autoscaler](./kubernetes-autoscaling-complete-guide-part1-horizontal-pod-autoscaler.md)** - Deep dive into HPA, KEDA, custom metrics, and event-driven autoscaling
+- **[Part 1: Horizontal Pod Autoscaler](/posts/kubernetes-autoscaling-complete-guide-part1-horizontal-pod-autoscaler/)** - Deep dive into HPA, KEDA, custom metrics, and event-driven autoscaling
 
 ### Kubernetes Fundamentals
-- **[Kubernetes Complete Guide (Part 1): Introduction](./kubernetes-complete-guide-part1-introduction-zh.md)** - Architecture, concepts, installation (Traditional Chinese)
-- **[Kubernetes Complete Guide (Part 3): Advanced Features](./kubernetes-complete-guide-part3-advanced-zh.md)** - RBAC, monitoring, production practices (Traditional Chinese)
+- **[Kubernetes Complete Guide (Part 1): Introduction](/posts/kubernetes-complete-guide-part1-introduction-zh/)** - Architecture, concepts, installation (Traditional Chinese)
+- **[Kubernetes Complete Guide (Part 3): Advanced Features](/posts/kubernetes-complete-guide-part3-advanced-zh/)** - RBAC, monitoring, production practices (Traditional Chinese)
 
 ### Production Kubernetes
-- **[Building Production Kubernetes Platform on AWS EKS](./building-production-kubernetes-platform-aws-eks-cdk.md)** - Complete EKS architecture with CDK implementation
+- **[Building Production Kubernetes Platform on AWS EKS](/posts/building-production-kubernetes-platform-aws-eks-cdk/)** - Complete EKS architecture with CDK implementation
 
 ## Conclusion
 
@@ -1647,7 +1637,7 @@ Cluster-level autoscaling has evolved significantly, offering multiple approache
 
 1. **Layer Your Autoscaling**: Combine pod (HPA) and cluster autoscaling
 2. **Start Simple**: Begin with Cluster Autoscaler, evolve to Karpenter/cloud solutions
-3. **Embrace Spot/Preemptible**: 70-90% cost savings possible
+3. **Embrace Spot**: the largest unit-price discount, for workloads that tolerate interruption
 4. **Monitor Comprehensively**: Autoscaling health is critical
 5. **Test Under Load**: Validate behavior before production
 

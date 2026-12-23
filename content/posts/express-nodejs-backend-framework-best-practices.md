@@ -2,16 +2,16 @@
 title: "Express.js Best Practices: Building Production-Ready Node.js Backend Applications"
 date: 2025-11-30T11:00:00Z
 draft: false
-description: "Master Express.js development with comprehensive best practices covering configuration, middleware, routing, security, error handling, and performance optimization. Learn to build scalable, maintainable, and secure Node.js backend applications."
+description: "Structure a production Express.js API in TypeScript: config, middleware pipelines, routing, service layers, error handling, security, testing and deployment."
 categories: ["all", "engineering"]
-tags: ["Express.js", "Node.js", "Backend", "REST API", "Middleware", "Security", "Best Practices", "Web Development", "JavaScript", "TypeScript"]
+tags: ["Node.js", "Backend", "REST API", "Security", "Best Practices", "JavaScript", "TypeScript"]
 authors: ["yen"]
 readTime: "29 min"
 ---
 
 ## 🎯 Introduction
 
-Express.js is the de facto standard web framework for Node.js, powering millions of applications worldwide. Its minimalist, unopinionated design provides flexibility, but also requires developers to make crucial architectural decisions to build production-ready applications.
+Express.js is one of the most widely used web frameworks for Node.js. Its minimalist, unopinionated design provides flexibility, but also requires developers to make crucial architectural decisions to build production-ready applications.
 
 This comprehensive guide explores Express.js best practices across multiple dimensions:
 
@@ -23,6 +23,8 @@ This comprehensive guide explores Express.js best practices across multiple dime
 - **Performance Optimization**: Making your Express app fast and efficient
 - **Testing**: Ensuring reliability through comprehensive testing
 - **Deployment**: Production-ready deployment strategies
+
+The example is one application: a user API on Express 4 with MongoDB (through Mongoose) and Redis. File names in the code blocks match the project tree below.
 
 > 💡 **Core Philosophy**: "Express.js provides the foundation—your architecture decisions determine whether you build a maintainable, scalable application or a tangled mess of code"
 
@@ -39,41 +41,34 @@ express-api/
 │   │   └── logger.ts
 │   ├── middleware/          # Custom middleware
 │   │   ├── auth.ts
+│   │   ├── cache.ts
 │   │   ├── errorHandler.ts
 │   │   ├── requestLogger.ts
 │   │   └── validation.ts
 │   ├── routes/              # Route definitions
 │   │   ├── index.ts
 │   │   ├── users.ts
-│   │   ├── posts.ts
-│   │   └── auth.ts
+│   │   ├── auth.ts
+│   │   └── health.ts
 │   ├── controllers/         # Request handlers
-│   │   ├── userController.ts
-│   │   ├── postController.ts
-│   │   └── authController.ts
+│   │   └── userController.ts
 │   ├── services/            # Business logic
 │   │   ├── userService.ts
-│   │   ├── postService.ts
-│   │   └── emailService.ts
+│   │   └── authService.ts
 │   ├── models/              # Data models
-│   │   ├── User.ts
-│   │   └── Post.ts
-│   ├── types/               # TypeScript types
-│   │   ├── express.d.ts
-│   │   └── models.ts
+│   │   └── User.ts
 │   ├── utils/               # Utility functions
 │   │   ├── validation.ts
-│   │   ├── crypto.ts
-│   │   └── response.ts
+│   │   └── errors.ts
 │   ├── tests/               # Test files
+│   │   ├── setup.ts
 │   │   ├── unit/
-│   │   ├── integration/
-│   │   └── e2e/
+│   │   └── integration/
 │   ├── app.ts               # Express app setup
 │   └── server.ts            # Server entry point
 ├── .env.example             # Environment variables template
 ├── .env                     # Local environment (gitignored)
-├── .eslintrc.json           # ESLint configuration
+├── eslint.config.mjs        # ESLint configuration
 ├── .prettierrc              # Prettier configuration
 ├── tsconfig.json            # TypeScript configuration
 ├── package.json
@@ -84,18 +79,18 @@ express-api/
 
 ```mermaid
 graph TD
-    A[Client Request] --> B[Express Middleware Stack]
-    B --> C[Authentication Middleware]
+    A[Client Request] --> B[Global Middleware]
+    B --> E[Router]
+    E --> C[Authentication Middleware]
     C --> D[Validation Middleware]
-    D --> E[Router]
-    E --> F[Controller]
+    D --> F[Controller]
     F --> G[Service Layer]
     G --> H[Data Layer/Models]
     H --> I[Database]
     G --> J[External APIs]
-    F --> K[Response Formatter]
-    K --> L[Error Handler Middleware]
-    L --> M[Client Response]
+    F --> M[Client Response]
+    F -->|error| L[Error Handler Middleware]
+    L --> M
 
     style A fill:#ff6b6b
     style E fill:#4ecdc4
@@ -111,91 +106,57 @@ graph TD
 ```typescript
 // src/config/index.ts
 import dotenv from 'dotenv';
-import path from 'path';
 
-// Load environment variables
-dotenv.config({
-  path: path.resolve(__dirname, `../../.env.${process.env.NODE_ENV || 'development'}`)
-});
+// Reads .env from the working directory. Variables that are already set win,
+// so a container's environment is never overwritten.
+dotenv.config({ quiet: true });
 
-interface Config {
-  env: string;
-  port: number;
-  database: {
-    host: string;
-    port: number;
-    name: string;
-    user: string;
-    password: string;
-  };
-  jwt: {
-    secret: string;
-    expiresIn: string;
-  };
-  redis: {
-    host: string;
-    port: number;
-    password?: string;
-  };
-  cors: {
-    origin: string[];
-    credentials: boolean;
-  };
-  rateLimit: {
-    windowMs: number;
-    max: number;
-  };
+function required(name: string): string {
+  const value = process.env[name];
+  if (!value) {
+    throw new Error(`Missing required environment variable: ${name}`);
+  }
+  return value;
 }
 
-// ✅ GOOD: Type-safe configuration with validation
-const config: Config = {
+function integer(name: string, fallback: number): number {
+  const value = Number(process.env[name] || fallback);
+  if (!Number.isInteger(value)) {
+    throw new Error(`Environment variable ${name} must be an integer`);
+  }
+  return value;
+}
+
+const jwtSecret = required('JWT_SECRET');
+if (jwtSecret.length < 32) {
+  throw new Error('JWT_SECRET must be at least 32 characters long');
+}
+
+// ✅ GOOD: Everything is read and checked once, at startup
+const config = {
   env: process.env.NODE_ENV || 'development',
-  port: parseInt(process.env.PORT || '3000', 10),
-  database: {
-    host: process.env.DB_HOST || 'localhost',
-    port: parseInt(process.env.DB_PORT || '5432', 10),
-    name: process.env.DB_NAME || 'myapp',
-    user: process.env.DB_USER || 'postgres',
-    password: process.env.DB_PASSWORD || ''
-  },
+  port: integer('PORT', 3000),
+  // Number of reverse proxies in front of the app; needed for the real client IP
+  trustProxy: integer('TRUST_PROXY', 0),
+  mongoUri: required('MONGODB_URI'),
   jwt: {
-    secret: process.env.JWT_SECRET || (() => {
-      throw new Error('JWT_SECRET is required');
-    })(),
-    expiresIn: process.env.JWT_EXPIRES_IN || '7d'
+    secret: jwtSecret,
+    expiresInSeconds: integer('JWT_EXPIRES_IN_SECONDS', 3600)
   },
   redis: {
     host: process.env.REDIS_HOST || 'localhost',
-    port: parseInt(process.env.REDIS_PORT || '6379', 10),
-    password: process.env.REDIS_PASSWORD
+    port: integer('REDIS_PORT', 6379),
+    password: process.env.REDIS_PASSWORD || undefined
   },
   cors: {
-    origin: process.env.CORS_ORIGIN?.split(',') || ['http://localhost:3000'],
-    credentials: true
+    // An explicit list. Never reflect the request's Origin header back.
+    origin: (process.env.CORS_ORIGIN || 'http://localhost:3000').split(',')
   },
   rateLimit: {
     windowMs: 15 * 60 * 1000, // 15 minutes
     max: 100 // limit each IP to 100 requests per windowMs
   }
 };
-
-// Validate required configuration
-function validateConfig(): void {
-  const required = [
-    'JWT_SECRET',
-    'DB_HOST',
-    'DB_NAME',
-    'DB_USER'
-  ];
-
-  const missing = required.filter(key => !process.env[key]);
-
-  if (missing.length > 0) {
-    throw new Error(`Missing required environment variables: ${missing.join(', ')}`);
-  }
-}
-
-validateConfig();
 
 export default config;
 ```
@@ -207,17 +168,14 @@ export default config;
 # Server
 NODE_ENV=development
 PORT=3000
+TRUST_PROXY=0
 
 # Database
-DB_HOST=localhost
-DB_PORT=5432
-DB_NAME=myapp
-DB_USER=postgres
-DB_PASSWORD=your_password_here
+MONGODB_URI=mongodb://localhost:27017/myapp
 
-# JWT
-JWT_SECRET=your_super_secret_jwt_key_here
-JWT_EXPIRES_IN=7d
+# JWT: generate with `openssl rand -hex 32`; use a different one per environment
+JWT_SECRET=
+JWT_EXPIRES_IN_SECONDS=3600
 
 # Redis
 REDIS_HOST=localhost
@@ -227,13 +185,56 @@ REDIS_PASSWORD=
 # CORS
 CORS_ORIGIN=http://localhost:3000,http://localhost:3001
 
-# API Keys
-SENDGRID_API_KEY=
-AWS_ACCESS_KEY_ID=
-AWS_SECRET_ACCESS_KEY=
-
 # Logging
 LOG_LEVEL=info
+```
+
+### 🗄️ Database and Redis Connections
+
+```typescript
+// src/config/database.ts
+import mongoose from 'mongoose';
+import config from './index';
+
+// Wraps query operators such as {"$gt": ""} that arrive inside a filter value
+// in $eq, so they are compared as data instead of being executed
+mongoose.set('sanitizeFilter', true);
+
+export async function connectDatabase(): Promise<void> {
+  await mongoose.connect(config.mongoUri, { serverSelectionTimeoutMS: 5000 });
+}
+
+export async function disconnectDatabase(): Promise<void> {
+  await mongoose.disconnect();
+}
+
+export function isDatabaseReady(): boolean {
+  return mongoose.connection.readyState === mongoose.ConnectionStates.connected;
+}
+```
+
+```typescript
+// src/config/redis.ts
+import Redis from 'ioredis';
+import config from './index';
+import logger from './logger';
+
+// lazyConnect: importing this file (for example in a test) opens no connection
+export const redis = new Redis({ ...config.redis, lazyConnect: true, maxRetriesPerRequest: 1 });
+
+redis.on('error', (error) => logger.error('Redis error', error));
+
+export async function connectRedis(): Promise<void> {
+  await redis.connect();
+}
+
+export async function disconnectRedis(): Promise<void> {
+  await redis.quit();
+}
+
+export function isRedisReady(): boolean {
+  return redis.status === 'ready';
+}
 ```
 
 ## 🚀 Application Setup
@@ -242,22 +243,26 @@ LOG_LEVEL=info
 
 ```typescript
 // src/app.ts
-import express, { Application, Request, Response, NextFunction } from 'express';
+import express, { Application } from 'express';
 import helmet from 'helmet';
 import cors from 'cors';
 import compression from 'compression';
 import morgan from 'morgan';
-import rateLimit from 'express-rate-limit';
-import mongoSanitize from 'express-mongo-sanitize';
+import { rateLimit } from 'express-rate-limit';
 
 import config from './config';
 import routes from './routes';
+import healthRoutes from './routes/health';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler';
 import logger from './config/logger';
 
 // ✅ GOOD: Separate app creation from server startup
 export function createApp(): Application {
   const app = express();
+  app.set('trust proxy', config.trustProxy);
+
+  // Before the rate limiter, so that probes are never limited
+  app.use(healthRoutes);
 
   // Security middleware
   app.use(helmet({
@@ -274,15 +279,8 @@ export function createApp(): Application {
   // CORS configuration
   app.use(cors(config.cors));
 
-  // Body parsing middleware
-  app.use(express.json({ limit: '10mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '10mb' }));
-
   // Compression middleware
   app.use(compression());
-
-  // Data sanitization against NoSQL injection
-  app.use(mongoSanitize());
 
   // Request logging
   if (config.env === 'development') {
@@ -295,25 +293,20 @@ export function createApp(): Application {
     }));
   }
 
-  // Rate limiting
-  const limiter = rateLimit({
+  // Rate limiting, before body parsing: a rejected request is never parsed.
+  // Counts are kept in memory, per process; with several instances use a
+  // shared store such as rate-limit-redis.
+  app.use('/api/', rateLimit({
     windowMs: config.rateLimit.windowMs,
     max: config.rateLimit.max,
-    message: 'Too many requests from this IP, please try again later.',
+    message: { status: 'error', message: 'Too many requests, please try again later.' },
     standardHeaders: true,
     legacyHeaders: false,
-  });
+  }));
 
-  app.use('/api/', limiter);
-
-  // Health check endpoint
-  app.get('/health', (req: Request, res: Response) => {
-    res.status(200).json({
-      status: 'OK',
-      timestamp: new Date().toISOString(),
-      uptime: process.uptime()
-    });
-  });
+  // Body parsing middleware. Keep the limit small: it bounds what an
+  // unauthenticated caller can make you hold in memory.
+  app.use(express.json({ limit: '100kb' }));
 
   // API routes
   app.use('/api/v1', routes);
@@ -330,13 +323,15 @@ export function createApp(): Application {
 
 ### 🎯 Server Entry Point (server.ts)
 
+`server.close()` stops accepting new connections and calls back once the running requests have finished. Only then is it safe to close the database. The timer is the safety net: an orchestrator such as Kubernetes kills the process anyway after its own grace period (30 seconds by default).
+
 ```typescript
 // src/server.ts
 import { createApp } from './app';
 import config from './config';
 import logger from './config/logger';
-import { connectDatabase } from './config/database';
-import { connectRedis } from './config/redis';
+import { connectDatabase, disconnectDatabase } from './config/database';
+import { connectRedis, disconnectRedis } from './config/redis';
 
 // ✅ GOOD: Graceful startup with error handling
 async function startServer(): Promise<void> {
@@ -358,42 +353,49 @@ async function startServer(): Promise<void> {
     });
 
     // Graceful shutdown
-    const gracefulShutdown = async (signal: string) => {
-      logger.info(`${signal} received. Starting graceful shutdown...`);
+    let shuttingDown = false;
+    const shutdown = async (reason: string, exitCode: number): Promise<void> => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      logger.info(`${reason}: shutting down`);
 
-      server.close(() => {
-        logger.info('HTTP server closed');
-      });
+      // Give up if draining takes too long
+      setTimeout(() => process.exit(1), 10_000).unref();
 
-      // Close database connections
-      // await disconnectDatabase();
-      // await disconnectRedis();
-
-      process.exit(0);
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.close((error) => (error ? reject(error) : resolve()));
+        });
+        await disconnectDatabase();
+        await disconnectRedis();
+        process.exit(exitCode);
+      } catch (error) {
+        logger.error('Shutdown failed', error);
+        process.exit(1);
+      }
     };
 
-    process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
-    process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+    process.on('SIGTERM', () => void shutdown('SIGTERM', 0));
+    process.on('SIGINT', () => void shutdown('SIGINT', 0));
 
-    // Handle unhandled rejections
-    process.on('unhandledRejection', (reason, promise) => {
-      logger.error('Unhandled Rejection at:', promise, 'reason:', reason);
-      gracefulShutdown('UNHANDLED_REJECTION');
+    // After either of these the process is in an unknown state. Exit non-zero
+    // so that the supervisor restarts it.
+    process.on('unhandledRejection', (reason) => {
+      logger.error('Unhandled rejection', reason);
+      void shutdown('unhandledRejection', 1);
     });
-
-    // Handle uncaught exceptions
     process.on('uncaughtException', (error) => {
-      logger.error('Uncaught Exception:', error);
-      gracefulShutdown('UNCAUGHT_EXCEPTION');
+      logger.error('Uncaught exception', error);
+      void shutdown('uncaughtException', 1);
     });
 
   } catch (error) {
-    logger.error('Failed to start server:', error);
+    logger.error('Failed to start server', error);
     process.exit(1);
   }
 }
 
-startServer();
+void startServer();
 ```
 
 ## 🛣️ Routing Best Practices
@@ -404,7 +406,6 @@ startServer();
 // src/routes/index.ts
 import { Router } from 'express';
 import userRoutes from './users';
-import postRoutes from './posts';
 import authRoutes from './auth';
 
 const router = Router();
@@ -412,7 +413,6 @@ const router = Router();
 // ✅ GOOD: Modular route organization
 router.use('/auth', authRoutes);
 router.use('/users', userRoutes);
-router.use('/posts', postRoutes);
 
 export default router;
 ```
@@ -420,22 +420,27 @@ export default router;
 ```typescript
 // src/routes/users.ts
 import { Router } from 'express';
-import { authenticate } from '../middleware/auth';
-import { validate } from '../middleware/validation';
+import { authenticate, authorize, authorizeSelfOr } from '../middleware/auth';
+import { validate, validateObjectId } from '../middleware/validation';
 import { userSchemas } from '../utils/validation';
 import * as userController from '../controllers/userController';
 
 const router = Router();
 
-// ✅ GOOD: Descriptive routes with middleware chain
+// Every route below needs a valid token, and every :id must be a valid ObjectId
+router.use(authenticate);
+router.param('id', validateObjectId);
+
+// ✅ GOOD: Descriptive routes with middleware chain.
+// Being logged in is not enough: each route also says who may call it.
 router
   .route('/')
   .get(
-    authenticate,
+    authorize('admin'),
     userController.getAllUsers
   )
   .post(
-    authenticate,
+    authorize('admin'),
     validate(userSchemas.createUser),
     userController.createUser
   );
@@ -443,25 +448,18 @@ router
 router
   .route('/:id')
   .get(
-    authenticate,
+    authorizeSelfOr('admin'),
     userController.getUserById
   )
   .patch(
-    authenticate,
+    authorizeSelfOr('admin'),
     validate(userSchemas.updateUser),
     userController.updateUser
   )
   .delete(
-    authenticate,
+    authorize('admin'),
     userController.deleteUser
   );
-
-// Nested resource routes
-router.get(
-  '/:id/posts',
-  authenticate,
-  userController.getUserPosts
-);
 
 export default router;
 ```
@@ -494,6 +492,8 @@ GET    /api/v1/user-posts
 
 ### 🔐 Authentication Middleware
 
+`TokenExpiredError` is a subclass of `JsonWebTokenError`, so it has to be tested first. The accepted algorithm is pinned, so the token's own header cannot choose another one.
+
 ```typescript
 // src/middleware/auth.ts
 import { Request, Response, NextFunction } from 'express';
@@ -514,37 +514,29 @@ declare global {
   }
 }
 
-export const authenticate = async (
+export const authenticate = (
   req: Request,
   res: Response,
   next: NextFunction
-): Promise<void> => {
+): void => {
+  const authHeader = req.headers.authorization;
+
+  if (!authHeader?.startsWith('Bearer ')) {
+    return next(new AppError('No token provided', 401));
+  }
+
   try {
-    // Get token from header
-    const authHeader = req.headers.authorization;
+    const payload = jwt.verify(authHeader.substring(7), config.jwt.secret, {
+      algorithms: ['HS256']
+    }) as { id: string; email: string; role: string };
 
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      throw new AppError('No token provided', 401);
-    }
-
-    const token = authHeader.substring(7);
-
-    // Verify token
-    const decoded = jwt.verify(token, config.jwt.secret) as {
-      id: string;
-      email: string;
-      role: string;
-    };
-
-    // Attach user to request
-    req.user = decoded;
-
+    req.user = { id: payload.id, email: payload.email, role: payload.role };
     next();
   } catch (error) {
-    if (error instanceof jwt.JsonWebTokenError) {
-      next(new AppError('Invalid token', 401));
-    } else if (error instanceof jwt.TokenExpiredError) {
+    if (error instanceof jwt.TokenExpiredError) {
       next(new AppError('Token expired', 401));
+    } else if (error instanceof jwt.JsonWebTokenError) {
+      next(new AppError('Invalid token', 401));
     } else {
       next(error);
     }
@@ -565,6 +557,17 @@ export const authorize = (...roles: string[]) => {
     next();
   };
 };
+
+// ✅ GOOD: Ownership check. Without it, any user can read or change any other
+// user by putting a different id in the URL.
+export const authorizeSelfOr = (...roles: string[]) => {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (req.user && req.user.id === req.params.id) {
+      return next();
+    }
+    authorize(...roles)(req, res, next);
+  };
+};
 ```
 
 ### ✅ Validation Middleware
@@ -573,6 +576,7 @@ export const authorize = (...roles: string[]) => {
 // src/middleware/validation.ts
 import { Request, Response, NextFunction } from 'express';
 import Joi from 'joi';
+import { isValidObjectId } from 'mongoose';
 import { AppError } from '../utils/errors';
 
 // ✅ GOOD: Generic validation middleware
@@ -598,21 +602,47 @@ export const validate = (schema: Joi.ObjectSchema) => {
   };
 };
 
+// For router.param('id', ...): a malformed id is the client's mistake, not a 500
+export const validateObjectId = (
+  req: Request, res: Response, next: NextFunction, id: string
+): void => {
+  next(isValidObjectId(id) ? undefined : new AppError('Invalid id', 400));
+};
+```
+
+```typescript
 // src/utils/validation.ts
 import Joi from 'joi';
+
+// bcrypt only looks at the first 72 bytes, so longer passwords are refused
+const password = Joi.string().min(8).max(72, 'utf8');
+
+export const authSchemas = {
+  // No role here: stripUnknown drops it, so nobody can register as an admin
+  register: Joi.object({
+    name: Joi.string().min(2).max(50).required(),
+    email: Joi.string().email().lowercase().required(),
+    password: password.required()
+  }),
+
+  login: Joi.object({
+    email: Joi.string().email().lowercase().required(),
+    password: Joi.string().required()
+  })
+};
 
 export const userSchemas = {
   createUser: Joi.object({
     name: Joi.string().min(2).max(50).required(),
-    email: Joi.string().email().required(),
-    password: Joi.string().min(8).max(128).required(),
+    email: Joi.string().email().lowercase().required(),
+    password: password.required(),
     role: Joi.string().valid('user', 'admin').default('user')
   }),
 
   updateUser: Joi.object({
     name: Joi.string().min(2).max(50),
-    email: Joi.string().email(),
-    password: Joi.string().min(8).max(128)
+    email: Joi.string().email().lowercase(),
+    password
   }).min(1)
 };
 ```
@@ -620,70 +650,66 @@ export const userSchemas = {
 ### 🚨 Error Handling Middleware
 
 ```typescript
+// src/utils/errors.ts
+
+// ✅ GOOD: Custom error class. Its message is meant for the client.
+export class AppError extends Error {
+  constructor(
+    message: string,
+    public readonly statusCode: number = 500,
+    public readonly details?: unknown
+  ) {
+    super(message);
+    this.name = 'AppError';
+  }
+}
+```
+
+```typescript
 // src/middleware/errorHandler.ts
 import { Request, Response, NextFunction } from 'express';
 import logger from '../config/logger';
+import { AppError } from '../utils/errors';
 
-// ✅ GOOD: Custom error class
-export class AppError extends Error {
-  public statusCode: number;
-  public isOperational: boolean;
-  public details?: any;
-
-  constructor(
-    message: string,
-    statusCode: number = 500,
-    details?: any,
-    isOperational: boolean = true
-  ) {
-    super(message);
-    this.statusCode = statusCode;
-    this.isOperational = isOperational;
-    this.details = details;
-
-    Error.captureStackTrace(this, this.constructor);
+// Errors we did not create ourselves. body-parser marks client mistakes, such as
+// malformed JSON, with a 4xx status and expose = true. Everything else becomes a
+// generic 500: the original message may contain queries, paths or host names.
+const toAppError = (err: unknown): AppError => {
+  if (err instanceof AppError) return err;
+  if (err instanceof Error && 'expose' in err && err.expose === true
+      && 'status' in err && typeof err.status === 'number') {
+    return new AppError(err.message, err.status);
   }
-}
+  return new AppError('Internal server error', 500);
+};
 
-// ✅ GOOD: Comprehensive error handler
+// ✅ GOOD: Central error handler. Express recognises it by its four parameters,
+// so `next` has to stay even where it is not used.
 export const errorHandler = (
-  err: Error | AppError,
+  err: unknown,
   req: Request,
   res: Response,
   next: NextFunction
 ): void => {
-  let error = err;
+  const appError = toAppError(err);
 
-  // Convert non-AppError errors
-  if (!(error instanceof AppError)) {
-    error = new AppError(
-      err.message || 'Internal server error',
-      500,
-      undefined,
-      false
-    );
-  }
-
-  const appError = error as AppError;
-
-  // Log error
-  logger.error({
-    message: appError.message,
+  // The log gets the original error, the client does not
+  logger.log(appError.statusCode >= 500 ? 'error' : 'warn', 'Request failed', {
     statusCode: appError.statusCode,
-    stack: appError.stack,
-    url: req.url,
     method: req.method,
-    ip: req.ip
+    url: req.originalUrl,
+    error: err instanceof Error ? err.stack : String(err)
   });
 
-  // Send response
+  // The response has already started: let Express close the connection
+  if (res.headersSent) {
+    return next(err);
+  }
+
   res.status(appError.statusCode).json({
     status: 'error',
     message: appError.message,
-    ...(appError.details && { details: appError.details }),
-    ...(process.env.NODE_ENV === 'development' && {
-      stack: appError.stack
-    })
+    ...(appError.details !== undefined && { details: appError.details })
   });
 };
 
@@ -700,7 +726,7 @@ export const notFoundHandler = (
 // On Express 5, rejected promises from async handlers are forwarded to the
 // error middleware automatically, so this wrapper is no longer needed there.
 export const catchAsync = (
-  fn: (req: Request, res: Response, next: NextFunction) => Promise<any>
+  fn: (req: Request, res: Response, next: NextFunction) => Promise<unknown>
 ) => {
   return (req: Request, res: Response, next: NextFunction): void => {
     fn(req, res, next).catch(next);
@@ -715,7 +741,7 @@ export const catchAsync = (
 import { Request, Response, NextFunction } from 'express';
 import logger from '../config/logger';
 
-// ✅ GOOD: Detailed request logging
+// ✅ GOOD: Structured request logging, as an alternative to morgan in app.ts
 export const requestLogger = (
   req: Request,
   res: Response,
@@ -727,7 +753,7 @@ export const requestLogger = (
   logger.info({
     type: 'request',
     method: req.method,
-    url: req.url,
+    url: req.originalUrl,
     ip: req.ip,
     userAgent: req.get('user-agent')
   });
@@ -739,7 +765,7 @@ export const requestLogger = (
     logger.info({
       type: 'response',
       method: req.method,
-      url: req.url,
+      url: req.originalUrl,
       statusCode: res.statusCode,
       duration: `${duration}ms`
     });
@@ -764,10 +790,12 @@ import { AppError } from '../utils/errors';
 export const getAllUsers = catchAsync(
   async (req: Request, res: Response, next: NextFunction) => {
     // Parse query parameters
-    const page = parseInt(req.query.page as string) || 1;
-    const limit = parseInt(req.query.limit as string) || 10;
-    const sortBy = (req.query.sortBy as string) || 'createdAt';
-    const order = (req.query.order as string) || 'desc';
+    // Bounded and restricted to known values: the client does not decide
+    // how many rows are loaded or which field is sorted on
+    const page = Math.max(Number.parseInt(String(req.query.page), 10) || 1, 1);
+    const limit = Math.min(Math.max(Number.parseInt(String(req.query.limit), 10) || 10, 1), 100);
+    const sortBy = req.query.sortBy === 'name' ? 'name' : 'createdAt';
+    const order = req.query.order === 'asc' ? 'asc' : 'desc';
 
     // Call service
     const result = await userService.getAllUsers({
@@ -780,7 +808,7 @@ export const getAllUsers = catchAsync(
     // Send response
     res.status(200).json({
       status: 'success',
-      data: result.users,
+      data: result.data,
       pagination: {
         page: result.page,
         limit: result.limit,
@@ -848,19 +876,6 @@ export const deleteUser = catchAsync(
     res.status(204).send();
   }
 );
-
-export const getUserPosts = catchAsync(
-  async (req: Request, res: Response, next: NextFunction) => {
-    const { id } = req.params;
-
-    const posts = await userService.getUserPosts(id);
-
-    res.status(200).json({
-      status: 'success',
-      data: posts
-    });
-  }
-);
 ```
 
 ## 🏢 Service Layer Best Practices
@@ -869,16 +884,18 @@ export const getUserPosts = catchAsync(
 
 ```typescript
 // src/services/userService.ts
-import { User } from '../models/User';
+import { User, UserDocument, UserFields } from '../models/User';
 import { AppError } from '../utils/errors';
-import bcrypt from 'bcrypt';
+import { hashPassword } from './authService';
 
 interface PaginationOptions {
   page: number;
   limit: number;
-  sortBy: string;
+  sortBy: 'name' | 'createdAt';
   order: 'asc' | 'desc';
 }
+
+type NewUser = Pick<UserFields, 'name' | 'email' | 'password'> & Partial<Pick<UserFields, 'role'>>;
 
 interface PaginatedResult<T> {
   data: T[];
@@ -891,14 +908,12 @@ interface PaginatedResult<T> {
 // ✅ GOOD: Service contains business logic
 export const getAllUsers = async (
   options: PaginationOptions
-): Promise<PaginatedResult<User>> => {
+): Promise<PaginatedResult<UserDocument>> => {
   const { page, limit, sortBy, order } = options;
   const skip = (page - 1) * limit;
 
-  // In real implementation, use your ORM/database query
   const [users, total] = await Promise.all([
     User.find()
-      .select('-password')
       .sort({ [sortBy]: order })
       .skip(skip)
       .limit(limit),
@@ -914,49 +929,44 @@ export const getAllUsers = async (
   };
 };
 
-export const getUserById = async (id: string): Promise<User | null> => {
-  const user = await User.findById(id).select('-password');
-  return user;
+export const getUserById = async (id: string): Promise<UserDocument | null> => {
+  return User.findById(id);
 };
 
-export const createUser = async (userData: Partial<User>): Promise<User> => {
-  // Check if user exists
-  const existingUser = await User.findOne({ email: userData.email });
-
-  if (existingUser) {
-    throw new AppError('Email already in use', 400);
+export const createUser = async (userData: NewUser): Promise<UserDocument> => {
+  try {
+    return await User.create({
+      ...userData,
+      password: await hashPassword(userData.password)
+    });
+  } catch (error) {
+    // Let the unique index decide. Looking the email up first leaves a gap in
+    // which two requests can both find it free.
+    if (error instanceof Error && 'code' in error && error.code === 11000) {
+      throw new AppError('Email already in use', 409);
+    }
+    throw error;
   }
-
-  // Hash password
-  if (userData.password) {
-    userData.password = await bcrypt.hash(userData.password, 12);
-  }
-
-  // Create user
-  const user = await User.create(userData);
-
-  // Remove password from response
-  user.password = undefined;
-
-  return user;
 };
 
 export const updateUser = async (
   id: string,
-  updates: Partial<User>
-): Promise<User | null> => {
+  updates: Partial<NewUser>
+): Promise<UserDocument | null> => {
+  const changes = { ...updates };
   // Hash password if it's being updated
-  if (updates.password) {
-    updates.password = await bcrypt.hash(updates.password, 12);
+  if (changes.password) {
+    changes.password = await hashPassword(changes.password);
   }
 
-  const user = await User.findByIdAndUpdate(
-    id,
-    updates,
-    { new: true, runValidators: true }
-  ).select('-password');
-
-  return user;
+  try {
+    return await User.findByIdAndUpdate(id, changes, { new: true, runValidators: true });
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 11000) {
+      throw new AppError('Email already in use', 409);
+    }
+    throw error;
+  }
 };
 
 export const deleteUser = async (id: string): Promise<void> => {
@@ -966,52 +976,11 @@ export const deleteUser = async (id: string): Promise<void> => {
     throw new AppError('User not found', 404);
   }
 };
-
-export const getUserPosts = async (userId: string): Promise<any[]> => {
-  // Check if user exists
-  const user = await User.findById(userId);
-
-  if (!user) {
-    throw new AppError('User not found', 404);
-  }
-
-  // Fetch user's posts (assuming you have a Post model)
-  // const posts = await Post.find({ author: userId });
-
-  return [];
-};
 ```
 
 ## 🔒 Security Best Practices
 
-### 🛡️ Essential Security Middleware
-
-```typescript
-// src/app.ts - Security configuration
-import helmet from 'helmet';
-import rateLimit from 'express-rate-limit';
-import mongoSanitize from 'express-mongo-sanitize';
-import hpp from 'hpp';
-
-// Helmet - Set security headers
-app.use(helmet());
-
-// Rate limiting
-const limiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 100,
-  message: 'Too many requests from this IP'
-});
-app.use('/api/', limiter);
-
-// Data sanitization against NoSQL injection
-app.use(mongoSanitize());
-
-// Prevent parameter pollution
-app.use(hpp({
-  whitelist: ['duration', 'ratingsQuantity', 'ratingsAverage', 'price']
-}));
-```
+Security headers, CORS, rate limiting and the body size limit are already in `app.ts`. Two things are left: logging users in, and handling the input they send.
 
 ### 🔐 Authentication Best Practices
 
@@ -1019,195 +988,184 @@ app.use(hpp({
 // src/services/authService.ts
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
-import crypto from 'crypto';
-import { User } from '../models/User';
+import { User, UserDocument } from '../models/User';
 import { AppError } from '../utils/errors';
 import config from '../config';
 
 // ✅ GOOD: Secure password hashing
-export const hashPassword = async (password: string): Promise<string> => {
-  return await bcrypt.hash(password, 12);
+export const hashPassword = (password: string): Promise<string> => {
+  return bcrypt.hash(password, 12);
 };
 
-export const comparePassword = async (
-  candidatePassword: string,
-  hashedPassword: string
-): Promise<boolean> => {
-  return await bcrypt.compare(candidatePassword, hashedPassword);
-};
-
-// ✅ GOOD: JWT token generation
-export const generateToken = (userId: string, email: string, role: string): string => {
+// ✅ GOOD: Short-lived access token. It cannot be revoked before it expires,
+// so keep the lifetime short.
+export const generateToken = (user: UserDocument): string => {
   return jwt.sign(
-    { id: userId, email, role },
+    { id: user.id, email: user.email, role: user.role },
     config.jwt.secret,
-    { expiresIn: config.jwt.expiresIn }
+    { algorithm: 'HS256', expiresIn: config.jwt.expiresInSeconds }
   );
 };
 
-// ✅ GOOD: Refresh token generation
-export const generateRefreshToken = (): string => {
-  return crypto.randomBytes(40).toString('hex');
-};
+// Compared against when the email is unknown, so that both cases take equally
+// long and the response time does not reveal which emails are registered
+const dummyHash = hashPassword('no-such-user');
 
 // ✅ GOOD: Login service
 export const login = async (
   email: string,
   password: string
-): Promise<{ user: User; token: string }> => {
-  // Find user
+): Promise<{ user: UserDocument; token: string }> => {
+  // The model hides the password hash; ask for it explicitly
   const user = await User.findOne({ email }).select('+password');
+  const matches = await bcrypt.compare(password, user?.password ?? await dummyHash);
 
-  if (!user) {
+  if (!user || !matches) {
     throw new AppError('Invalid email or password', 401);
   }
 
-  // Check password
-  const isPasswordValid = await comparePassword(password, user.password);
-
-  if (!isPasswordValid) {
-    throw new AppError('Invalid email or password', 401);
-  }
-
-  // Generate token
-  const token = generateToken(user.id, user.email, user.role);
-
-  // Remove password from response
-  user.password = undefined;
-
-  return { user, token };
+  return { user, token: generateToken(user) };
 };
 ```
-
-### 🔑 Input Sanitization
 
 ```typescript
-// src/utils/sanitization.ts
-import validator from 'validator';
-import { AppError } from './errors';
+// src/routes/auth.ts
+import { Router } from 'express';
+import { rateLimit } from 'express-rate-limit';
+import { catchAsync } from '../middleware/errorHandler';
+import { validate } from '../middleware/validation';
+import { authSchemas } from '../utils/validation';
+import * as authService from '../services/authService';
+import * as userService from '../services/userService';
 
-// ✅ GOOD: Sanitize user input
-export const sanitizeInput = (input: string): string => {
-  return validator.escape(validator.trim(input));
-};
+const router = Router();
 
-export const sanitizeEmail = (email: string): string => {
-  const normalized = validator.normalizeEmail(email) || email;
-  if (!validator.isEmail(normalized)) {
-    throw new AppError('Invalid email format', 400);
-  }
-  return normalized;
-};
+// Much stricter than the general limit: it slows down password guessing
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  message: { status: 'error', message: 'Too many login attempts, please try again later.' }
+});
 
-export const sanitizeUrl = (url: string): string => {
-  if (!validator.isURL(url)) {
-    throw new AppError('Invalid URL format', 400);
-  }
-  return url;
-};
+router.post('/register', validate(authSchemas.register), catchAsync(async (req, res) => {
+  const user = await userService.createUser(req.body);
+  res.status(201).json({ status: 'success', data: { user, token: authService.generateToken(user) } });
+}));
+
+router.post('/login', loginLimiter, validate(authSchemas.login), catchAsync(async (req, res) => {
+  const { user, token } = await authService.login(req.body.email, req.body.password);
+  res.json({ status: 'success', data: { user, token } });
+}));
+
+export default router;
 ```
+
+### 🔑 Handling User Input
+
+- **Validate on the way in.** The Joi schemas fix the type of every field. That also blocks NoSQL injection through the body: `{"email": {"$gt": ""}}` is not a string and is rejected. `sanitizeFilter` in `database.ts` is the second line of defence.
+- **Escape on the way out.** Do not run `escape()` on input before storing it. It turns `O'Brien` into `O&#x27;Brien` in your database and in every client that is not a web page. HTML escaping belongs to the code that renders HTML, and frameworks such as React do it by default.
+- **Restrict URLs by scheme.** `Joi.string().uri({ scheme: ['https'] })` keeps `javascript:` links out. If your server fetches a URL that a user supplied, you also need to block internal addresses, or the user can reach your private network through you (SSRF).
 
 ## ⚡ Performance Optimization
 
 ### 🚀 Caching Strategy
 
+A shared response cache is only safe for responses that are the same for everybody. This middleware therefore steps aside as soon as a request carries credentials; otherwise one user's `/users` response would be served to the next caller. It stores only `200` responses, so an error is never replayed either.
+
 ```typescript
 // src/middleware/cache.ts
 import { Request, Response, NextFunction } from 'express';
-import Redis from 'ioredis';
-import config from '../config';
+import { redis } from '../config/redis';
+import logger from '../config/logger';
 
-const redis = new Redis({
-  host: config.redis.host,
-  port: config.redis.port,
-  password: config.redis.password
-});
-
-// ✅ GOOD: Response caching middleware
-export const cache = (duration: number = 300) => {
+// ✅ GOOD: Response caching for public GET routes only
+export const cachePublic = (seconds: number = 300) => {
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-    // Only cache GET requests
-    if (req.method !== 'GET') {
+    if (req.method !== 'GET' || req.headers.authorization || req.headers.cookie) {
       return next();
     }
 
     const key = `cache:${req.originalUrl}`;
+    const cached = await redis.get(key).catch(() => null); // Redis down: act as a miss
 
-    try {
-      // Check cache
-      const cached = await redis.get(key);
-
-      if (cached) {
-        res.set('X-Cache', 'HIT');
-        return res.json(JSON.parse(cached));
-      }
-
-      res.set('X-Cache', 'MISS');
-
-      // Store original send function
-      const originalSend = res.json.bind(res);
-
-      // Override send to cache response
-      res.json = (body: any): Response => {
-        redis.setex(key, duration, JSON.stringify(body));
-        return originalSend(body);
-      };
-
-      next();
-    } catch (error) {
-      // If cache fails, continue without caching
-      next();
+    if (cached) {
+      res.set('X-Cache', 'HIT').type('json').send(cached);
+      return;
     }
+
+    res.set('X-Cache', 'MISS');
+    const sendJson = res.json.bind(res);
+    res.json = (body: unknown): Response => {
+      if (res.statusCode === 200) {
+        redis.set(key, JSON.stringify(body), 'EX', seconds)
+          .catch((error) => logger.warn('Could not write to cache', error));
+      }
+      return sendJson(body);
+    };
+
+    next();
   };
 };
 
-// ✅ GOOD: Cache invalidation
-export const invalidateCache = async (pattern: string): Promise<void> => {
-  const keys = await redis.keys(`cache:${pattern}`);
+// Example: router.get('/products', cachePublic(60), productController.list);
 
-  if (keys.length > 0) {
-    await redis.del(...keys);
-  }
+// ✅ GOOD: Cache invalidation with SCAN. KEYS blocks Redis for all clients
+// while it walks the whole keyspace.
+export const invalidateCache = async (pathPrefix: string): Promise<void> => {
+  let cursor = '0';
+  do {
+    const [next, keys] = await redis.scan(cursor, 'MATCH', `cache:${pathPrefix}*`, 'COUNT', 100);
+    if (keys.length > 0) {
+      await redis.unlink(...keys);
+    }
+    cursor = next;
+  } while (cursor !== '0');
 };
 ```
 
 ### 📊 Database Query Optimization
 
+Add an index for each query you actually run, not for every field: every index has to be updated on every write. Here that means one for the login lookup and one for the default sort order of the user list.
+
 ```typescript
-// src/models/User.ts (Mongoose example)
-import mongoose, { Schema, Document } from 'mongoose';
+// src/models/User.ts
+import { HydratedDocument, Schema, model } from 'mongoose';
 
-// ✅ GOOD: Add indexes for frequently queried fields
-const userSchema = new Schema({
-  email: {
-    type: String,
-    required: true,
-    unique: true,
-    lowercase: true,
-    index: true // Index for faster lookups
+export interface UserFields {
+  name: string;
+  email: string;
+  password: string; // bcrypt hash
+  role: 'user' | 'admin';
+  createdAt: Date;
+}
+
+export type UserDocument = HydratedDocument<UserFields>;
+
+const userSchema = new Schema<UserFields>(
+  {
+    name: { type: String, required: true },
+    // unique already creates an index; adding index: true would be redundant
+    email: { type: String, required: true, unique: true, lowercase: true },
+    // Left out of query results unless a query asks for '+password'
+    password: { type: String, required: true, select: false },
+    role: { type: String, enum: ['user', 'admin'], default: 'user' },
+    createdAt: { type: Date, default: Date.now }
   },
-  name: {
-    type: String,
-    required: true,
-    index: true
-  },
-  role: {
-    type: String,
-    enum: ['user', 'admin'],
-    default: 'user',
-    index: true
-  },
-  createdAt: {
-    type: Date,
-    default: Date.now,
-    index: true
+  {
+    toJSON: {
+      // select: false does not apply to a document that was just created,
+      // so the hash is removed again before it can reach a response
+      transform: (_doc, ret: Partial<UserFields>) => {
+        delete ret.password;
+        return ret;
+      }
+    }
   }
-});
+);
 
-// ✅ GOOD: Compound index for common queries
-userSchema.index({ email: 1, role: 1 });
+userSchema.index({ createdAt: -1 });
 
-export const User = mongoose.model('User', userSchema);
+export const User = model<UserFields>('User', userSchema);
 ```
 
 ### 🎯 Response Compression
@@ -1233,72 +1191,97 @@ app.use(compression({
 ### ✅ Unit Testing Controllers
 
 ```typescript
+// src/tests/setup.ts (listed under "setupFiles" in the Jest config)
+process.env.NODE_ENV = 'test';
+process.env.LOG_LEVEL = 'silent';
+process.env.JWT_SECRET = 'test-secret-that-is-at-least-32-characters';
+process.env.MONGODB_URI ??= 'mongodb://localhost:27017/myapp-test';
+```
+
+```typescript
 // src/tests/unit/userController.test.ts
 import request from 'supertest';
+import jwt from 'jsonwebtoken';
 import { createApp } from '../../app';
 import * as userService from '../../services/userService';
 
 jest.mock('../../services/userService');
+const mockedService = jest.mocked(userService);
+
+const adminId = '64b000000000000000000001';
+const userId = '64b000000000000000000002';
+
+// A real token, so that the test also covers authenticate and authorize
+const tokenFor = (id: string, role: string): string =>
+  'Bearer ' + jwt.sign({ id, email: 'test@example.com', role }, process.env.JWT_SECRET!);
 
 describe('User Controller', () => {
   const app = createApp();
 
   describe('GET /api/v1/users', () => {
-    it('should return all users with pagination', async () => {
+    it('returns users with pagination to an admin', async () => {
       const mockUsers = [
         { id: '1', name: 'John Doe', email: 'john@example.com' },
         { id: '2', name: 'Jane Doe', email: 'jane@example.com' }
       ];
-
-      (userService.getAllUsers as jest.Mock).mockResolvedValue({
-        data: mockUsers,
-        page: 1,
-        limit: 10,
-        total: 2,
-        pages: 1
+      mockedService.getAllUsers.mockResolvedValue({
+        data: mockUsers as never, page: 1, limit: 10, total: 2, pages: 1
       });
 
       const response = await request(app)
         .get('/api/v1/users')
+        .set('Authorization', tokenFor(adminId, 'admin'))
         .expect(200);
 
-      expect(response.body.status).toBe('success');
       expect(response.body.data).toEqual(mockUsers);
       expect(response.body.pagination.total).toBe(2);
+    });
+
+    it('rejects a missing token and a normal user', async () => {
+      await request(app).get('/api/v1/users').expect(401);
+      await request(app)
+        .get('/api/v1/users')
+        .set('Authorization', tokenFor(userId, 'user'))
+        .expect(403);
+    });
+
+    it('reports an expired token as expired', async () => {
+      const expired = jwt.sign({ id: userId, role: 'user' }, process.env.JWT_SECRET!, { expiresIn: -10 });
+
+      const response = await request(app)
+        .get('/api/v1/users')
+        .set('Authorization', `Bearer ${expired}`)
+        .expect(401);
+
+      expect(response.body.message).toBe('Token expired');
     });
   });
 
   describe('GET /api/v1/users/:id', () => {
-    it('should return user by id', async () => {
-      const mockUser = {
-        id: '1',
-        name: 'John Doe',
-        email: 'john@example.com'
-      };
-
-      (userService.getUserById as jest.Mock).mockResolvedValue(mockUser);
+    it('returns 404 if the user does not exist', async () => {
+      mockedService.getUserById.mockResolvedValue(null);
 
       const response = await request(app)
-        .get('/api/v1/users/1')
-        .expect(200);
-
-      expect(response.body.data).toEqual(mockUser);
-    });
-
-    it('should return 404 if user not found', async () => {
-      (userService.getUserById as jest.Mock).mockResolvedValue(null);
-
-      const response = await request(app)
-        .get('/api/v1/users/999')
+        .get(`/api/v1/users/${userId}`)
+        .set('Authorization', tokenFor(userId, 'user'))
         .expect(404);
 
       expect(response.body.status).toBe('error');
+    });
+
+    it("does not let a user read someone else's record", async () => {
+      await request(app)
+        .get(`/api/v1/users/${adminId}`)
+        .set('Authorization', tokenFor(userId, 'user'))
+        .expect(403);
     });
   });
 });
 ```
 
 ### ✅ Integration Testing
+
+This test needs a real MongoDB, for example `docker run --rm -p 27017:27017 mongo:8` or the `mongodb-memory-server` package. It deletes all users, so never point it at a shared database.
 
 ```typescript
 // src/tests/integration/auth.test.ts
@@ -1312,6 +1295,7 @@ describe('Auth Integration Tests', () => {
 
   beforeAll(async () => {
     await connectDatabase();
+    await User.init(); // wait until the unique index exists
   });
 
   afterAll(async () => {
@@ -1338,6 +1322,16 @@ describe('Auth Integration Tests', () => {
       expect(response.body.status).toBe('success');
       expect(response.body.data.user.email).toBe(userData.email);
       expect(response.body.data.token).toBeDefined();
+      expect(response.body.data.user.password).toBeUndefined();
+    });
+
+    it('should ignore a role sent by the client', async () => {
+      const response = await request(app)
+        .post('/api/v1/auth/register')
+        .send({ name: 'Eve', email: 'eve@example.com', password: 'password123', role: 'admin' })
+        .expect(201);
+
+      expect(response.body.data.user.role).toBe('user');
     });
 
     it('should not register user with duplicate email', async () => {
@@ -1352,7 +1346,7 @@ describe('Auth Integration Tests', () => {
       const response = await request(app)
         .post('/api/v1/auth/register')
         .send(userData)
-        .expect(400);
+        .expect(409);
 
       expect(response.body.status).toBe('error');
     });
@@ -1367,43 +1361,22 @@ describe('Auth Integration Tests', () => {
 ```typescript
 // src/config/logger.ts
 import winston from 'winston';
-import config from './index';
 
-// ✅ GOOD: Structured logging with Winston
+const level = process.env.LOG_LEVEL || 'info';
+
+// ✅ GOOD: Structured logging with Winston, one JSON object per line on stdout.
+// In a container the platform collects stdout; log files would fill the
+// container's disk and disappear with it.
 const logger = winston.createLogger({
-  level: process.env.LOG_LEVEL || 'info',
+  level: level === 'silent' ? 'error' : level,
+  silent: level === 'silent',
   format: winston.format.combine(
     winston.format.timestamp(),
     winston.format.errors({ stack: true }),
     winston.format.json()
   ),
   defaultMeta: { service: 'express-api' },
-  transports: [
-    // Console transport
-    new winston.transports.Console({
-      format: winston.format.combine(
-        winston.format.colorize(),
-        winston.format.printf(({ timestamp, level, message, ...meta }) => {
-          return `${timestamp} [${level}]: ${message} ${
-            Object.keys(meta).length ? JSON.stringify(meta, null, 2) : ''
-          }`;
-        })
-      )
-    }),
-
-    // File transports for production
-    ...(config.env === 'production'
-      ? [
-          new winston.transports.File({
-            filename: 'logs/error.log',
-            level: 'error'
-          }),
-          new winston.transports.File({
-            filename: 'logs/combined.log'
-          })
-        ]
-      : [])
-  ]
+  transports: [new winston.transports.Console()]
 });
 
 export default logger;
@@ -1413,7 +1386,7 @@ export default logger;
 
 ### 📦 Production Dependencies
 
-> **Version note (2026):** This manifest pins Express 4 and ESLint 8. Express 5 is now the default `latest` release on npm (it forwards async errors natively; see the `catchAsync` note), and ESLint 8 is end-of-life. On ESLint 9, replace `.eslintrc.json` with a flat `eslint.config.js`.
+> **Version note:** This manifest stays on Express 4. Express 5 is now the default `latest` release on npm and forwards async errors by itself; after upgrading, `catchAsync` can go. The ESLint setup is the one from the [TypeScript post](/posts/typescript-best-practices-comprehensive-guide/#-eslint-configuration-for-typescript).
 
 ```json
 {
@@ -1426,45 +1399,54 @@ export default logger;
     "test": "jest",
     "test:watch": "jest --watch",
     "test:coverage": "jest --coverage",
-    "lint": "eslint src/**/*.ts",
+    "lint": "eslint src",
     "format": "prettier --write \"src/**/*.ts\""
   },
+  "jest": {
+    "preset": "ts-jest",
+    "testEnvironment": "node",
+    "roots": ["<rootDir>/src"],
+    "setupFiles": ["<rootDir>/src/tests/setup.ts"]
+  },
   "dependencies": {
-    "express": "^4.18.2",
-    "helmet": "^7.1.0",
+    "bcrypt": "^6.0.0",
+    "compression": "^1.8.0",
     "cors": "^2.8.5",
-    "compression": "^1.7.4",
-    "express-rate-limit": "^7.1.5",
-    "express-mongo-sanitize": "^2.2.0",
-    "hpp": "^0.2.3",
-    "morgan": "^1.10.0",
-    "winston": "^3.11.0",
-    "dotenv": "^16.3.1",
-    "joi": "^17.11.0",
-    "bcrypt": "^5.1.1",
+    "dotenv": "^17.0.0",
+    "express": "^4.21.2",
+    "express-rate-limit": "^8.0.0",
+    "helmet": "^8.0.0",
+    "ioredis": "^5.6.0",
+    "joi": "^18.0.0",
     "jsonwebtoken": "^9.0.2",
-    "ioredis": "^5.3.2",
-    "mongoose": "^8.0.3"
+    "mongoose": "^8.16.0",
+    "morgan": "^1.10.0",
+    "winston": "^3.17.0"
   },
   "devDependencies": {
+    "@eslint/js": "^9.0.0",
+    "@types/bcrypt": "^6.0.0",
+    "@types/compression": "^1.8.0",
+    "@types/cors": "^2.8.17",
     "@types/express": "^4.17.21",
-    "@types/node": "^20.10.6",
-    "@types/bcrypt": "^5.0.2",
-    "@types/jsonwebtoken": "^9.0.5",
-    "typescript": "^5.3.3",
-    "tsx": "^4.7.0",
-    "jest": "^29.7.0",
-    "@types/jest": "^29.5.11",
-    "ts-jest": "^29.1.1",
-    "supertest": "^6.3.3",
+    "@types/jest": "^30.0.0",
+    "@types/jsonwebtoken": "^9.0.7",
+    "@types/morgan": "^1.9.9",
+    "@types/node": "^22.0.0",
     "@types/supertest": "^6.0.2",
-    "eslint": "^8.56.0",
-    "@typescript-eslint/eslint-plugin": "^6.17.0",
-    "@typescript-eslint/parser": "^6.17.0",
-    "prettier": "^3.1.1"
+    "eslint": "^9.0.0",
+    "jest": "^30.0.0",
+    "prettier": "^3.0.0",
+    "supertest": "^7.0.0",
+    "ts-jest": "^29.4.0",
+    "tsx": "^4.0.0",
+    "typescript": "^5.9.0",
+    "typescript-eslint": "^8.0.0"
   }
 }
 ```
+
+The project compiles to CommonJS, so `tsconfig.json` uses the Node.js settings `"module": "nodenext"` and `"moduleResolution": "nodenext"`, plus `"strict": true`, `"esModuleInterop": true`, `"isolatedModules": true`, `"rootDir": "src"` and `"outDir": "dist"`.
 
 ### 🐳 Docker Configuration
 
@@ -1496,7 +1478,7 @@ WORKDIR /app
 COPY package*.json ./
 
 # Install production dependencies only
-RUN npm ci --production
+RUN npm ci --omit=dev
 
 # Copy built files from builder
 COPY --from=builder /app/dist ./dist
@@ -1512,10 +1494,10 @@ EXPOSE 3000
 CMD ["node", "dist/server.js"]
 ```
 
-```yaml
-# docker-compose.yml
-version: '3.8'
+Add a `.dockerignore` with at least `node_modules`, `dist`, `.git` and `.env`. Otherwise `COPY . .` copies your local secrets into the build image.
 
+```yaml
+# docker-compose.yml (local use: MongoDB and Redis run without a password here)
 services:
   api:
     build: .
@@ -1524,21 +1506,18 @@ services:
     environment:
       - NODE_ENV=production
       - PORT=3000
-    env_file:
-      - .env
+      - MONGODB_URI=mongodb://mongo:27017/myapp   # service names, not localhost
+      - REDIS_HOST=redis
+      - JWT_SECRET=${JWT_SECRET:?set it in .env}
     depends_on:
-      - postgres
+      - mongo
       - redis
     restart: unless-stopped
 
-  postgres:
-    image: postgres:15-alpine
-    environment:
-      - POSTGRES_DB=myapp
-      - POSTGRES_USER=postgres
-      - POSTGRES_PASSWORD=password
+  mongo:
+    image: mongo:8
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - mongo_data:/data/db
     restart: unless-stopped
 
   redis:
@@ -1546,49 +1525,33 @@ services:
     restart: unless-stopped
 
 volumes:
-  postgres_data:
+  mongo_data:
 ```
 
 ## 📊 Monitoring and Observability
 
-### 📈 Health Checks and Metrics
+### 📈 Health Checks
+
+Two questions need two endpoints. `/health` answers "is the process alive?"; if it fails, restart the container. `/ready` answers "can it serve traffic?"; if it fails, stop sending requests but do not restart. If one endpoint did both, a short database outage would make the orchestrator restart every instance at once.
 
 ```typescript
 // src/routes/health.ts
-import { Router, Request, Response } from 'express';
-import { checkDatabaseConnection } from '../config/database';
-import { checkRedisConnection } from '../config/redis';
+import { Router } from 'express';
+import { isDatabaseReady } from '../config/database';
+import { isRedisReady } from '../config/redis';
 
 const router = Router();
 
-// ✅ GOOD: Comprehensive health check
-router.get('/health', async (req: Request, res: Response) => {
-  const health = {
-    status: 'OK',
-    timestamp: new Date().toISOString(),
-    uptime: process.uptime(),
-    checks: {
-      database: 'unknown',
-      redis: 'unknown',
-      memory: process.memoryUsage()
-    }
-  };
+// Liveness: checks no dependencies
+router.get('/health', (req, res) => {
+  res.json({ status: 'ok' });
+});
 
-  try {
-    // Check database
-    const dbConnected = await checkDatabaseConnection();
-    health.checks.database = dbConnected ? 'healthy' : 'unhealthy';
-
-    // Check Redis
-    const redisConnected = await checkRedisConnection();
-    health.checks.redis = redisConnected ? 'healthy' : 'unhealthy';
-
-    const statusCode = dbConnected && redisConnected ? 200 : 503;
-    res.status(statusCode).json(health);
-  } catch (error) {
-    health.status = 'ERROR';
-    res.status(503).json(health);
-  }
+// Readiness: 503 takes this instance out of the load balancer
+router.get('/ready', (req, res) => {
+  const checks = { database: isDatabaseReady(), redis: isRedisReady() };
+  const ready = checks.database && checks.redis;
+  res.status(ready ? 200 : 503).json({ status: ready ? 'ok' : 'unavailable', checks });
 });
 
 export default router;
@@ -1600,7 +1563,7 @@ export default router;
 
 1. **Modular Architecture**: Separate concerns (routes, controllers, services, models)
 2. **Error Handling**: Centralized error handling with proper logging
-3. **Security First**: Use helmet, rate limiting, input validation, and sanitization
+3. **Security First**: Use helmet, rate limiting and input validation, and check on every route who may call it
 4. **Type Safety**: Use TypeScript for better maintainability
 5. **Testing**: Write comprehensive unit and integration tests
 6. **Performance**: Implement caching, compression, and database optimization
@@ -1608,17 +1571,20 @@ export default router;
 
 ### 🛠️ Essential Middleware Stack
 
+The order matters. Cheap checks that can reject a request come first, and error handling comes last.
+
 ```typescript
-// Recommended middleware order
+// Recommended middleware order (options left out; see app.ts)
+app.use(healthRoutes);          // Probes, never rate limited
 app.use(helmet());              // Security headers
-app.use(cors());                // CORS
-app.use(express.json());        // Body parsing
+app.use(cors(config.cors));     // CORS with an explicit origin list
 app.use(compression());         // Response compression
-app.use(mongoSanitize());      // NoSQL injection prevention
 app.use(requestLogger);         // Request logging
-app.use(rateLimit());          // Rate limiting
-app.use('/api/v1', routes);    // Routes
-app.use(errorHandler);         // Error handling (last!)
+app.use(rateLimit());           // Rate limiting
+app.use(express.json());        // Body parsing
+app.use('/api/v1', routes);     // Routes: authenticate, authorize, validate
+app.use(notFoundHandler);       // 404
+app.use(errorHandler);          // Error handling (last!)
 ```
 
 ### 📖 Recommended Project Commands
@@ -1643,13 +1609,13 @@ npm run lint            # Run ESLint
 npm run format          # Format code with Prettier
 
 # Docker
-docker-compose up       # Start all services
-docker-compose down     # Stop all services
+docker compose up       # Start all services
+docker compose down     # Stop all services
 ```
 
 ### 🎨 API Response Format
 
-```typescript
+```jsonc
 // ✅ GOOD: Consistent response format
 // Success response
 {
@@ -1682,7 +1648,7 @@ Express.js provides a solid foundation for building Node.js backend applications
 - Structure your application with clear separation of concerns
 - Implement comprehensive error handling and logging
 - Prioritize security at every layer
-- Write testable code with proper dependency injection
+- Test through the real middleware chain, including authentication
 - Use TypeScript for better maintainability and developer experience
 - Monitor your application's health and performance
 
@@ -1693,4 +1659,3 @@ Express.js provides a solid foundation for building Node.js backend applications
 - [Building Production Kubernetes Platform with AWS EKS and CDK](/posts/building-production-kubernetes-platform-aws-eks-cdk/)
 - [Microservices Architecture Patterns](/posts/microservices-architecture-patterns/)
 
-**Tags:** #Express #Node.js #Backend #RestAPI #JavaScript #TypeScript #WebDevelopment #BestPractices #Security #Performance

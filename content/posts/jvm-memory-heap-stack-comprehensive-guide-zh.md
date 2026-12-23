@@ -2,16 +2,18 @@
 title: "JVM 記憶體深度解析：堆疊與堆積記憶體完整指南"
 date: 2025-09-29T09:50:40+08:00
 draft: false
-tags: ["JVM", "Java", "記憶體管理", "堆疊", "堆積", "垃圾回收", "效能調優"]
+tags: ["JVM", "Java", "效能調優"]
 categories: ["all", "engineering"]
 authors: ["yen"]
 description: "深入探討 JVM 記憶體結構，包含堆疊記憶體、堆積記憶體的運作原理、配置策略及效能最佳化技巧，搭配實際程式碼範例與圖解說明。"
-readTime: "18 min"
+readTime: "16 min"
 ---
 
 ## 前言
 
 Java 虛擬機器（JVM）的記憶體管理是 Java 應用程式效能的核心關鍵。本文將深入探討 JVM 記憶體結構，特別是堆疊（Stack）與堆積（Heap）記憶體的運作機制，並提供實際的程式碼範例與最佳化策略。
+
+> 本文以 JDK 17 的 HotSpot（預設 G1 GC）行為為準；不同 JDK 版本與 GC 演算法的世代劃分與觸發時機會有差異。文中的 Spring 範例省略了 import、Lombok 註解（`@Slf4j` 產生 `log`、`@Builder`）與單純的 DTO 類別。
 
 ## JVM 記憶體結構概覽
 
@@ -55,7 +57,7 @@ graph TB
 | **本地方法堆疊** | 否 | 執行緒生命週期 | 本地方法調用 | 無 |
 | **堆積記憶體** | 是 | JVM 生命週期 | 物件實例與陣列 | 是 |
 | **方法區** | 是 | JVM 生命週期 | 類別資訊與常數池 | 部分 |
-| **直接記憶體** | 是 | 手動管理 | NIO 操作緩衝區 | 無 |
+| **直接記憶體** | 是 | 對應的 `DirectByteBuffer` 被回收時釋放 | NIO 操作緩衝區 | 間接 |
 
 ## 堆疊記憶體（Stack Memory）深度解析
 
@@ -108,10 +110,11 @@ public class StackFrameAnalyzer {
 
     public void demonstrateStackFrame() {
         // 1. 局部變數表（Local Variable Table）
-        int intValue = 100;           // slot 0
-        long longValue = 200L;        // slot 1-2 (long 佔用兩個 slot)
-        String stringValue = "測試";   // slot 3
-        Object objValue = new Object(); // slot 4
+        // 實例方法的 slot 0 固定是 this，可用 javap -v 查看
+        int intValue = 100;           // slot 1
+        long longValue = 200L;        // slot 2-3 (long 佔用兩個 slot)
+        String stringValue = "測試";   // slot 4
+        Object objValue = new Object(); // slot 5
 
         // 2. 運算元堆疊（Operand Stack）
         int result = calculateSum(intValue, (int)longValue);
@@ -146,7 +149,7 @@ public class StackMemoryConfiguration {
 
     // JVM 參數設定範例
     // -Xss1m：設定每個執行緒的堆疊大小為 1MB
-    // -XX:+PrintGCDetails：印出 GC 詳細資訊
+    // -Xlog:gc*：印出 GC 詳細資訊（JDK 9 起取代 -XX:+PrintGCDetails）
 
     @Bean
     public ThreadPoolExecutor customThreadPool() {
@@ -163,7 +166,7 @@ public class StackMemoryConfiguration {
                     Thread thread = new Thread(r, "CustomThread-" +
                                              threadNumber.getAndIncrement());
 
-                    // 監控執行緒堆疊使用情況
+                    // 只對 execute() 有效；submit() 會把例外（含 StackOverflowError）收進 Future
                     thread.setUncaughtExceptionHandler((t, e) -> {
                         if (e instanceof StackOverflowError) {
                             log.error("執行緒 {} 發生堆疊溢位：{}", t.getName(), e.getMessage());
@@ -207,7 +210,7 @@ public class StackMemoryConfiguration {
 ```java
 public class HeapMemoryDemo {
 
-    // 類別變數存儲在方法區，物件實例存儲在堆積
+    // HotSpot 自 JDK 8 起，類別變數存放在堆積中的 Class 物件裡，方法區（Metaspace）只放類別中繼資料
     private static List<String> staticList = new ArrayList<>();
     private List<Integer> instanceList = new ArrayList<>();
 
@@ -226,8 +229,8 @@ public class HeapMemoryDemo {
         instanceList.add(100);
         staticList.add("持久字串");
 
-        // 4. 大物件（可能直接分配到老年世代）
-        int[] largeArray = new int[1000000]; // 大陣列可能直接進入老年世代
+        // 4. 大物件：G1 會把超過半個 region 的物件直接配置在 humongous region（計入老年世代）
+        int[] largeArray = new int[1000000]; // 約 4 MB，是否算大物件取決於 region 大小
 
         demonstrateObjectLifecycle();
     }
@@ -236,8 +239,9 @@ public class HeapMemoryDemo {
         // 物件生命週期追蹤
         Object youngObject = new Object();      // Eden 區
 
-        // 觸發 Minor GC
-        System.gc(); // 手動建議 GC（實際執行時機由 JVM 決定）
+        // 注意：System.gc() 是「請求一次 Full GC」（整個堆積，含老年世代），不是 Minor GC；
+        // 實際是否執行由 JVM 決定（-XX:+DisableExplicitGC 可關閉）
+        System.gc();
 
         // 長期持有的引用，防止被回收
         staticList.add(youngObject.toString());
@@ -260,15 +264,32 @@ public class GarbageCollectionAnalyzer {
 
         List<GarbageCollectorMXBean> gcBeans = ManagementFactory.getGarbageCollectorMXBeans();
         this.youngGenGC = findGCBean(gcBeans, "PS Scavenge", "G1 Young Generation");
+        // G1 的這個 bean 只計 Full GC，並行標記週期不在內
         this.oldGenGC = findGCBean(gcBeans, "PS MarkSweep", "G1 Old Generation");
+    }
+
+    private static GarbageCollectorMXBean findGCBean(
+            List<GarbageCollectorMXBean> beans, String... names) {
+        return beans.stream()
+            .filter(bean -> List.of(names).contains(bean.getName()))
+            .findFirst()
+            .orElse(null); // 其他 GC（如 ZGC）的名稱不同
+    }
+
+    private MemoryUsage getMemoryPoolUsage(String... names) {
+        return memoryPools.stream()
+            .filter(pool -> List.of(names).contains(pool.getName()))
+            .findFirst()
+            .map(MemoryPoolMXBean::getUsage)
+            .orElse(null);
     }
 
     public GCAnalysisResult analyzeGCPerformance() {
 
         // 年輕世代記憶體分析
-        MemoryUsage edenUsage = getMemoryPoolUsage("Eden Space", "G1 Eden Space");
-        MemoryUsage survivor0Usage = getMemoryPoolUsage("Survivor Space", "G1 Survivor Space");
-        MemoryUsage oldGenUsage = getMemoryPoolUsage("Old Gen", "G1 Old Gen");
+        MemoryUsage edenUsage = getMemoryPoolUsage("PS Eden Space", "G1 Eden Space");
+        MemoryUsage survivorUsage = getMemoryPoolUsage("PS Survivor Space", "G1 Survivor Space");
+        MemoryUsage oldGenUsage = getMemoryPoolUsage("PS Old Gen", "G1 Old Gen");
 
         // GC 統計資訊
         long youngGCCount = youngGenGC != null ? youngGenGC.getCollectionCount() : 0;
@@ -278,7 +299,7 @@ public class GarbageCollectionAnalyzer {
 
         return GCAnalysisResult.builder()
             .edenSpaceUsage(calculateUsagePercentage(edenUsage))
-            .survivorSpaceUsage(calculateUsagePercentage(survivor0Usage))
+            .survivorSpaceUsage(calculateUsagePercentage(survivorUsage))
             .oldGenUsage(calculateUsagePercentage(oldGenUsage))
             .youngGCCount(youngGCCount)
             .youngGCTime(youngGCTime)
@@ -294,13 +315,14 @@ public class GarbageCollectionAnalyzer {
         GCAnalysisResult result = analyzeGCPerformance();
 
         log.info("=== JVM 記憶體使用情況 ===");
-        log.info("Eden 區使用率：{:.2f}%", result.getEdenSpaceUsage());
-        log.info("Survivor 區使用率：{:.2f}%", result.getSurvivorSpaceUsage());
-        log.info("老年世代使用率：{:.2f}%", result.getOldGenUsage());
-        log.info("年輕世代 GC 次數：{}，平均時間：{:.2f}ms",
-                result.getYoungGCCount(), result.getAvgYoungGCTime());
-        log.info("老年世代 GC 次數：{}，平均時間：{:.2f}ms",
-                result.getOldGCCount(), result.getAvgOldGCTime());
+        // SLF4J 的 {} 不支援小數位格式，先用 String.format 處理
+        log.info(String.format("Eden 區使用率：%.2f%%", result.getEdenSpaceUsage()));
+        log.info(String.format("Survivor 區使用率：%.2f%%", result.getSurvivorSpaceUsage()));
+        log.info(String.format("老年世代使用率：%.2f%%", result.getOldGenUsage()));
+        log.info(String.format("年輕世代 GC 次數：%d，平均時間：%.2fms",
+                result.getYoungGCCount(), result.getAvgYoungGCTime()));
+        log.info(String.format("老年世代 GC 次數：%d，平均時間：%.2fms",
+                result.getOldGCCount(), result.getAvgOldGCTime()));
 
         // 記憶體使用率過高時發出警告
         if (result.getOldGenUsage() > 80.0) {
@@ -309,8 +331,10 @@ public class GarbageCollectionAnalyzer {
     }
 
     private double calculateUsagePercentage(MemoryUsage usage) {
-        if (usage == null || usage.getMax() == -1) return 0.0;
-        return (double) usage.getUsed() / usage.getMax() * 100.0;
+        if (usage == null) return 0.0;
+        // G1 的 Eden / Survivor 沒有固定上限，getMax() 會回傳 -1，改以已配置大小為分母
+        long limit = usage.getMax() > 0 ? usage.getMax() : usage.getCommitted();
+        return limit > 0 ? (double) usage.getUsed() / limit * 100.0 : 0.0;
     }
 }
 ```
@@ -320,7 +344,7 @@ public class GarbageCollectionAnalyzer {
 ```java
 public class ClassMemoryAllocationDemo {
 
-    // 類別變數（靜態變數）- 存儲在方法區
+    // 類別變數（靜態變數）- 存放在堆積中的 Class 物件裡（HotSpot JDK 8+）
     private static int classVariable = 100;
     private static final String CONSTANT = "常數值";
 
@@ -332,7 +356,7 @@ public class ClassMemoryAllocationDemo {
     public ClassMemoryAllocationDemo(int value, String text) {
         // 建構子中的賦值操作
         this.instanceVariable = value;        // 基本型別值存儲在物件中
-        this.instanceString = text;           // 引用存儲在物件中，實際字串在字串常數池
+        this.instanceString = text;           // 引用存儲在物件中；字串本體在堆積，只有字面值會進字串常數池
         this.instanceList = new ArrayList<>(); // 引用存儲在物件中，ArrayList 實例在堆積
     }
 
@@ -359,16 +383,17 @@ public class ClassMemoryAllocationDemo {
         intArray[1] = 20;
         intArray[2] = 30;
 
-        stringArray[0] = "字串1"; // 存儲字串引用，實際字串在字串常數池
+        stringArray[0] = "字串1"; // 存儲字串引用；字面值在字串常數池（同樣位於堆積）
         stringArray[1] = "字串2";
         stringArray[2] = "字串3";
 
         // 多維陣列記憶體配置
         int[][] multiArray = new int[3][4]; // 外層陣列存儲內層陣列的引用
 
-        System.out.println("一維陣列記憶體位置：" + System.identityHashCode(intArray));
-        System.out.println("字串陣列記憶體位置：" + System.identityHashCode(stringArray));
-        System.out.println("多維陣列記憶體位置：" + System.identityHashCode(multiArray));
+        // identityHashCode 是物件的識別雜湊值，不是記憶體位址（GC 會搬移物件，雜湊值不變）
+        System.out.println("一維陣列識別雜湊值：" + System.identityHashCode(intArray));
+        System.out.println("字串陣列識別雜湊值：" + System.identityHashCode(stringArray));
+        System.out.println("多維陣列識別雜湊值：" + System.identityHashCode(multiArray));
     }
 
     private void demonstrateObjectReferences() {
@@ -378,7 +403,7 @@ public class ClassMemoryAllocationDemo {
 
         person.setAddress(address); // person 物件持有 address 物件的引用
 
-        // 循環引用示例（需要小心記憶體洩漏）
+        // 循環引用示例：JVM 採可達性分析，外部不再引用後兩個節點都能回收，不會因此洩漏
         Node node1 = new Node("節點1");
         Node node2 = new Node("節點2");
         node1.setNext(node2);
@@ -438,19 +463,22 @@ public class JVMTuningGuide {
      * 堆積記憶體配置：
      * -Xms2g          # 初始堆積大小
      * -Xmx4g          # 最大堆積大小
+     *
+     * 僅 Parallel / Serial GC 需要考慮（用 G1 時不要設 -Xmn，
+     * 固定年輕世代大小會讓 G1 無法依暫停目標自動調整）：
      * -Xmn1g          # 年輕世代大小
-     * -XX:SurvivorRatio=8  # Eden:Survivor = 8:1
+     * -XX:SurvivorRatio=8  # Eden : 單一 Survivor = 8:1
      *
      * 堆疊記憶體配置：
      * -Xss1m          # 每個執行緒堆疊大小
      *
      * 方法區配置（JDK 8+）：
-     * -XX:MetaspaceSize=256m    # 初始 Metaspace 大小
+     * -XX:MetaspaceSize=256m    # 首次觸發 Metaspace GC 的門檻，不是初始大小
      * -XX:MaxMetaspaceSize=512m # 最大 Metaspace 大小
      *
      * GC 配置：
      * -XX:+UseG1GC    # 使用 G1 垃圾回收器
-     * -XX:MaxGCPauseMillis=200  # 最大 GC 暫停時間
+     * -XX:MaxGCPauseMillis=200  # GC 暫停時間目標（盡力達成，不是上限保證）
      */
 
     public MemoryOptimizationReport generateOptimizationReport() {
@@ -477,8 +505,8 @@ public class JVMTuningGuide {
             recommendations.add("已配置記憶體比例較低，考慮調整 -Xms 參數");
         }
 
-        // GC 頻率分析
-        analyzeGCFrequency(recommendations);
+        // GC 平均時間分析
+        analyzeGCTime(recommendations);
 
         return MemoryOptimizationReport.builder()
             .totalMemory(totalMemory)
@@ -491,7 +519,7 @@ public class JVMTuningGuide {
             .build();
     }
 
-    private void analyzeGCFrequency(List<String> recommendations) {
+    private void analyzeGCTime(List<String> recommendations) {
         List<GarbageCollectorMXBean> gcBeans = ManagementFactory.getGarbageCollectorMXBeans();
 
         for (GarbageCollectorMXBean gcBean : gcBeans) {
@@ -514,12 +542,19 @@ public class JVMTuningGuide {
 
 ### 記憶體洩漏檢測與預防
 
+判斷洩漏要看「回收之後還剩多少」，而不是當下的使用量。`MemoryPoolMXBean.getCollectionUsage()` 提供的正是最近一次回收後的老年世代用量，讀取它不會觸發 GC，因此不需要（也不應該）在監控程式裡呼叫 `System.gc()`。
+
 ```java
 @Component
 public class MemoryLeakDetector {
 
-    private final WeakHashMap<Object, String> objectTracker = new WeakHashMap<>();
-    private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(1);
+    // WeakHashMap 本身不是執行緒安全的；鍵只被弱引用，物件被回收後項目會自動消失
+    private final Map<Object, String> objectTracker =
+        Collections.synchronizedMap(new WeakHashMap<>());
+    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+
+    private long lastUsedAfterGc = 0;
+    private int consecutiveIncreases = 0;
 
     @PostConstruct
     public void startMonitoring() {
@@ -533,63 +568,32 @@ public class MemoryLeakDetector {
 
     private void checkMemoryLeak() {
         try {
-            // 強制進行 GC
-            System.gc();
-            Thread.sleep(100);
-
-            // 檢查記憶體使用趨勢
-            Runtime runtime = Runtime.getRuntime();
-            long usedMemory = runtime.totalMemory() - runtime.freeMemory();
-
-            log.info("目前記憶體使用量：{} MB，追蹤物件數量：{}",
-                    usedMemory / 1024 / 1024, objectTracker.size());
-
-            // 檢查可能的記憶體洩漏模式
-            detectLeakPatterns();
-
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            log.warn("記憶體洩漏檢測被中斷");
+            ManagementFactory.getMemoryPoolMXBeans().stream()
+                .filter(pool -> pool.getName().endsWith("Old Gen"))
+                .map(MemoryPoolMXBean::getCollectionUsage)
+                .filter(usage -> usage != null && usage.getUsed() > 0) // 尚未回收過時為 0
+                .findFirst()
+                .ifPresent(usage -> checkTrend(usage.getUsed()));
+        } catch (RuntimeException e) {
+            // 例外若拋出，scheduleAtFixedRate 會停止後續所有執行
+            log.warn("記憶體洩漏檢測失敗", e);
         }
     }
 
-    private void detectLeakPatterns() {
-        // 檢查常見的記憶體洩漏模式
-
-        // 1. 檢查執行緒本地變數
-        checkThreadLocalVariables();
-
-        // 2. 檢查事件監聽器
-        checkEventListeners();
-
-        // 3. 檢查快取大小
-        checkCacheSize();
-    }
-
-    private void checkThreadLocalVariables() {
-        Thread[] threads = new Thread[Thread.activeCount()];
-        Thread.enumerate(threads);
-
-        for (Thread thread : threads) {
-            if (thread != null) {
-                // 注意：這裡只是示例，實際檢查 ThreadLocal 需要更複雜的邏輯
-                String threadInfo = String.format("執行緒：%s，狀態：%s",
-                                                 thread.getName(), thread.getState());
-                log.debug(threadInfo);
-            }
+    private void checkTrend(long usedAfterGc) {
+        if (usedAfterGc == lastUsedAfterGc) {
+            return; // 上次檢查後沒有新的回收
         }
-    }
+        consecutiveIncreases = usedAfterGc > lastUsedAfterGc ? consecutiveIncreases + 1 : 0;
+        lastUsedAfterGc = usedAfterGc;
 
-    private void checkEventListeners() {
-        // 檢查 Spring 事件監聽器數量
-        // 這裡可以實作具體的監聽器計數邏輯
-        log.debug("檢查事件監聽器數量");
-    }
+        log.info("回收後老年世代用量：{} MB，仍存活的追蹤物件：{}",
+                usedAfterGc / 1024 / 1024, objectTracker.size());
 
-    private void checkCacheSize() {
-        // 檢查各種快取的大小
-        // 這裡可以實作具體的快取監控邏輯
-        log.debug("檢查快取大小");
+        if (consecutiveIncreases >= 5) { // 門檻僅為示例
+            log.warn("回收後用量連續 {} 次上升，可能有記憶體洩漏，請取得 heap dump 分析",
+                    consecutiveIncreases);
+        }
     }
 
     @PreDestroy
@@ -609,119 +613,54 @@ public class MemoryLeakDetector {
 
 ## 實際應用案例
 
-### 高效能記憶體管理範例
+### 高效能記憶體管理範例：池化 direct buffer
+
+物件池只對昂貴的資源划算，例如連線、執行緒，或大型的 direct buffer。`StringBuilder` 這類小物件不要池化：在現代 JVM 上配置極快，借出與歸還反而要付出同步與清理成本，還會把短命物件變成長命物件，加重老年世代負擔。下面用 commons-pool2 池化 direct `ByteBuffer`，把資料分批寫入 channel：
 
 ```java
 @Service
 public class HighPerformanceMemoryManager {
 
-    // 物件池，減少物件建立和銷毀的開銷
-    private final ObjectPool<StringBuilder> stringBuilderPool;
-    private final ObjectPool<ByteBuffer> byteBufferPool;
+    private static final int BUFFER_SIZE = 1024 * 1024; // 1 MB
 
-    public HighPerformanceMemoryManager() {
-        // 初始化物件池
-        this.stringBuilderPool = new GenericObjectPool<>(new StringBuilderPooledObjectFactory());
-        this.byteBufferPool = new GenericObjectPool<>(new ByteBufferPooledObjectFactory());
-    }
+    // 直接記憶體的配置與釋放成本高，重複使用才有意義
+    private final ObjectPool<ByteBuffer> byteBufferPool =
+        new GenericObjectPool<>(new ByteBufferPooledObjectFactory());
 
-    public String processLargeText(List<String> textList) {
-        StringBuilder sb = null;
+    public void writeAll(List<byte[]> dataList, WritableByteChannel channel) throws Exception {
+        ByteBuffer buffer = byteBufferPool.borrowObject();
         try {
-            // 從物件池獲取 StringBuilder
-            sb = stringBuilderPool.borrowObject();
-            sb.setLength(0); // 重置內容
-
-            // 處理大量文字資料
-            for (String text : textList) {
-                sb.append(text).append("\n");
-            }
-
-            return sb.toString();
-
-        } catch (Exception e) {
-            log.error("處理文字時發生錯誤", e);
-            return "";
-        } finally {
-            // 歸還物件到池中
-            if (sb != null) {
-                try {
-                    stringBuilderPool.returnObject(sb);
-                } catch (Exception e) {
-                    log.warn("歸還 StringBuilder 到物件池失敗", e);
-                }
-            }
-        }
-    }
-
-    public byte[] processLargeData(List<byte[]> dataList) {
-        ByteBuffer buffer = null;
-        try {
-            // 從物件池獲取 ByteBuffer
-            buffer = byteBufferPool.borrowObject();
-            buffer.clear(); // 重置狀態
-
-            // 處理大量位元組資料
             for (byte[] data : dataList) {
-                if (buffer.remaining() >= data.length) {
-                    buffer.put(data);
-                } else {
-                    // 如果緩衝區不夠大，需要擴展或處理
-                    log.warn("緩衝區容量不足，資料長度：{}, 剩餘容量：{}",
-                            data.length, buffer.remaining());
-                    break;
+                int offset = 0;
+                while (offset < data.length) { // 資料可能比緩衝區大，分批寫入
+                    int length = Math.min(buffer.remaining(), data.length - offset);
+                    buffer.put(data, offset, length);
+                    offset += length;
+                    if (!buffer.hasRemaining()) {
+                        drain(buffer, channel);
+                    }
                 }
             }
-
-            buffer.flip();
-            byte[] result = new byte[buffer.remaining()];
-            buffer.get(result);
-
-            return result;
-
-        } catch (Exception e) {
-            log.error("處理位元組資料時發生錯誤", e);
-            return new byte[0];
+            drain(buffer, channel);
         } finally {
-            // 歸還物件到池中
-            if (buffer != null) {
-                try {
-                    byteBufferPool.returnObject(buffer);
-                } catch (Exception e) {
-                    log.warn("歸還 ByteBuffer 到物件池失敗", e);
-                }
-            }
+            byteBufferPool.returnObject(buffer); // 歸還後不可再使用
         }
     }
 
-    // StringBuilder 物件池工廠
-    private static class StringBuilderPooledObjectFactory
-            extends BasePooledObjectFactory<StringBuilder> {
-
-        @Override
-        public StringBuilder create() {
-            return new StringBuilder(1024); // 預設容量 1024 個字元
+    private void drain(ByteBuffer buffer, WritableByteChannel channel) throws IOException {
+        buffer.flip();
+        while (buffer.hasRemaining()) { // write() 不保證一次寫完
+            channel.write(buffer);
         }
-
-        @Override
-        public PooledObject<StringBuilder> wrap(StringBuilder obj) {
-            return new DefaultPooledObject<>(obj);
-        }
-
-        @Override
-        public void passivateObject(PooledObject<StringBuilder> p) {
-            // 歸還前重置物件狀態
-            p.getObject().setLength(0);
-        }
+        buffer.clear();
     }
 
-    // ByteBuffer 物件池工廠
     private static class ByteBufferPooledObjectFactory
             extends BasePooledObjectFactory<ByteBuffer> {
 
         @Override
         public ByteBuffer create() {
-            return ByteBuffer.allocate(8192); // 預設容量 8KB
+            return ByteBuffer.allocateDirect(BUFFER_SIZE);
         }
 
         @Override
@@ -731,8 +670,7 @@ public class HighPerformanceMemoryManager {
 
         @Override
         public void passivateObject(PooledObject<ByteBuffer> p) {
-            // 歸還前重置物件狀態
-            p.getObject().clear();
+            p.getObject().clear(); // 歸還前重置 position 與 limit
         }
     }
 }
@@ -803,29 +741,6 @@ public class MemoryMonitoringController {
         return ResponseEntity.ok(analysis);
     }
 
-    @PostMapping("/gc")
-    public ResponseEntity<String> triggerGC() {
-        // 注意：在生產環境中慎用手動觸發 GC
-        long beforeGC = getUsedMemory();
-
-        System.gc();
-
-        // 等待 GC 完成
-        try {
-            Thread.sleep(100);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-
-        long afterGC = getUsedMemory();
-        long freedMemory = beforeGC - afterGC;
-
-        String result = String.format("GC 執行完成，釋放記憶體：%d KB",
-                                     freedMemory / 1024);
-
-        return ResponseEntity.ok(result);
-    }
-
     private MemoryAnalysisResponse performMemoryAnalysis() {
         // 實作記憶體分析邏輯
         List<String> warnings = new ArrayList<>();
@@ -841,8 +756,8 @@ public class MemoryMonitoringController {
             recommendations.add("檢查應用程式是否存在記憶體洩漏");
         }
 
-        // 分析 GC 頻率
-        analyzeGCFrequency(warnings, recommendations);
+        // 分析 GC 時間佔比
+        analyzeGCOverhead(warnings);
 
         return MemoryAnalysisResponse.builder()
             .heapUsagePercentage(heapUsagePercentage)
@@ -852,20 +767,20 @@ public class MemoryMonitoringController {
             .build();
     }
 
-    private void analyzeGCFrequency(List<String> warnings, List<String> recommendations) {
-        // GC 頻率分析邏輯
+    private void analyzeGCOverhead(List<String> warnings) {
         ManagementFactory.getGarbageCollectorMXBeans().forEach(gc -> {
             long collectionCount = gc.getCollectionCount();
             long collectionTime = gc.getCollectionTime();
             long uptime = runtimeBean.getUptime();
 
             if (collectionCount > 0 && uptime > 0) {
-                double avgGCInterval = (double) uptime / collectionCount;
+                double gcTimePercentage = (double) collectionTime / uptime * 100;
                 double avgGCTime = (double) collectionTime / collectionCount;
 
-                if (avgGCInterval < 10000) { // 平均 GC 間隔小於 10 秒
-                    warnings.add(String.format("%s GC 頻率過高，平均間隔：%.2f 秒",
-                                              gc.getName(), avgGCInterval / 1000.0));
+                // 看 GC 佔用的時間比例，而不是次數：頻繁但極短的 Minor GC 是正常現象
+                if (gcTimePercentage > 10) { // 門檻僅為示例
+                    warnings.add(String.format("%s 佔用過多時間：%.2f%%",
+                                              gc.getName(), gcTimePercentage));
                 }
 
                 if (avgGCTime > 100) { // 平均 GC 時間超過 100ms
@@ -874,10 +789,6 @@ public class MemoryMonitoringController {
                 }
             }
         });
-    }
-
-    private long getUsedMemory() {
-        return memoryBean.getHeapMemoryUsage().getUsed();
     }
 
     private MemoryUsageInfo convertMemoryUsage(MemoryUsage usage) {

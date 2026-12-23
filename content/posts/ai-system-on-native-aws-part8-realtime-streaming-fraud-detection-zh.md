@@ -2,9 +2,9 @@
 title: "AI System on Native AWS - Part 8 - 即時串流 ML 與詐欺偵測"
 date: 2026-07-25T09:00:00+08:00
 draft: false
-description: "詐欺偵測是即時 ML 的極限測試:要在幾十毫秒內對每筆交易做出放行或攔截的決定,特徵要用『此刻及過去幾秒』的行為即時算出,對手還會主動規避你的規則。本篇用純 AWS 原生服務打造即時串流風控:Kinesis 收交易流、Managed Service for Apache Flink 做串流特徵、SageMaker 毫秒級評分、Neptune 圖資料庫抓詐欺團夥、DynamoDB 當線上特徵與決策存放,全部用 CDK(CloudFormation)描述,深入談串流特徵一致性、時間窗、圖偵測與規則+ML 混合決策。"
+description: "幾十毫秒內決定放行或攔截、對手還會主動規避:用 Kinesis + Managed Flink 在流上算時間窗特徵、SageMaker 毫秒評分、Neptune 圖資料庫抓詐欺團夥、規則引擎兜住已知手法,四層互補的即時風控架構。"
 categories: ["all", "ai", "engineering"]
-tags: ["AWS", "CDK", "CloudFormation", "Kinesis", "Managed Flink", "Fraud Detection", "Neptune", "SageMaker", "Streaming", "AI Engineering"]
+tags: ["AWS", "CDK", "CloudFormation", "Kinesis", "SageMaker", "Streaming", "AI Engineering"]
 authors: ["yen"]
 readTime: "12 min"
 ---
@@ -308,17 +308,17 @@ Kinesis SQL(已停用) 上手快                     表達力有限;Kinesis Dat
 
 以「日均 500 萬筆交易、尖峰 2,000 TPS」估算(概略):
 
-> us-east-1 公開定價概估(撰文時),實際以帳單為準。
+> us-east-1 公開定價概估(Flink 與 Neptune 單價為 2026-12 牌價),實際以帳單為準。
 
 | 項目 | 用量 | 概略月費 |
 |------|------|---------|
-| Managed Flink | 4–8 KPU 自動擴縮 + 常駐 | **~$800–1,600**(串流常駐大戶) |
+| Managed Flink | 4–8 KPU 自動擴縮 + 常駐 | **~$400–720**(5–9 KPU 含 1 個編排用 KPU × $0.11 × 730 hr;未含狀態儲存) |
 | Kinesis On-Demand | 每日 500 萬事件 | ~$200–400 |
 | SageMaker Endpoint(輕量詐欺模型) | 常駐 + 自動擴縮 | ~$800–1,500 |
-| Neptune | db.r6g.large × 2(HA) | ~$700–1,000 |
+| Neptune | db.r6g.large × 2(HA)× $0.3287/hr,另加儲存與 I/O | ~$500–600 |
 | DynamoDB(線上特徵 + 決策紀錄) | 高頻讀寫 | ~$800–1,500 |
 | Lambda | 高 TPS | ~$400 |
-| **合計** | | **~$3,700–6,400 / 月** |
+| **合計** | | **~$3,100–5,100 / 月** |
 
 **成本洞察**:詐欺系統是進階篇裡**常駐成本最重**的——Flink、SageMaker Endpoint、Neptune 全是 24 小時開著的服務,因為攻擊不分時段、延遲不能妥協。這跟 Part 3 推薦的「常駐運算」母題一致,但更極端(多了 Flink 與 Neptune 兩個常駐大戶)。但要用對的框架看這筆成本:
 

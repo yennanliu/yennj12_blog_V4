@@ -2,9 +2,9 @@
 title: "AI System on Native AWS - Part 1 - Serverless RAG 智慧客服知識庫"
 date: 2026-07-18T09:00:00+08:00
 draft: false
-description: "用純 AWS 原生服務打造一套 Serverless RAG 問答系統:Bedrock Knowledge Bases 負責切塊與嵌入、OpenSearch Serverless 當向量庫、Lambda + API Gateway 提供問答 API,全部用 CDK(CloudFormation)一鍵部署。本篇是系列開場,先講清楚 RAG 這個最常見的 AI 系統怎麼在 AWS 上長出來,包含情境、系統設計、架構、CDK 實作、技術選型與成本。"
+description: "用 Bedrock Knowledge Bases + OpenSearch Serverless + Lambda,以 CDK 一鍵部署不需養伺服器的 RAG 問答:文件丟進 S3 自動切塊嵌入,回答附引用來源,按呼叫計費,資料不離開你的 AWS 帳號。"
 categories: ["all", "ai", "engineering"]
-tags: ["AWS", "CDK", "CloudFormation", "Bedrock", "RAG", "OpenSearch Serverless", "Lambda", "LLM", "AI Engineering", "Serverless"]
+tags: ["AWS", "CDK", "CloudFormation", "Bedrock", "RAG", "Lambda", "LLM", "AI Engineering"]
 authors: ["yen"]
 readTime: "15 min"
 ---
@@ -245,7 +245,7 @@ export class VectorStore extends Construct {
 }
 ```
 
-> 注意 OpenSearch Serverless 的 data access policy 是**它自己一套**權限系統,跟 IAM 分開。很多人第一次踩的坑就是 IAM 給了權限、KB 卻還是連不進 collection——因為忘了在 aoss data access policy 裡把 KB 角色列為 Principal。
+> 注意 OpenSearch Serverless 的 data access policy 是**它自己一套**權限系統,跟 IAM 分開。很多人第一次踩的坑就是 IAM 給了權限、KB 卻還是連不進 collection——因為忘了在 aoss data access policy 裡把 KB 角色列為 Principal。下一節用 CloudFormation 建索引,所以部署角色(`cdk-*-cfn-exec-role`)也要列進去,並給 `aoss:CreateIndex` 等索引權限。
 
 ### 4.3 Bedrock Knowledge Base 與 Data Source
 
@@ -254,14 +254,15 @@ Knowledge Base 用 L1 construct(`CfnKnowledgeBase`)。它綁定:一個 embedding
 ```typescript
 // lib/constructs/knowledge-base.ts
 import { Construct } from 'constructs';
+import * as aoss from 'aws-cdk-lib/aws-opensearchserverless';
 import * as bedrock from 'aws-cdk-lib/aws-bedrock';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as s3 from 'aws-cdk-lib/aws-s3';
-import { Stack } from 'aws-cdk-lib';
 
 export interface KnowledgeBaseProps {
   docsBucket: s3.Bucket;
   collectionArn: string;
+  collectionEndpoint: string;
   kbRole: iam.Role;
   embeddingModelArn: string;   // Titan Embeddings v2
 }
@@ -271,7 +272,24 @@ export class KnowledgeBase extends Construct {
 
   constructor(scope: Construct, id: string, props: KnowledgeBaseProps) {
     super(scope, id);
-    const region = Stack.of(this).region;
+
+    // Knowledge Base 不會替你建索引;索引不存在時,KB 會建立失敗
+    const index = new aoss.CfnIndex(this, 'SupportIndex', {
+      collectionEndpoint: props.collectionEndpoint,   // collection.attrCollectionEndpoint
+      indexName: 'support-index',
+      settings: { index: { knn: true } },
+      mappings: {
+        properties: {
+          vector: {
+            type: 'knn_vector',
+            dimension: 1024,                          // Titan Embeddings v2 預設維度
+            method: { name: 'hnsw', engine: 'faiss', spaceType: 'l2' },
+          },
+          text: { type: 'text' },
+          metadata: { type: 'text', index: false },
+        },
+      },
+    });
 
     const kb = new bedrock.CfnKnowledgeBase(this, 'KB', {
       name: 'support-knowledge-base',
@@ -295,6 +313,8 @@ export class KnowledgeBase extends Construct {
         },
       },
     });
+
+    kb.addDependency(index);
 
     // Data Source:S3 + 固定大小切塊(300 token,overlap 20%)
     new bedrock.CfnDataSource(this, 'S3DataSource', {

@@ -4,15 +4,14 @@ date: 2025-10-15T10:00:00Z
 draft: false
 authors: ["yen"]
 categories: ["all", "engineering", "infrastructure"]
-tags: ["Spring Boot", "configuration", "Docker", "environment", "Redis", "Database", "Production", "Backend", "DevOps"]
-summary: "深入探討 Spring Boot 多環境配置管理，包括資料庫切換、Redis 配置、以及 Docker 容器化部署的完整實作指南。"
+tags: ["Spring Boot", "Docker", "Redis", "Database", "Production", "Backend", "DevOps"]
 description: "深入探討 Spring Boot 多環境配置管理，包括資料庫切換、Redis 配置、以及 Docker 容器化部署的完整實作指南。"
-readTime: "29 min"
+readTime: "26 min"
 ---
 
 ## 🎯 為什麼需要多環境配置？
 
-在現代軟體開發中,應用程式通常需要在多個環境中運行：
+在現代軟體開發中，應用程式通常需要在多個環境中運行：
 
 ### 📋 常見環境類型與挑戰
 
@@ -37,7 +36,7 @@ readTime: "29 min"
 ### 🎯 核心需求分析
 
 不同環境需要不同的配置：
-- **資料庫連接**：開發環境用本地 MySQL，生產環境用 RDS
+- **資料庫連接**：開發環境用 H2 記憶體資料庫，生產環境用 MySQL（例如 RDS）
 - **快取服務**：開發環境不用 Redis，生產環境必須啟用
 - **日誌級別**：開發環境 DEBUG，生產環境 INFO/WARN
 - **安全設定**：開發環境寬鬆，生產環境嚴格
@@ -148,18 +147,17 @@ spring:
   h2:
     console:
       enabled: true
-      path: /h2-console
+      path: /h2-console       # 實際網址含 context-path：/api/h2-console
 
   # Redis 停用（開發環境不需要）
   cache:
     type: simple             # 使用簡單的記憶體快取
 
-  # 開發環境 CORS 設定（允許前端跨域）
-  web:
-    cors:
-      allowed-origins: "http://localhost:3000,http://localhost:8080"
-      allowed-methods: "*"
-      allowed-headers: "*"
+# 沒有 Redis 可連，關閉它的健康檢查，否則 /actuator/health 會是 DOWN
+management:
+  health:
+    redis:
+      enabled: false
 
 # 日誌配置
 logging:
@@ -169,7 +167,7 @@ logging:
     org.springframework.web: DEBUG    # Spring Web 詳細日誌
     org.springframework.security: DEBUG
     org.hibernate.SQL: DEBUG          # SQL 語句日誌
-    org.hibernate.type.descriptor.sql.BasicBinder: TRACE  # SQL 參數值
+    org.hibernate.orm.jdbc.bind: TRACE  # SQL 參數值（Hibernate 6）
   pattern:
     console: "%d{yyyy-MM-dd HH:mm:ss} - %msg%n"
 
@@ -183,6 +181,10 @@ jwt:
 app:
   upload:
     dir: ./uploads/dev
+  # 開發環境 CORS 設定（允許前端跨域），由下方的 CorsConfig 讀取
+  cors:
+    allowed-origins: "http://localhost:3000,http://localhost:8080"
+    allowed-methods: "*"
 ```
 
 **測試環境配置 - `application-stage.yml`**
@@ -194,10 +196,10 @@ app:
 spring:
   # 測試用 MySQL 資料庫
   datasource:
-    url: jdbc:mysql://${DB_HOST:localhost}:3306/${DB_NAME:employee_stage}?useSSL=false&serverTimezone=UTC&allowPublicKeyRetrieval=true
+    url: jdbc:mysql://${DB_HOST:localhost}:${DB_PORT:3306}/${DB_NAME:employee_stage}?useSSL=false&serverTimezone=UTC&allowPublicKeyRetrieval=true
     driver-class-name: com.mysql.cj.jdbc.Driver
     username: ${DB_USER:stage_user}
-    password: ${DB_PASSWORD:stage_password}
+    password: ${DB_PASSWORD}   # 不給預設值：漏設時啟動就失敗
     hikari:
       maximum-pool-size: 10
       minimum-idle: 5
@@ -215,17 +217,18 @@ spring:
         format_sql: false
 
   # Redis 部分啟用（測試快取功能）
-  # 注意：以下 spring.redis.* 為 Spring Boot 2.x 的寫法。Spring Boot 3.x 已改為
-  # spring.data.redis.*（例如 spring.data.redis.host），舊的 key 會被直接忽略、不會報錯。
-  redis:
-    host: ${REDIS_HOST:localhost}
-    port: ${REDIS_PORT:6379}
-    password: ${REDIS_PASSWORD:}
-    lettuce:
-      pool:
-        max-active: 8
-        max-idle: 8
-        min-idle: 2
+  # Spring Boot 3 的 key 是 spring.data.redis.*；2.x 的 spring.redis.* 會被忽略、不會報錯
+  # lettuce.pool 需要 org.apache.commons:commons-pool2 依賴
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      lettuce:
+        pool:
+          max-active: 8
+          max-idle: 8
+          min-idle: 2
 
   cache:
     type: redis
@@ -242,12 +245,14 @@ logging:
     org.hibernate.SQL: DEBUG
   file:
     name: ./logs/stage/application.log
-    max-size: 10MB
-    max-history: 7
+  logback:
+    rollingpolicy:
+      max-file-size: 10MB
+      max-history: 7
 
 # JWT 測試配置
 jwt:
-  secret: ${JWT_SECRET:stage-secret-key-please-change}
+  secret: ${JWT_SECRET}
   expiration: 7200000      # 2 小時
   refresh-expiration: 604800000  # 7 天
 
@@ -279,6 +284,11 @@ spring:
       idle-timeout: 600000
       max-lifetime: 1800000
       leak-detection-threshold: 60000
+      data-source-properties:    # 傳給 MySQL 驅動程式的參數
+        cachePrepStmts: true
+        prepStmtCacheSize: 250
+        prepStmtCacheSqlLimit: 2048
+        useServerPrepStmts: true
 
   # JPA 生產設定
   jpa:
@@ -294,35 +304,27 @@ spring:
         order_updates: true
 
   # Redis 完整啟用（生產環境必須）
-  # Spring Boot 3.x 請改用 spring.data.redis.*（SSL 為 spring.data.redis.ssl.enabled: true）
-  redis:
-    host: ${REDIS_HOST}
-    port: ${REDIS_PORT:6379}
-    password: ${REDIS_PASSWORD}
-    ssl: true                    # 啟用 SSL
-    timeout: 2000ms
-    lettuce:
-      pool:
-        max-active: 20
-        max-idle: 10
-        min-idle: 5
-        max-wait: 2000ms
-      shutdown-timeout: 100ms
+  data:
+    redis:
+      host: ${REDIS_HOST}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD}
+      ssl:
+        enabled: ${REDIS_SSL:true}  # 預設啟用 SSL
+      timeout: 2000ms
+      lettuce:
+        pool:
+          max-active: 20
+          max-idle: 10
+          min-idle: 5
+          max-wait: 2000ms
+        shutdown-timeout: 100ms
 
   cache:
     type: redis
     redis:
       time-to-live: 1800000      # 30 分鐘快取
       cache-null-values: false   # 不快取 null 值
-
-  # 安全的 CORS 設定
-  web:
-    cors:
-      allowed-origins: ${CORS_ORIGINS}  # 必須從環境變數設定
-      allowed-methods: GET,POST,PUT,DELETE
-      allowed-headers: Authorization,Content-Type
-      allow-credentials: true
-      max-age: 3600
 
 # 生產日誌配置（僅記錄重要資訊）
 logging:
@@ -334,8 +336,10 @@ logging:
     org.hibernate.SQL: WARN
   file:
     name: /var/log/employee-system/application.log
-    max-size: 100MB
-    max-history: 30
+  logback:
+    rollingpolicy:
+      max-file-size: 100MB
+      max-history: 30
   pattern:
     file: "%d{yyyy-MM-dd HH:mm:ss} [%thread] %-5level %logger{36} - %msg%n"
 
@@ -351,6 +355,12 @@ app:
     dir: ${UPLOAD_DIR:/app/uploads/prod}
     max-size: 5242880            # 5MB
     allowed-extensions: jpg,jpeg,png,pdf
+  # 安全的 CORS 設定
+  cors:
+    allowed-origins: ${CORS_ORIGINS}  # 必須從環境變數設定
+    allowed-methods: GET,POST,PUT,DELETE
+    allowed-headers: Authorization,Content-Type
+    allow-credentials: true
 
 # Actuator 安全配置
 management:
@@ -380,167 +390,70 @@ server:
 
 ### 🔧 配置類別設計
 
-**1. 資料庫配置類別 - `DatabaseConfig.java`**
+資料來源不需要自己寫配置類別。Spring Boot 會依 `spring.datasource.*` 自動建立 `HikariDataSource`；一旦自行宣告 `DataSource` Bean，自動配置就會退讓，YAML 裡的連接池設定也不再生效。
+
+**1. CORS 配置類別 - `CorsConfig.java`**
+
+Spring MVC 沒有內建的 CORS 屬性，所以上面的 `app.cors.*` 是自訂 key，由這個類別讀取：
 
 ```java
 package com.employee.system.config;
 
-import com.zaxxer.hikari.HikariConfig;
-import com.zaxxer.hikari.HikariDataSource;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.context.annotation.Profile;
-
-import javax.sql.DataSource;
+import org.springframework.web.servlet.config.annotation.CorsRegistry;
+import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
 /**
- * 資料庫配置類別
- * 根據不同環境提供不同的資料庫配置
+ * 依環境套用 app.cors.* 設定
+ * 若有使用 Spring Security，還需在 HttpSecurity 啟用 cors()
  */
 @Configuration
-@Slf4j
-public class DatabaseConfig {
+public class CorsConfig implements WebMvcConfigurer {
 
-    @Value("${spring.datasource.url}")
-    private String jdbcUrl;
+    @Value("${app.cors.allowed-origins}")
+    private String[] allowedOrigins;
 
-    @Value("${spring.datasource.username}")
-    private String username;
+    @Value("${app.cors.allowed-methods:GET,POST,PUT,DELETE}")
+    private String[] allowedMethods;
 
-    @Value("${spring.datasource.password}")
-    private String password;
+    @Value("${app.cors.allowed-headers:*}")
+    private String[] allowedHeaders;
 
-    @Value("${spring.datasource.driver-class-name}")
-    private String driverClassName;
+    @Value("${app.cors.allow-credentials:false}")
+    private boolean allowCredentials;
 
-    /**
-     * 開發環境資料源（H2 記憶體資料庫）
-     */
-    @Bean
-    @Profile("dev")
-    public DataSource devDataSource() {
-        log.info("====================================");
-        log.info("初始化開發環境資料源 (H2 Database)");
-        log.info("JDBC URL: {}", jdbcUrl);
-        log.info("====================================");
-
-        HikariConfig config = new HikariConfig();
-        config.setJdbcUrl(jdbcUrl);
-        config.setUsername(username);
-        config.setPassword(password);
-        config.setDriverClassName(driverClassName);
-
-        // 開發環境較小的連接池
-        config.setMaximumPoolSize(5);
-        config.setMinimumIdle(2);
-        config.setConnectionTimeout(20000);
-
-        return new HikariDataSource(config);
-    }
-
-    /**
-     * 測試環境資料源（MySQL）
-     */
-    @Bean
-    @Profile("stage")
-    public DataSource stageDataSource() {
-        log.info("====================================");
-        log.info("初始化測試環境資料源 (MySQL)");
-        log.info("JDBC URL: {}", jdbcUrl);
-        log.info("====================================");
-
-        HikariConfig config = new HikariConfig();
-        config.setJdbcUrl(jdbcUrl);
-        config.setUsername(username);
-        config.setPassword(password);
-        config.setDriverClassName(driverClassName);
-
-        // 測試環境中等連接池
-        config.setMaximumPoolSize(10);
-        config.setMinimumIdle(5);
-        config.setConnectionTimeout(20000);
-        config.setLeakDetectionThreshold(60000);
-
-        return new HikariDataSource(config);
-    }
-
-    /**
-     * 生產環境資料源（MySQL with 優化配置）
-     */
-    @Bean
-    @Profile("prod")
-    public DataSource prodDataSource() {
-        log.info("====================================");
-        log.info("初始化生產環境資料源 (MySQL Production)");
-        log.info("JDBC URL: {}", maskPassword(jdbcUrl));
-        log.info("====================================");
-
-        HikariConfig config = new HikariConfig();
-        config.setJdbcUrl(jdbcUrl);
-        config.setUsername(username);
-        config.setPassword(password);
-        config.setDriverClassName(driverClassName);
-
-        // 生產環境較大的連接池
-        config.setMaximumPoolSize(20);
-        config.setMinimumIdle(10);
-        config.setConnectionTimeout(30000);
-        config.setIdleTimeout(600000);
-        config.setMaxLifetime(1800000);
-        config.setLeakDetectionThreshold(60000);
-
-        // 生產環境額外配置
-        config.addDataSourceProperty("cachePrepStmts", "true");
-        config.addDataSourceProperty("prepStmtCacheSize", "250");
-        config.addDataSourceProperty("prepStmtCacheSqlLimit", "2048");
-        config.addDataSourceProperty("useServerPrepStmts", "true");
-
-        return new HikariDataSource(config);
-    }
-
-    /**
-     * 遮蔽密碼資訊（安全性）
-     */
-    private String maskPassword(String url) {
-        if (url.contains("password=")) {
-            return url.replaceAll("password=[^&]*", "password=****");
-        }
-        return url;
+    @Override
+    public void addCorsMappings(CorsRegistry registry) {
+        registry.addMapping("/**")
+            .allowedOrigins(allowedOrigins)
+            .allowedMethods(allowedMethods)
+            .allowedHeaders(allowedHeaders)
+            .allowCredentials(allowCredentials)
+            .maxAge(3600);
     }
 }
 ```
 
 **2. Redis 配置類別 - `RedisConfig.java`**
 
+連線與 CacheManager 同樣交給自動配置：`spring.cache.type` 決定用記憶體（`simple`）還是 Redis，連線參數與 SSL 來自 `spring.data.redis.*`。這裡只調整序列化與各快取的過期時間。
+
 ```java
 package com.employee.system.config;
 
-import com.fasterxml.jackson.annotation.JsonAutoDetect;
-import com.fasterxml.jackson.annotation.PropertyAccessor;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.jsontype.impl.LaissezFaireSubTypeValidator;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.cache.CacheManager;
+import org.springframework.boot.autoconfigure.cache.RedisCacheManagerBuilderCustomizer;
 import org.springframework.cache.annotation.EnableCaching;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
 import org.springframework.data.redis.cache.RedisCacheConfiguration;
-import org.springframework.data.redis.cache.RedisCacheManager;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
-import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
-import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.RedisTemplate;
-import org.springframework.data.redis.serializer.Jackson2JsonRedisSerializer;
-import org.springframework.data.redis.serializer.RedisSerializationContext;
-import org.springframework.data.redis.serializer.StringRedisSerializer;
+import org.springframework.data.redis.serializer.RedisSerializationContext.SerializationPair;
+import org.springframework.data.redis.serializer.RedisSerializer;
 
 import java.time.Duration;
-import java.util.HashMap;
-import java.util.Map;
 
 /**
  * Redis 快取配置
@@ -548,56 +461,10 @@ import java.util.Map;
  */
 @Configuration
 @EnableCaching
-@Slf4j
 public class RedisConfig {
 
-    // Spring Boot 3.x：改為 ${spring.data.redis.host:localhost} 等 spring.data.redis.* key
-    @Value("${spring.redis.host:localhost}")
-    private String redisHost;
-
-    @Value("${spring.redis.port:6379}")
-    private int redisPort;
-
-    @Value("${spring.redis.password:}")
-    private String redisPassword;
-
     /**
-     * 開發環境：使用簡單的記憶體快取（不需要 Redis）
-     */
-    @Bean
-    @Profile("dev")
-    public CacheManager devCacheManager() {
-        log.info("====================================");
-        log.info("開發環境：使用簡單記憶體快取（無 Redis）");
-        log.info("====================================");
-        return new org.springframework.cache.concurrent.ConcurrentMapCacheManager();
-    }
-
-    /**
-     * 測試/生產環境：使用 Redis
-     */
-    @Bean
-    @Profile({"stage", "prod"})
-    public LettuceConnectionFactory redisConnectionFactory() {
-        log.info("====================================");
-        log.info("初始化 Redis 連接");
-        log.info("Redis Host: {}", redisHost);
-        log.info("Redis Port: {}", redisPort);
-        log.info("====================================");
-
-        RedisStandaloneConfiguration config = new RedisStandaloneConfiguration();
-        config.setHostName(redisHost);
-        config.setPort(redisPort);
-
-        if (redisPassword != null && !redisPassword.isEmpty()) {
-            config.setPassword(redisPassword);
-        }
-
-        return new LettuceConnectionFactory(config);
-    }
-
-    /**
-     * Redis Template 配置
+     * Redis Template 配置：Key 用字串，Value 用 JSON
      */
     @Bean
     @Profile({"stage", "prod"})
@@ -606,77 +473,36 @@ public class RedisConfig {
 
         RedisTemplate<String, Object> template = new RedisTemplate<>();
         template.setConnectionFactory(connectionFactory);
-
-        // Jackson 序列化配置
-        Jackson2JsonRedisSerializer<Object> jackson2JsonRedisSerializer =
-            new Jackson2JsonRedisSerializer<>(Object.class);
-
-        ObjectMapper objectMapper = new ObjectMapper();
-        objectMapper.setVisibility(PropertyAccessor.ALL, JsonAutoDetect.Visibility.ANY);
-        objectMapper.activateDefaultTyping(
-            LaissezFaireSubTypeValidator.instance,
-            ObjectMapper.DefaultTyping.NON_FINAL
-        );
-
-        jackson2JsonRedisSerializer.setObjectMapper(objectMapper);
-
-        // String 序列化
-        StringRedisSerializer stringRedisSerializer = new StringRedisSerializer();
-
-        // Key 使用 String 序列化
-        template.setKeySerializer(stringRedisSerializer);
-        template.setHashKeySerializer(stringRedisSerializer);
-
-        // Value 使用 JSON 序列化
-        template.setValueSerializer(jackson2JsonRedisSerializer);
-        template.setHashValueSerializer(jackson2JsonRedisSerializer);
-
-        template.afterPropertiesSet();
-
+        template.setKeySerializer(RedisSerializer.string());
+        template.setHashKeySerializer(RedisSerializer.string());
+        template.setValueSerializer(RedisSerializer.json());
+        template.setHashValueSerializer(RedisSerializer.json());
         return template;
     }
 
     /**
-     * Redis Cache Manager 配置
+     * 在自動配置的 RedisCacheManager 上加入個別設定
      */
     @Bean
     @Profile({"stage", "prod"})
-    public CacheManager redisCacheManager(RedisConnectionFactory connectionFactory) {
-        log.info("====================================");
-        log.info("初始化 Redis Cache Manager");
-        log.info("====================================");
+    public RedisCacheManagerBuilderCustomizer cacheCustomizer() {
+        return builder -> {
+            // cacheDefaults() 已含 spring.cache.redis.* 的 TTL 與 null 值設定。
+            // RedisSerializer.json() 會把類別名稱寫進 JSON，讀取時才能還原成 DTO；
+            // 若用 Jackson2JsonRedisSerializer<>(Object.class)，讀回來會是 LinkedHashMap，
+            // 造成 ClassCastException
+            RedisCacheConfiguration defaults = builder.cacheDefaults()
+                .serializeValuesWith(SerializationPair.fromSerializer(RedisSerializer.json()));
 
-        // 預設快取配置
-        RedisCacheConfiguration defaultConfig = RedisCacheConfiguration.defaultCacheConfig()
-            .entryTtl(Duration.ofMinutes(30))  // 預設 30 分鐘過期
-            .serializeKeysWith(
-                RedisSerializationContext.SerializationPair.fromSerializer(
-                    new StringRedisSerializer()))
-            .serializeValuesWith(
-                RedisSerializationContext.SerializationPair.fromSerializer(
-                    new Jackson2JsonRedisSerializer<>(Object.class)))
-            .disableCachingNullValues();  // 不快取 null 值
-
-        // 不同快取的個別配置
-        Map<String, RedisCacheConfiguration> cacheConfigurations = new HashMap<>();
-
-        // 員工資料快取：1 小時
-        cacheConfigurations.put("employees",
-            defaultConfig.entryTtl(Duration.ofHours(1)));
-
-        // 部門資料快取：2 小時（較少變動）
-        cacheConfigurations.put("departments",
-            defaultConfig.entryTtl(Duration.ofHours(2)));
-
-        // 使用者資料快取：30 分鐘
-        cacheConfigurations.put("users",
-            defaultConfig.entryTtl(Duration.ofMinutes(30)));
-
-        return RedisCacheManager.builder(connectionFactory)
-            .cacheDefaults(defaultConfig)
-            .withInitialCacheConfigurations(cacheConfigurations)
-            .transactionAware()
-            .build();
+            builder.cacheDefaults(defaults)
+                // 員工資料快取：1 小時
+                .withCacheConfiguration("employees", defaults.entryTtl(Duration.ofHours(1)))
+                // 部門資料快取：2 小時（較少變動）
+                .withCacheConfiguration("departments", defaults.entryTtl(Duration.ofHours(2)))
+                // 使用者資料快取：30 分鐘
+                .withCacheConfiguration("users", defaults.entryTtl(Duration.ofMinutes(30)))
+                .transactionAware(); // 交易提交後才寫入快取
+        };
     }
 }
 ```
@@ -692,7 +518,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Service;
 
-import javax.annotation.PostConstruct;
+import jakarta.annotation.PostConstruct;
 import java.util.Arrays;
 
 /**
@@ -709,7 +535,7 @@ public class EnvironmentService {
     @Value("${spring.datasource.url:N/A}")
     private String datasourceUrl;
 
-    @Value("${spring.redis.host:N/A}")
+    @Value("${spring.data.redis.host:N/A}")
     private String redisHost;
 
     @Value("${spring.cache.type:N/A}")
@@ -794,6 +620,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.cache.annotation.CachePut;
 import org.springframework.cache.annotation.Cacheable;
+import org.springframework.cache.annotation.Caching;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -802,7 +629,7 @@ import java.util.stream.Collectors;
 
 /**
  * 員工服務類別
- * 展示如何使用快取註解
+ * 展示如何使用快取註解（EmployeeDto 需有無參數建構子，JSON 才能反序列化）
  */
 @Service
 @Slf4j
@@ -846,9 +673,13 @@ public class EmployeeService {
     }
 
     /**
-     * 更新員工資料（更新快取）
+     * 更新員工資料（更新單筆快取，並清除列表快取）
+     * 兩個動作都寫在註解上：在類別內部呼叫另一個 @CacheEvict 方法不會經過代理，註解不會生效
      */
-    @CachePut(value = "employees", key = "#id")
+    @Caching(
+        put = @CachePut(value = "employees", key = "#id"),
+        evict = @CacheEvict(value = "employees", key = "'all'")
+    )
     public EmployeeDto updateEmployee(Long id, EmployeeDto employeeDto) {
         log.info("更新員工 ID: {} (環境: {})",
                  id, environmentService.getCurrentEnvironment());
@@ -861,35 +692,21 @@ public class EmployeeService {
         employee.setLastName(employeeDto.getLastName());
         employee.setEmail(employeeDto.getEmail());
 
-        Employee updated = employeeRepository.save(employee);
-
-        // 清除所有員工的快取
-        evictAllEmployeesCache();
-
-        return convertToDto(updated);
+        return convertToDto(employeeRepository.save(employee));
     }
 
     /**
      * 刪除員工（清除快取）
      */
-    @CacheEvict(value = "employees", key = "#id")
+    @Caching(evict = {
+        @CacheEvict(value = "employees", key = "#id"),
+        @CacheEvict(value = "employees", key = "'all'")
+    })
     public void deleteEmployee(Long id) {
         log.info("刪除員工 ID: {} (環境: {})",
                  id, environmentService.getCurrentEnvironment());
 
         employeeRepository.deleteById(id);
-
-        // 清除所有員工的快取
-        evictAllEmployeesCache();
-    }
-
-    /**
-     * 清除所有員工快取
-     */
-    @CacheEvict(value = "employees", key = "'all'")
-    public void evictAllEmployeesCache() {
-        log.info("清除所有員工快取 (環境: {})",
-                 environmentService.getCurrentEnvironment());
     }
 
     /**
@@ -943,8 +760,8 @@ RUN addgroup -g 1001 appuser && \
 COPY --from=build /app/target/*.jar app.jar
 
 # 建立日誌和上傳目錄
-RUN mkdir -p /app/logs /app/uploads && \
-    chown -R appuser:appuser /app
+RUN mkdir -p /app/logs /app/uploads/prod /var/log/employee-system && \
+    chown -R appuser:appuser /app /var/log/employee-system
 
 # 切換到非 root 使用者
 USER appuser
@@ -956,12 +773,11 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
   CMD wget --no-verbose --tries=1 --spider http://localhost:8080/api/actuator/health || exit 1
 
-# 啟動指令（使用環境變數指定 Profile）
-ENTRYPOINT ["java", \
-            "-Djava.security.egd=file:/dev/./urandom", \
-            "-Dspring.profiles.active=${SPRING_PROFILE:prod}", \
-            "-jar", \
-            "app.jar"]
+# 預設 Profile，執行時可用環境變數覆蓋；JVM 參數用 JAVA_TOOL_OPTIONS 傳入
+ENV SPRING_PROFILES_ACTIVE=prod
+
+# exec 形式不經過 shell，不會展開 ${...}，所以不要在這裡放變數
+ENTRYPOINT ["java", "-jar", "app.jar"]
 ```
 
 ### 🎯 Docker Compose 配置
@@ -971,8 +787,6 @@ ENTRYPOINT ["java", \
 **`docker-compose.dev.yml` - 開發環境**
 
 ```yaml
-version: '3.8'
-
 services:
   # Spring Boot 應用（開發環境）
   app:
@@ -981,7 +795,7 @@ services:
       dockerfile: Dockerfile
     container_name: employee-system-dev
     environment:
-      - SPRING_PROFILE=dev
+      - SPRING_PROFILES_ACTIVE=dev
     ports:
       - "8080:8080"
     volumes:
@@ -1004,8 +818,6 @@ networks:
 **`docker-compose.stage.yml` - 測試環境**
 
 ```yaml
-version: '3.8'
-
 services:
   # MySQL 資料庫
   mysql:
@@ -1017,7 +829,7 @@ services:
       MYSQL_USER: ${DB_USER:-stage_user}
       MYSQL_PASSWORD: ${DB_PASSWORD}
     ports:
-      - "3306:3306"
+      - "127.0.0.1:3306:3306"  # 只開放本機除錯用
     volumes:
       - mysql_stage_data:/var/lib/mysql
       - ./sql/init:/docker-entrypoint-initdb.d
@@ -1034,15 +846,17 @@ services:
     image: redis:7-alpine
     container_name: employee-redis-stage
     command: redis-server --requirepass ${REDIS_PASSWORD}
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}  # redis-cli 會自動使用這個密碼
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_stage_data:/data
     networks:
       - employee-network
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 3s
       retries: 5
@@ -1054,7 +868,7 @@ services:
       dockerfile: Dockerfile
     container_name: employee-system-stage
     environment:
-      - SPRING_PROFILE=stage
+      - SPRING_PROFILES_ACTIVE=stage
       - DB_HOST=mysql
       - DB_PORT=3306
       - DB_NAME=${DB_NAME:-employee_stage}
@@ -1064,6 +878,7 @@ services:
       - REDIS_PORT=6379
       - REDIS_PASSWORD=${REDIS_PASSWORD}
       - JWT_SECRET=${JWT_SECRET}
+      - CORS_ORIGINS=${CORS_ORIGINS}
     ports:
       - "8080:8080"
     depends_on:
@@ -1096,9 +911,9 @@ networks:
 
 **`docker-compose.prod.yml` - 生產環境**
 
-```yaml
-version: '3.8'
+資料庫與 Redis 不發布任何埠號，只有同一個 Docker 網路裡的應用程式連得到。
 
+```yaml
 services:
   # MySQL 資料庫（生產配置）
   mysql:
@@ -1109,8 +924,6 @@ services:
       MYSQL_DATABASE: ${DB_NAME}
       MYSQL_USER: ${DB_USER}
       MYSQL_PASSWORD: ${DB_PASSWORD}
-    ports:
-      - "3306:3306"
     volumes:
       - mysql_prod_data:/var/lib/mysql
       - ./sql/init:/docker-entrypoint-initdb.d
@@ -1140,16 +953,15 @@ services:
       --save 900 1
       --save 300 10
       --save 60 10000
-    ports:
-      - "6379:6379"
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}  # redis-cli 會自動使用這個密碼
     volumes:
       - redis_prod_data:/data
-      - ./redis/redis.conf:/usr/local/etc/redis/redis.conf  # 自定義 Redis 配置
     networks:
       - employee-network
     restart: always
     healthcheck:
-      test: ["CMD", "redis-cli", "--pass", "${REDIS_PASSWORD}", "ping"]
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 3s
       retries: 5
@@ -1161,7 +973,7 @@ services:
       dockerfile: Dockerfile
     container_name: employee-system-prod
     environment:
-      - SPRING_PROFILE=prod
+      - SPRING_PROFILES_ACTIVE=prod
       - DB_HOST=mysql
       - DB_PORT=3306
       - DB_NAME=${DB_NAME}
@@ -1170,12 +982,13 @@ services:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - REDIS_PASSWORD=${REDIS_PASSWORD}
+      - REDIS_SSL=false  # 這個 Redis 只在內部網路且未啟用 TLS；改用託管服務時請移除
       - JWT_SECRET=${JWT_SECRET}
       - UPLOAD_DIR=/app/uploads/prod
       - CORS_ORIGINS=${CORS_ORIGINS}
-      - JAVA_OPTS=-Xms512m -Xmx2048m -XX:+UseG1GC -XX:MaxGCPauseMillis=200
+      - JAVA_TOOL_OPTIONS=${JAVA_TOOL_OPTIONS}  # JVM 會自動讀取
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"  # 對外流量一律走 Nginx
     depends_on:
       mysql:
         condition: service_healthy
@@ -1238,14 +1051,14 @@ networks:
 
 ```bash
 # 開發環境配置
-SPRING_PROFILE=dev
+SPRING_PROFILES_ACTIVE=dev
 ```
 
 **`.env.stage` - 測試環境變數**
 
 ```bash
 # 測試環境配置
-SPRING_PROFILE=stage
+SPRING_PROFILES_ACTIVE=stage
 
 # 資料庫配置
 DB_ROOT_PASSWORD=stage_root_password
@@ -1267,7 +1080,7 @@ CORS_ORIGINS=http://stage-frontend.example.com
 
 ```bash
 # 生產環境配置
-SPRING_PROFILE=prod
+SPRING_PROFILES_ACTIVE=prod
 
 # 資料庫配置（使用強密碼）
 DB_ROOT_PASSWORD=<strong-root-password>
@@ -1287,98 +1100,100 @@ CORS_ORIGINS=https://app.example.com,https://www.example.com
 # 檔案上傳配置
 UPLOAD_DIR=/app/uploads/prod
 
-# Java 記憶體配置
-JAVA_OPTS=-Xms1024m -Xmx2048m -XX:+UseG1GC
+# Java 記憶體配置：依容器上限的比例設定 heap，留空間給 Metaspace、執行緒堆疊等
+# （-Xmx 若等於容器上限 2048M，總用量會超標而被 OOM kill）
+JAVA_TOOL_OPTIONS=-XX:MaxRAMPercentage=70 -XX:+UseG1GC
 ```
 
 ### 🚀 Docker 部署指令
+
+容器以 uid 1001 執行。在 Linux 主機上請先建立並授權掛載目錄，否則寫不進日誌檔，應用程式會啟動失敗：
+
+```bash
+mkdir -p logs uploads
+sudo chown -R 1001:1001 logs uploads
+```
 
 **開發環境啟動**
 
 ```bash
 # 使用開發環境配置啟動
-docker-compose -f docker-compose.dev.yml --env-file .env.dev up -d
+docker compose -f docker-compose.dev.yml --env-file .env.dev up -d
 
 # 查看日誌
-docker-compose -f docker-compose.dev.yml logs -f app
+docker compose -f docker-compose.dev.yml logs -f app
 
 # 停止
-docker-compose -f docker-compose.dev.yml down
+docker compose -f docker-compose.dev.yml down
 ```
 
 **測試環境啟動**
 
 ```bash
 # 使用測試環境配置啟動
-docker-compose -f docker-compose.stage.yml --env-file .env.stage up -d
+docker compose -f docker-compose.stage.yml --env-file .env.stage up -d
 
 # 查看所有服務狀態
-docker-compose -f docker-compose.stage.yml ps
+docker compose -f docker-compose.stage.yml --env-file .env.stage ps
 
 # 查看特定服務日誌
-docker-compose -f docker-compose.stage.yml logs -f app
+docker compose -f docker-compose.stage.yml --env-file .env.stage logs -f app
 
 # 重新建置並啟動
-docker-compose -f docker-compose.stage.yml up -d --build
+docker compose -f docker-compose.stage.yml --env-file .env.stage up -d --build
 
 # 停止並刪除資料卷（慎用）
-docker-compose -f docker-compose.stage.yml down -v
+docker compose -f docker-compose.stage.yml --env-file .env.stage down -v
 ```
 
 **生產環境啟動**
 
 ```bash
 # 使用生產環境配置啟動
-docker-compose -f docker-compose.prod.yml --env-file .env.prod up -d
+docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
 
 # 檢查健康狀態
-docker-compose -f docker-compose.prod.yml ps
+docker compose -f docker-compose.prod.yml --env-file .env.prod ps
 
 # 查看資源使用情況
 docker stats
 
 # 查看應用程式日誌（不使用 -f 避免阻塞）
-docker-compose -f docker-compose.prod.yml logs --tail=100 app
+docker compose -f docker-compose.prod.yml --env-file .env.prod logs --tail=100 app
 
 # 執行資料庫備份
-docker exec employee-mysql-prod mysqldump -u root -p${DB_ROOT_PASSWORD} ${DB_NAME} > backup.sql
+# 單引號讓變數在容器內展開，主機的 shell 不需要知道密碼
+docker exec employee-mysql-prod sh -c \
+  'exec mysqldump -u root -p"$MYSQL_ROOT_PASSWORD" "$MYSQL_DATABASE"' > backup.sql
 
-# 滾動更新（零停機）
-docker-compose -f docker-compose.prod.yml up -d --no-deps --build app
+# 更新應用程式（只有一個實例，重建容器期間會短暫中斷）
+docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --no-deps --build app
 
 # 停止（保留資料卷）
-docker-compose -f docker-compose.prod.yml down
+docker compose -f docker-compose.prod.yml --env-file .env.prod down
 ```
 
-### 🔄 Docker Build 參數化
+### 🔄 一次建置，多環境執行
 
-**使用 Build Args 指定環境**
+不要為每個環境各建一個映像。環境差異全部在執行時注入，才能保證上線的就是測試過的那一個映像：
 
 ```bash
-# 建置開發環境映像
-docker build \
-  --build-arg SPRING_PROFILE=dev \
-  -t employee-system:dev \
-  .
+# 只建置一次
+docker build -t employee-system:1.0.0 .
 
-# 建置測試環境映像
-docker build \
-  --build-arg SPRING_PROFILE=stage \
-  -t employee-system:stage \
-  .
-
-# 建置生產環境映像
-docker build \
-  --build-arg SPRING_PROFILE=prod \
-  -t employee-system:prod \
-  .
-
-# 執行特定環境的容器
-docker run -d \
-  --name employee-system-prod \
+# 同一個映像，用不同的 Profile 與環境變數執行
+docker run -d --name employee-system-dev \
   -p 8080:8080 \
+  --env-file .env.dev \
+  employee-system:1.0.0
+
+# 不使用 Compose 時，資料庫與 Redis 的位址要自行提供（以下為示意主機名稱）
+docker run -d --name employee-system-prod \
+  -p 127.0.0.1:8081:8080 \
   --env-file .env.prod \
-  employee-system:prod
+  -e DB_HOST=db.internal.example.com \
+  -e REDIS_HOST=redis.internal.example.com \
+  employee-system:1.0.0
 ```
 
 ## 📊 監控與驗證
@@ -1395,21 +1210,21 @@ import lombok.AllArgsConstructor;
 import lombok.Data;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Profile;
 import org.springframework.core.env.Environment;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.Arrays;
-import java.util.HashMap;
-import java.util.Map;
 
 /**
  * 配置資訊監控端點
  * 僅在開發/測試環境啟用
  */
 @RestController
-@RequestMapping("/api/config")
+@Profile("!prod")            // 生產環境根本不建立這個 Bean，端點回應 404
+@RequestMapping("/config")   // context-path 已是 /api，完整路徑為 /api/config
 public class ConfigController {
 
     @Autowired
@@ -1429,11 +1244,6 @@ public class ConfigController {
      */
     @GetMapping("/info")
     public ConfigInfo getConfigInfo() {
-        // 生產環境不暴露配置資訊
-        if (environmentService.isProduction()) {
-            throw new RuntimeException("生產環境不允許存取配置資訊");
-        }
-
         ConfigInfo info = new ConfigInfo();
         info.setEnvironment(environmentService.getCurrentEnvironment());
         info.setActiveProfiles(Arrays.asList(environment.getActiveProfiles()));
@@ -1442,20 +1252,6 @@ public class ConfigController {
         info.setRedisEnabled(environmentService.isRedisEnabled());
 
         return info;
-    }
-
-    /**
-     * 健康檢查端點
-     */
-    @GetMapping("/health")
-    public Map<String, Object> healthCheck() {
-        Map<String, Object> health = new HashMap<>();
-        health.put("status", "UP");
-        health.put("environment", environmentService.getCurrentEnvironment());
-        health.put("database", "UP");
-        health.put("cache", environmentService.isRedisEnabled() ? "Redis" : "Simple");
-
-        return health;
     }
 
     /**
@@ -1501,42 +1297,42 @@ echo -e "${YELLOW}========================================${NC}"
 
 # 測試開發環境
 echo -e "\n${GREEN}1. 測試開發環境 (dev)${NC}"
-docker-compose -f docker-compose.dev.yml --env-file .env.dev up -d
+docker compose -f docker-compose.dev.yml --env-file .env.dev up -d
 sleep 10
 
 echo -e "檢查配置..."
 curl -s http://localhost:8080/api/config/info | jq '.'
 
 echo -e "檢查健康狀態..."
-curl -s http://localhost:8080/api/config/health | jq '.'
+curl -s http://localhost:8080/api/actuator/health | jq '.'
 
-docker-compose -f docker-compose.dev.yml down
+docker compose -f docker-compose.dev.yml down
 
 # 測試測試環境
 echo -e "\n${GREEN}2. 測試測試環境 (stage)${NC}"
-docker-compose -f docker-compose.stage.yml --env-file .env.stage up -d
+docker compose -f docker-compose.stage.yml --env-file .env.stage up -d
 sleep 30
 
 echo -e "檢查配置..."
 curl -s http://localhost:8080/api/config/info | jq '.'
 
 echo -e "檢查 Redis 連接..."
-docker exec employee-redis-stage redis-cli -a stage_redis_password ping
+docker exec employee-redis-stage redis-cli ping
 
-docker-compose -f docker-compose.stage.yml down
+docker compose -f docker-compose.stage.yml --env-file .env.stage down
 
 # 測試生產環境
 echo -e "\n${GREEN}3. 測試生產環境 (prod)${NC}"
-docker-compose -f docker-compose.prod.yml --env-file .env.prod up -d
+docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
 sleep 30
 
 echo -e "檢查健康狀態..."
 curl -s http://localhost:8080/api/actuator/health | jq '.'
 
 echo -e "檢查 Redis 連接..."
-docker exec employee-redis-prod redis-cli -a ${REDIS_PASSWORD} ping
+docker exec employee-redis-prod redis-cli ping
 
-docker-compose -f docker-compose.prod.yml down
+docker compose -f docker-compose.prod.yml --env-file .env.prod down
 
 echo -e "\n${YELLOW}========================================${NC}"
 echo -e "${YELLOW}所有環境測試完成！${NC}"
@@ -1584,7 +1380,7 @@ docker run -e SPRING_PROFILES_ACTIVE=prod app:latest
 
 **問題 2：環境變數沒有生效**
 ```yaml
-# 錯誤寫法
+# 寫死的值：DB_HOST 不會被讀取（只能用 SPRING_DATASOURCE_URL 整串覆蓋）
 spring:
   datasource:
     url: jdbc:mysql://localhost:3306/db
@@ -1596,13 +1392,22 @@ spring:
 ```
 
 **問題 3：Redis 連接失敗**
-```java
-// 解決方案：使用 @ConditionalOnProperty 條件化 Bean
-@Configuration
-@ConditionalOnProperty(name = "spring.cache.type", havingValue = "redis")
-public class RedisConfig {
-    // Redis 配置...
-}
+```yaml
+# application-stage.yml / application-prod.yml：確認 key 是 spring.data.redis.*（Spring Boot 3）
+# 舊的 spring.redis.* 會被忽略，並退回預設的 localhost:6379
+spring:
+  data:
+    redis:
+      host: ${REDIS_HOST}
+
+# application-dev.yml：不使用 Redis，改用記憶體快取，並關閉 Redis 健康檢查
+spring:
+  cache:
+    type: simple
+management:
+  health:
+    redis:
+      enabled: false
 ```
 
 **問題 4：Docker 容器內連接資料庫失敗**

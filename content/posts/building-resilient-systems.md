@@ -4,609 +4,474 @@ date: 2025-08-10T15:28:17+08:00
 draft: false
 authors: ["yen"]
 categories: ["all", "engineering", "architecture"]
-tags: ["resilience", "fault-tolerance", "Reliability", "Distributed Systems"]
-summary: "How we built systems that gracefully handle failures and maintain service availability even when components fail."
-description: "How we built systems that gracefully handle failures and maintain service availability even when components fail."
-readTime: "10 min"
+tags: ["resilience", "Reliability", "Distributed Systems"]
+description: "Timeouts, circuit breakers, retries, bulkheads, load shedding and fallbacks in Go: how each one stops a slow dependency from taking down its callers."
+readTime: "12 min"
 ---
 
-System failures are inevitable. The question isn't whether your system will fail, but how gracefully it handles those failures. Building resilient systems requires embracing failure as a first-class concern in your architecture.
+System failures are inevitable. The question isn't whether your system will fail, but how gracefully it handles those failures.
 
-## The Reality of Distributed Systems
+Most outages that spread do so by the same route: one dependency slows down, callers pile up waiting for it, and the callers run out of threads, connections or memory. The patterns in this post all cut that chain at a different point.
 
-Modern applications are complex distributed systems with many potential failure points:
+```
+request
+   │
+   ▼
+┌──────────────┐  too busy   ┌──────────────────┐
+│ Load shedder │────────────▶│ 503 + Retry-After│
+└──────┬───────┘             └──────────────────┘
+       ▼
+┌──────────────┐  pool full  ┌──────────────────┐
+│ Bulkhead     │────────────▶│                  │
+└──────┬───────┘             │                  │
+       ▼                     │ Fallback         │
+┌──────────────┐  exhausted  │ (cached, partial │
+│ Retry        │────────────▶│  or simpler      │
+└──────┬───────┘             │  answer)         │
+       ▼                     │                  │
+┌──────────────┐  open       │                  │
+│ Breaker      │────────────▶│                  │
+└──────┬───────┘             └──────────────────┘
+       ▼
+  dependency (always called with a timeout)
+```
 
-- **Network partitions** between services
-- **Hardware failures** causing server downtime  
-- **Software bugs** leading to crashes
-- **Traffic spikes** overwhelming system capacity
-- **Dependency failures** cascading through the system
+The examples are Go 1.22+ and use only the standard library. They form one package, so later snippets reuse earlier types. They are written to show the mechanism; for production, prefer a maintained library such as `sony/gobreaker` (Go) or resilience4j (Java).
 
-Each of these can bring down an entire application if not properly handled.
+## Start with Timeouts
 
-## Circuit Breaker Pattern
+Every pattern below assumes that a call to a dependency ends. A call without a timeout can hold its slot forever, and then no breaker opens and no pool drains. Go's `http.Client` has no timeout by default, so set one, or pass a `context` with a deadline to every remote call.
 
-The circuit breaker prevents cascading failures by failing fast when dependencies are unhealthy:
+Make timeouts shrink as you go deeper. If the client gives up after 2 seconds, work that a backend does after that point is wasted.
+
+## Circuit Breaker
+
+A circuit breaker stops calling a dependency that keeps failing, so callers fail immediately instead of waiting for a timeout. It also gives the dependency room to recover.
+
+```
+          N consecutive failures
+┌────────┐ ─────────────────────▶ ┌────────┐
+│ CLOSED │                        │  OPEN  │ rejects calls
+└────────┘                        └────────┘
+     ▲                             │      ▲
+     │ probe succeeds              │      │ probe fails
+     │                  timeout    ▼      │
+     │                  ┌───────────────┐ │
+     └───────────────── │   HALF-OPEN   │─┘
+                        │ one probe only│
+                        └───────────────┘
+```
 
 ```go
-type CircuitBreaker struct {
-    name         string
-    state        CircuitState
-    failures     int64
-    successes    int64
-    lastFailTime time.Time
-    settings     CircuitSettings
-    mutex        sync.RWMutex
+package resilience
+
+import (
+	"errors"
+	"sync"
+	"time"
+)
+
+var ErrCircuitOpen = errors.New("circuit breaker is open")
+
+type state int
+
+const (
+	closed state = iota
+	open
+	halfOpen
+)
+
+type Breaker struct {
+	maxFailures  int
+	resetTimeout time.Duration
+
+	mu         sync.Mutex
+	state      state
+	generation int // incremented on every state change
+	failures   int // consecutive failures while closed
+	openedAt   time.Time
 }
 
-type CircuitSettings struct {
-    MaxFailures     int64
-    ResetTimeout    time.Duration
-    SuccessThreshold int64
+func NewBreaker(maxFailures int, resetTimeout time.Duration) *Breaker {
+	return &Breaker{maxFailures: maxFailures, resetTimeout: resetTimeout}
 }
 
-// WARNING: simplified for illustration. State is read under RLock and then
-// acted on after the lock is released (check-then-act), so concurrent callers
-// can race, e.g. several goroutines all entering half-open at once. For
-// production use a tested library such as sony/gobreaker (Go) or resilience4j (Java).
-func (cb *CircuitBreaker) Execute(operation func() error) error {
-    cb.mutex.RLock()
-    state := cb.state
-    failures := cb.failures
-    lastFailTime := cb.lastFailTime
-    cb.mutex.RUnlock()
+func (b *Breaker) Do(op func() error) error {
+	generation, err := b.before()
+	if err != nil {
+		return err
+	}
 
-    switch state {
-    case CircuitClosed:
-        return cb.executeInClosedState(operation)
-    case CircuitOpen:
-        if time.Since(lastFailTime) > cb.settings.ResetTimeout {
-            return cb.executeInHalfOpenState(operation)
-        }
-        return ErrCircuitOpen
-    case CircuitHalfOpen:
-        return cb.executeInHalfOpenState(operation)
-    }
+	succeeded := false
+	// Deferred so that a panic in op counts as a failure
+	defer func() { b.after(generation, succeeded) }()
 
-    return nil
+	err = op()
+	succeeded = err == nil
+	return err
 }
 
-func (cb *CircuitBreaker) executeInClosedState(operation func() error) error {
-    err := operation()
-    
-    cb.mutex.Lock()
-    defer cb.mutex.Unlock()
-    
-    if err != nil {
-        cb.failures++
-        cb.lastFailTime = time.Now()
-        
-        if cb.failures >= cb.settings.MaxFailures {
-            cb.state = CircuitOpen
-            log.Warn("Circuit breaker opened", "name", cb.name)
-        }
-        return err
-    }
-    
-    cb.failures = 0
-    return nil
+func (b *Breaker) before() (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	switch b.state {
+	case open:
+		if time.Since(b.openedAt) < b.resetTimeout {
+			return 0, ErrCircuitOpen
+		}
+		b.transition(halfOpen) // this caller becomes the probe
+	case halfOpen:
+		return 0, ErrCircuitOpen // a probe is already running
+	}
+	return b.generation, nil
+}
+
+func (b *Breaker) after(generation int, succeeded bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if generation != b.generation {
+		return // a slow call from before the last state change
+	}
+	if succeeded {
+		b.failures = 0
+		if b.state == halfOpen {
+			b.transition(closed)
+		}
+		return
+	}
+	b.failures++
+	if b.state == halfOpen || b.failures >= b.maxFailures {
+		b.transition(open)
+	}
+}
+
+func (b *Breaker) transition(next state) {
+	b.state = next
+	b.generation++
+	b.failures = 0
+	if next == open {
+		b.openedAt = time.Now()
+	}
 }
 ```
 
-## Retry Strategies
+Two details are easy to miss. The state check and the state change happen under one lock, so only one goroutine can become the probe. And the generation counter discards results from calls that started before the breaker changed state; otherwise a slow success from before the outage could close it again.
 
-Implement intelligent retry mechanisms with exponential backoff:
+Decide what counts as a failure. Timeouts and 5xx responses do. A 404 or a validation error means the dependency is working, so handle it outside `op`.
+
+Counting consecutive failures works for low traffic. Under high traffic a dependency can fail half its calls and never fail N in a row, so use a failure *rate* over a time window instead.
+
+## Retries with Backoff and Jitter
 
 ```go
-type RetryConfig struct {
-    MaxRetries    int
-    BaseDelay     time.Duration
-    MaxDelay      time.Duration
-    BackoffFactor float64
-    Jitter        bool
+package resilience
+
+import (
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"time"
+)
+
+type RetryPolicy struct {
+	MaxAttempts int
+	BaseDelay   time.Duration
+	MaxDelay    time.Duration
+	Retryable   func(error) bool
 }
 
-func RetryWithBackoff(operation func() error, config RetryConfig) error {
-    var lastErr error
-    
-    for attempt := 0; attempt <= config.MaxRetries; attempt++ {
-        if attempt > 0 {
-            delay := calculateDelay(attempt, config)
-            if config.Jitter {
-                delay = addJitter(delay)
-            }
-            time.Sleep(delay)
-        }
-        
-        lastErr = operation()
-        if lastErr == nil {
-            return nil
-        }
-        
-        // Don't retry for certain error types
-        if !isRetryableError(lastErr) {
-            return lastErr
-        }
-        
-        log.Debug("Retrying operation", 
-            "attempt", attempt+1, 
-            "error", lastErr)
-    }
-    
-    return fmt.Errorf("operation failed after %d attempts: %w", 
-        config.MaxRetries+1, lastErr)
+func Retry(ctx context.Context, p RetryPolicy, op func(context.Context) error) error {
+	var err error
+	for attempt := 1; ; attempt++ {
+		if err = op(ctx); err == nil {
+			return nil
+		}
+		if !p.Retryable(err) {
+			return err
+		}
+		if attempt >= p.MaxAttempts {
+			return fmt.Errorf("gave up after %d attempts: %w", attempt, err)
+		}
+		select {
+		case <-time.After(p.delay(attempt)):
+		case <-ctx.Done():
+			return fmt.Errorf("%w (last error: %w)", ctx.Err(), err)
+		}
+	}
 }
 
-func calculateDelay(attempt int, config RetryConfig) time.Duration {
-    delay := float64(config.BaseDelay) * 
-            math.Pow(config.BackoffFactor, float64(attempt-1))
-    
-    if delay > float64(config.MaxDelay) {
-        delay = float64(config.MaxDelay)
-    }
-    
-    return time.Duration(delay)
-}
-
-func addJitter(delay time.Duration) time.Duration {
-    jitter := time.Duration(rand.Float64() * float64(delay) * 0.1)
-    return delay + jitter
+// delay picks a random point between 0 and the exponential ceiling.
+func (p RetryPolicy) delay(attempt int) time.Duration {
+	ceiling := p.BaseDelay
+	for i := 1; i < attempt && ceiling < p.MaxDelay; i++ {
+		ceiling *= 2
+	}
+	ceiling = min(ceiling, p.MaxDelay)
+	return rand.N(ceiling + 1)
 }
 ```
 
-## Bulkhead Pattern
+The jitter covers the whole range, not a small percentage on top. When a thousand clients fail at the same moment, adding 10% of noise still sends them back in one wave; spreading them from zero to the ceiling does not.
 
-Isolate critical resources to prevent total system failure:
+Retries can also cause outages:
+
+- **Retry at one layer only.** If three nested services each make 3 attempts, one user request can become 3 × 3 × 3 = 27 calls to the deepest one, exactly when it is struggling.
+- **Retry only idempotent operations**, or send an idempotency key. A payment that timed out may still have gone through.
+- **Do not retry an open breaker.** Make `Retryable` return `false` for `ErrCircuitOpen`.
+
+## Bulkheads and Load Shedding
+
+Both patterns are the same mechanism, a limit on concurrent work, applied in different places. A bulkhead limits calls to *one dependency*, so a slow recommendation service cannot take every goroutine and connection that checkout needs. A load shedder limits work accepted by *the whole server*.
 
 ```go
-// Thread pool isolation
-type BulkheadExecutor struct {
-    pools map[string]*ThreadPool
-    mutex sync.RWMutex
+package resilience
+
+import (
+	"context"
+	"errors"
+	"time"
+)
+
+var ErrOverloaded = errors.New("concurrency limit reached")
+
+type Limiter struct {
+	slots   chan struct{}
+	maxWait time.Duration
 }
 
-type ThreadPool struct {
-    name     string
-    workers  chan struct{}
-    queue    chan Task
-    metrics  *PoolMetrics
+func NewLimiter(maxConcurrent int, maxWait time.Duration) *Limiter {
+	return &Limiter{slots: make(chan struct{}, maxConcurrent), maxWait: maxWait}
 }
 
-func NewBulkheadExecutor() *BulkheadExecutor {
-    return &BulkheadExecutor{
-        pools: make(map[string]*ThreadPool),
-    }
+func (l *Limiter) Do(ctx context.Context, op func(context.Context) error) error {
+	if err := l.acquire(ctx); err != nil {
+		return err
+	}
+	defer func() { <-l.slots }()
+	return op(ctx)
 }
 
-func (be *BulkheadExecutor) CreatePool(name string, size int, queueSize int) {
-    pool := &ThreadPool{
-        name:    name,
-        workers: make(chan struct{}, size),
-        queue:   make(chan Task, queueSize),
-        metrics: NewPoolMetrics(),
-    }
-    
-    // Fill worker semaphore
-    for i := 0; i < size; i++ {
-        pool.workers <- struct{}{}
-    }
-    
-    // Start worker goroutines
-    for i := 0; i < size; i++ {
-        go pool.worker()
-    }
-    
-    be.mutex.Lock()
-    be.pools[name] = pool
-    be.mutex.Unlock()
-}
+func (l *Limiter) acquire(ctx context.Context) error {
+	select {
+	case l.slots <- struct{}{}:
+		return nil
+	default: // no free slot right now
+	}
 
-func (tp *ThreadPool) worker() {
-    for task := range tp.queue {
-        <-tp.workers // Acquire worker slot
-        
-        start := time.Now()
-        err := task.Execute()
-        duration := time.Since(start)
-        
-        tp.metrics.RecordExecution(duration, err)
-        tp.workers <- struct{} // Release worker slot
-    }
-}
-
-func (be *BulkheadExecutor) Submit(poolName string, task Task) error {
-    be.mutex.RLock()
-    pool, exists := be.pools[poolName]
-    be.mutex.RUnlock()
-    
-    if !exists {
-        return fmt.Errorf("pool %s does not exist", poolName)
-    }
-    
-    select {
-    case pool.queue <- task:
-        return nil
-    default:
-        pool.metrics.RecordRejection()
-        return ErrPoolFull
-    }
+	timer := time.NewTimer(l.maxWait)
+	defer timer.Stop()
+	select {
+	case l.slots <- struct{}{}:
+		return nil
+	case <-timer.C:
+		return ErrOverloaded
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 ```
+
+As a load shedder, it sits in front of the handlers:
+
+```go
+package resilience
+
+import (
+	"context"
+	"errors"
+	"net/http"
+)
+
+func Shed(l *Limiter, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		err := l.Do(r.Context(), func(context.Context) error {
+			next.ServeHTTP(w, r)
+			return nil
+		})
+		if errors.Is(err, ErrOverloaded) {
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "overloaded", http.StatusServiceUnavailable)
+		}
+	})
+}
+```
+
+Keep `maxWait` short. A long queue does not add capacity, it only makes every request slow, and many will be answered after the client has gone. To choose the limit, use Little's law: concurrent requests = arrival rate × average latency. At 200 requests per second and 50 ms each, about 10 are in flight, so a limit of 20 to 30 leaves headroom while still stopping a pile-up.
+
+To protect important traffic, give it its own limiter. When the server is full, batch jobs are then refused before checkouts are. Health check endpoints must bypass the shedder, or the orchestrator will restart servers for being busy.
 
 ## Graceful Degradation
 
-Design systems that continue operating with reduced functionality:
+When a call fails, some answer is often better than none: results without personalisation, a price from a cache, a page without its reviews.
 
 ```go
-type FeatureFlag struct {
-    name        string
-    enabled     bool
-    fallback    func() interface{}
-    healthCheck func() bool
-}
+package resilience
 
-type FeatureManager struct {
-    flags   map[string]*FeatureFlag
-    mutex   sync.RWMutex
-    monitor *HealthMonitor
-}
+import "context"
 
-func (fm *FeatureManager) Execute(flagName string, primary func() (interface{}, error)) (interface{}, error) {
-    fm.mutex.RLock()
-    flag, exists := fm.flags[flagName]
-    fm.mutex.RUnlock()
-    
-    if !exists {
-        return primary()
-    }
-    
-    // Check if feature is healthy
-    if !flag.enabled || (flag.healthCheck != nil && !flag.healthCheck()) {
-        log.Info("Feature degraded, using fallback", "feature", flagName)
-        
-        if flag.fallback != nil {
-            return flag.fallback(), nil
-        }
-        
-        return nil, ErrFeatureDegraded
-    }
-    
-    return primary()
-}
-
-// Example usage
-func (s *SearchService) SearchProducts(query string) (*SearchResults, error) {
-    return s.featureManager.Execute("advanced_search", func() (interface{}, error) {
-        // Advanced search with ML ranking
-        return s.advancedSearch(query)
-    })
-}
-
-func (s *SearchService) setupSearchDegradation() {
-    s.featureManager.RegisterFlag("advanced_search", &FeatureFlag{
-        name:    "advanced_search",
-        enabled: true,
-        fallback: func() interface{} {
-            // Simple text-based search fallback
-            return s.simpleSearch(query)
-        },
-        healthCheck: func() bool {
-            // Check if ML service is responsive
-            return s.mlService.IsHealthy()
-        },
-    })
+// WithFallback reports degraded=true when the fallback produced the value.
+func WithFallback[T any](
+	ctx context.Context,
+	primary, fallback func(context.Context) (T, error),
+) (value T, degraded bool, err error) {
+	if value, err = primary(ctx); err == nil {
+		return value, false, nil
+	}
+	if ctx.Err() != nil {
+		return value, false, err // the caller is gone; do no more work
+	}
+	value, err = fallback(ctx)
+	return value, true, err
 }
 ```
 
-## Health Checks and Monitoring
-
-Implement comprehensive health monitoring:
+For example, a search service can fall back from ML ranking to plain text search:
 
 ```go
-type HealthChecker struct {
-    checks   map[string]HealthCheck
-    timeout  time.Duration
-    cache    *HealthCache
+package resilience
+
+import "context"
+
+type SearchService struct {
+	breaker  *Breaker
+	mlRank   func(ctx context.Context, query string) ([]string, error)
+	textOnly func(ctx context.Context, query string) ([]string, error)
 }
 
-type HealthCheck interface {
-    Name() string
-    Check(ctx context.Context) HealthStatus
-    IsCritical() bool
-}
-
-type DatabaseHealthCheck struct {
-    db       *sql.DB
-    critical bool
-}
-
-func (dhc *DatabaseHealthCheck) Check(ctx context.Context) HealthStatus {
-    ctx, cancel := context.WithTimeout(ctx, time.Second*5)
-    defer cancel()
-    
-    err := dhc.db.PingContext(ctx)
-    if err != nil {
-        return HealthStatus{
-            Status:  StatusUnhealthy,
-            Message: fmt.Sprintf("Database ping failed: %v", err),
-        }
-    }
-    
-    // Check if we can perform a simple query
-    var count int
-    err = dhc.db.QueryRowContext(ctx, "SELECT 1").Scan(&count)
-    if err != nil {
-        return HealthStatus{
-            Status:  StatusUnhealthy,
-            Message: fmt.Sprintf("Database query failed: %v", err),
-        }
-    }
-    
-    return HealthStatus{
-        Status:  StatusHealthy,
-        Message: "Database is healthy",
-    }
-}
-
-func (hc *HealthChecker) CheckAll(ctx context.Context) map[string]HealthStatus {
-    results := make(map[string]HealthStatus)
-    
-    // Run checks concurrently
-    var wg sync.WaitGroup
-    var mutex sync.Mutex
-    
-    for name, check := range hc.checks {
-        wg.Add(1)
-        go func(name string, check HealthCheck) {
-            defer wg.Done()
-            
-            // Check cache first
-            if cached := hc.cache.Get(name); cached != nil {
-                mutex.Lock()
-                results[name] = *cached
-                mutex.Unlock()
-                return
-            }
-            
-            status := check.Check(ctx)
-            
-            // Cache result
-            hc.cache.Set(name, &status, time.Minute)
-            
-            mutex.Lock()
-            results[name] = status
-            mutex.Unlock()
-        }(name, check)
-    }
-    
-    wg.Wait()
-    return results
+func (s *SearchService) Search(ctx context.Context, query string) ([]string, bool, error) {
+	return WithFallback(ctx,
+		func(ctx context.Context) (results []string, err error) {
+			err = s.breaker.Do(func() error {
+				results, err = s.mlRank(ctx, query)
+				return err
+			})
+			return results, err
+		},
+		func(ctx context.Context) ([]string, error) { return s.textOnly(ctx, query) },
+	)
 }
 ```
 
-## Load Shedding
+The breaker decides when to stop trying ML ranking, so no separate health check is needed in the request path. Return and record the `degraded` flag, because a fallback that nobody notices can hide a broken feature for weeks. Test the fallback regularly too: code that runs only during incidents tends to be broken when it is needed.
 
-Protect system capacity during traffic spikes:
+Not everything has a safe fallback. An authorisation check that fails must deny the request, not assume yes.
+
+## Health Checks
+
+Orchestrators ask two different questions, and mixing them up is a common way to turn a small failure into a full outage:
+
+| Probe | Question | On failure | Check dependencies? |
+|-------|----------|------------|---------------------|
+| **Liveness** | Is this process stuck? | Restart it | No |
+| **Readiness** | Should it receive traffic now? | Stop routing to it | Only those it cannot serve anything without |
+
+If liveness pings the database, a database blip restarts every instance at once, and they all come back cold and reconnect together.
 
 ```go
-type LoadShedder struct {
-    maxConcurrency int64
-    current        int64
-    queue          chan Request
-    metrics        *LoadMetrics
+package resilience
+
+import (
+	"context"
+	"net/http"
+	"time"
+)
+
+func Liveness(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusOK)
 }
 
-func NewLoadShedder(maxConcurrency int, queueSize int) *LoadShedder {
-    return &LoadShedder{
-        maxConcurrency: int64(maxConcurrency),
-        queue:         make(chan Request, queueSize),
-        metrics:       NewLoadMetrics(),
-    }
-}
-
-func (ls *LoadShedder) Process(req Request, handler func(Request) error) error {
-    current := atomic.LoadInt64(&ls.current)
-    
-    // Reject if over capacity
-    if current >= ls.maxConcurrency {
-        ls.metrics.RecordShed()
-        return ErrOverCapacity
-    }
-    
-    // Try to queue request
-    select {
-    case ls.queue <- req:
-        atomic.AddInt64(&ls.current, 1)
-        defer atomic.AddInt64(&ls.current, -1)
-        
-        return handler(req)
-    default:
-        ls.metrics.RecordShed()
-        return ErrQueueFull
-    }
-}
-
-// Priority-based load shedding
-func (ls *LoadShedder) ProcessWithPriority(req PriorityRequest, handler func(Request) error) error {
-    current := atomic.LoadInt64(&ls.current)
-    
-    if current >= ls.maxConcurrency {
-        // Shed low priority requests first
-        if req.Priority < PriorityHigh {
-            ls.metrics.RecordShed()
-            return ErrOverCapacity
-        }
-        
-        // For high priority requests, try to preempt lower priority ones
-        if ls.preemptLowPriority() {
-            atomic.AddInt64(&ls.current, 1)
-            defer atomic.AddInt64(&ls.current, -1)
-            return handler(req.Request)
-        }
-        
-        return ErrOverCapacity
-    }
-    
-    atomic.AddInt64(&ls.current, 1)
-    defer atomic.AddInt64(&ls.current, -1)
-    
-    return handler(req.Request)
+// Readiness runs one check, e.g. db.PingContext, with its own timeout.
+func Readiness(check func(context.Context) error) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+		defer cancel()
+		if err := check(ctx); err != nil {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}
 }
 ```
 
-## Chaos Engineering
+Even readiness needs care with shared dependencies. If all instances fail readiness together, the load balancer has nowhere to send traffic, and users get errors instead of a degraded page.
 
-Proactively test system resilience:
+## Test It by Breaking It
+
+None of this is trustworthy until it has been exercised. Wrapping the HTTP transport is enough to inject faults in a test environment:
 
 ```go
-type ChaosExperiment struct {
-    name        string
-    enabled     bool
-    probability float64
-    impact      ChaosImpact
-    schedule    *ChaosSchedule
+package resilience
+
+import (
+	"errors"
+	"math/rand/v2"
+	"net/http"
+	"time"
+)
+
+type FaultInjector struct {
+	Next      http.RoundTripper
+	ErrorRate float64 // 0 to 1
+	Delay     time.Duration
 }
 
-type ChaosImpact interface {
-    Apply(ctx context.Context) error
-    Rollback(ctx context.Context) error
-}
-
-type LatencyInjection struct {
-    delay    time.Duration
-    variance time.Duration
-}
-
-func (li *LatencyInjection) Apply(ctx context.Context) error {
-    delay := li.delay
-    if li.variance > 0 {
-        variance := time.Duration(rand.Float64() * float64(li.variance))
-        delay += variance
-    }
-    
-    select {
-    case <-time.After(delay):
-        return nil
-    case <-ctx.Done():
-        return ctx.Err()
-    }
-}
-
-type ChaosMonkey struct {
-    experiments []*ChaosExperiment
-    enabled     bool
-    logger      logger.Logger
-}
-
-func (cm *ChaosMonkey) MaybeInjectChaos(ctx context.Context, operation string) error {
-    if !cm.enabled {
-        return nil
-    }
-    
-    for _, exp := range cm.experiments {
-        if !exp.enabled {
-            continue
-        }
-        
-        if rand.Float64() < exp.probability {
-            cm.logger.Info("Injecting chaos", 
-                "experiment", exp.name,
-                "operation", operation)
-                
-            return exp.impact.Apply(ctx)
-        }
-    }
-    
-    return nil
-}
-
-// Usage in service calls
-func (s *PaymentService) ProcessPayment(ctx context.Context, req PaymentRequest) error {
-    // Inject chaos for testing
-    if err := s.chaosMonkey.MaybeInjectChaos(ctx, "process_payment"); err != nil {
-        return err
-    }
-    
-    // Normal payment processing
-    return s.processPaymentInternal(ctx, req)
+func (f FaultInjector) RoundTrip(r *http.Request) (*http.Response, error) {
+	select {
+	case <-time.After(f.Delay):
+	case <-r.Context().Done():
+		return nil, r.Context().Err()
+	}
+	if rand.Float64() < f.ErrorRate {
+		return nil, errors.New("injected fault")
+	}
+	return f.Next.RoundTrip(r)
 }
 ```
 
-## Metrics and Alerting
+Inject delay before you inject errors. Fast errors are easy to survive; slow responses are what fill pools. State the expectation first ("search stays under one second with text-only results when ranking takes 10 seconds"), then check it.
 
-Monitor system resilience with key metrics:
+## What to Alert On
 
-```go
-type ResilienceMetrics struct {
-    CircuitBreakerState   *prometheus.GaugeVec
-    RetryAttempts        *prometheus.CounterVec
-    LoadShedCount        *prometheus.CounterVec
-    DegradationEvents    *prometheus.CounterVec
-    RecoveryTime         *prometheus.HistogramVec
-}
+The patterns hide failures by design, so they need their own signals. Export a breaker state gauge and counters for calls, retries, shed requests and degraded responses, then alert on them. The metric names below are the ones you would define in your service:
 
-func NewResilienceMetrics() *ResilienceMetrics {
-    return &ResilienceMetrics{
-        CircuitBreakerState: prometheus.NewGaugeVec(
-            prometheus.GaugeOpts{
-                Name: "circuit_breaker_state",
-                Help: "Circuit breaker state (0=closed, 1=half-open, 2=open)",
-            },
-            []string{"service", "operation"},
-        ),
-        
-        RetryAttempts: prometheus.NewCounterVec(
-            prometheus.CounterOpts{
-                Name: "retry_attempts_total",
-                Help: "Total number of retry attempts",
-            },
-            []string{"service", "operation", "result"},
-        ),
-        
-        LoadShedCount: prometheus.NewCounterVec(
-            prometheus.CounterOpts{
-                Name: "load_shed_total",
-                Help: "Total number of requests shed",
-            },
-            []string{"service", "reason"},
-        ),
-    }
-}
-
-// Alerting rules for system resilience
-const alertingRules = `
+```yaml
 groups:
   - name: resilience
     rules:
       - alert: CircuitBreakerOpen
-        expr: circuit_breaker_state == 2
+        expr: circuit_breaker_state == 2   # 0 closed, 1 half-open, 2 open
         for: 1m
         annotations:
-          summary: "Circuit breaker is open for {{ $labels.service }}"
-          
-      - alert: HighRetryRate
-        expr: rate(retry_attempts_total[5m]) > 10
-        for: 2m
+          summary: "Breaker open for {{ $labels.dependency }}"
+
+      - alert: RetryRatioHigh
+        expr: |
+          sum by (dependency) (rate(retries_total[5m]))
+            / sum by (dependency) (rate(calls_total[5m])) > 0.1
+        for: 5m
         annotations:
-          summary: "High retry rate detected"
-          
-      - alert: LoadSheddingActive
-        expr: rate(load_shed_total[5m]) > 1
-        for: 30s
+          summary: "More than 10% of calls to {{ $labels.dependency }} are retries"
+
+      - alert: SheddingLoad
+        expr: sum(rate(requests_shed_total[5m])) > 1
+        for: 5m
         annotations:
-          summary: "Load shedding is active"
-`
+          summary: "Server is rejecting requests to protect itself"
 ```
 
-## Key Principles for Resilient Systems
+The thresholds are starting points; set yours from normal traffic.
 
-1. **Fail fast**: Don't let failing operations consume resources
-2. **Isolate failures**: Use bulkheads to prevent cascade failures  
-3. **Degrade gracefully**: Maintain core functionality when possible
-4. **Monitor everything**: Comprehensive observability is essential
-5. **Test failures**: Use chaos engineering to validate resilience
-6. **Plan for recovery**: Design systems that can recover automatically
+## Which One First?
 
-Building resilient systems requires thinking about failure from day one. By implementing these patterns and practices, you can build systems that not only survive failures but recover gracefully and continue serving users even under adverse conditions.
+| Symptom | Add |
+|---------|-----|
+| Requests hang when a dependency is slow | Timeouts, then a bulkhead |
+| Occasional brief errors reach users | Retries with jitter, at one layer |
+| A dependency is down and everything is slow | Circuit breaker with a fallback |
+| The service itself falls over at peak | Load shedding |
+| Instances restart in waves during incidents | Separate liveness from readiness |
 
-Remember: resilience is not a destination but an ongoing practice. Continuously test, monitor, and improve your system's ability to handle failure.
+Add them in response to a failure you have seen or tested for. Each one is more state to configure and one more thing that can be wrong during an incident.

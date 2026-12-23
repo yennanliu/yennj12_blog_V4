@@ -2,9 +2,9 @@
 title: "AI System on Native AWS - Part 6 - 企業級多租戶 RAG 平台"
 date: 2026-07-23T09:00:00+08:00
 draft: false
-description: "系列進入企業篇。Part 1 的單租戶 RAG 一上到企業就崩:租戶之間的資料絕不能互看、每個使用者只能看到有權限的文件、成本要能拆到每個租戶頭上、還要能撐住幾百個租戶。本篇用純 AWS 原生服務打造多租戶 RAG 平台:租戶隔離的三種模型(silo/pool/bridge)、以 Verified Permissions(Cedar)做文件級授權、metadata filtering、hybrid search + reranking、語意快取降本、以及每租戶成本歸因,全部用 CDK(CloudFormation)描述。"
+description: "把 RAG 賣給一百家公司前要解的是授權不是檢索:比較 silo/pool/bridge 三種租戶隔離模型,用 Verified Permissions(Cedar)在檢索前算出可見範圍、metadata filtering 壓進向量查詢、語意快取與 tenant tag 分帳。"
 categories: ["all", "ai", "engineering"]
-tags: ["AWS", "CDK", "CloudFormation", "Bedrock", "RAG", "Multi-tenancy", "Verified Permissions", "OpenSearch Serverless", "Enterprise", "AI Engineering"]
+tags: ["AWS", "CDK", "CloudFormation", "Bedrock", "RAG", "Multi-tenancy", "Enterprise", "AI Engineering"]
 authors: ["yen"]
 readTime: "13 min"
 ---
@@ -83,7 +83,7 @@ Pool     所有租戶共用 index,靠 tenantId    最弱        最好       海
 Bridge   分層:大客戶 silo、長尾 pool        折衷        折衷       混合客群(推薦)
 ```
 
-- **Silo(倉儲式)**:每個租戶一套自己的向量索引。物理隔離最強、噪音鄰居問題天然消失,但幾百個租戶就是幾百套索引,OpenSearch 的固定成本乘以租戶數,長尾小租戶會把你拖垮。
+- **Silo(倉儲式)**:每個租戶一套自己的向量索引。物理隔離最強、噪音鄰居問題天然消失,但幾百個租戶就是幾百套索引要維運。成本要看加密金鑰:OpenSearch Serverless 的 collection 用同一把 KMS key 時可以共用 OCU;高合規租戶通常要求自己的 key,這時每個租戶都要各付一份 OCU 底價,長尾小租戶會把你拖垮。
 - **Pool(共池式)**:所有租戶的向量塞進同一個索引,每筆向量帶 `tenantId` metadata,檢索時強制加 `tenantId = X` 的過濾。成本最優、擴縮最容易,但隔離全靠「過濾條件不能寫錯」——一個 bug 就是跨租戶洩漏。
 - **Bridge(橋接式)**:大客戶 / 高合規客戶走 silo,長尾小客戶走 pool。**這是多數 B2B SaaS 的務實選擇**,也是本篇的主線。
 
@@ -117,7 +117,7 @@ Bridge   分層:大客戶 silo、長尾 pool        折衷        折衷       �
                                                  └────────────────────┘
 ```
 
-一次請求的四步:**授權 → 查快取 → 帶過濾檢索 → 生成並回填快取**。授權與快取都在「昂貴的檢索/生成」之前,這個順序是省錢與安全的關鍵。
+一次請求的四步:**授權 → 查快取 → 帶過濾檢索 → 生成並回填快取**。圖中的①畫的是職責:授權規則由 Verified Permissions 定義與驗證,但線上請求不逐筆呼叫它,而是從 JWT 推導出等價的過濾條件(見 4.2)。授權與快取都在「昂貴的檢索/生成」之前,這個順序是省錢與安全的關鍵。
 
 ### 3.3 為什麼授權要獨立成一個政策引擎
 
@@ -168,7 +168,7 @@ new vp.CfnPolicy(this, 'ReadPolicy', {
       permit(principal, action == RagApp::Action::"ReadDocument", resource)
       when {
         principal.tenant == resource.tenant &&
-        (resource.visibility == "public" || resource.department in principal.departments) &&
+        (resource.visibility == "public" || principal.departments.contains(resource.department)) &&
         principal.clearance >= resource.classification
       };`,
   } },
@@ -187,7 +187,7 @@ import { BedrockAgentRuntimeClient, RetrieveAndGenerateCommand }
 const brt = new BedrockAgentRuntimeClient({});
 
 export const handler = async (event: any) => {
-  const claims = event.requestContext.authorizer.jwt.claims;
+  const claims = event.requestContext.authorizer.claims;   // REST API + Cognito authorizer
   const tenant = claims['custom:tenant'];
   const departments = String(claims['custom:departments'] ?? '').split(',');
   const clearance = Number(claims['custom:clearance'] ?? 0);
@@ -330,14 +330,14 @@ OPA/Rego(自架)    生態強、跨雲                        要自己 host 與
 
 | 項目 | 用量 | 概略月費 |
 |------|------|---------|
-| OpenSearch Serverless(Pool 共池 + 少數 Silo) | 共池 4 OCU + 5 個大租戶各自 index | **~$1,200**(固定大戶) |
+| OpenSearch Serverless(Pool 共池 + 少數 Silo) | 平均約 7 OCU(共池 4 + 5 個大租戶 index 的額外負載約 3,假設值)× $0.24 × 730 hr | **~$1,200**(固定大戶) |
 | Bedrock 生成(Claude,扣除快取 30%) | 35 萬次有效呼叫 | ~$700–1,400 |
 | 語意快取嵌入 + ElastiCache | 50 萬次嵌入 + Redis 節點 | ~$300 |
-| Verified Permissions | 授權評估(推導維度,非逐檔) | ~$50–150 |
+| Verified Permissions | 只用於 CI 測試與稽核抽查,不在熱路徑(單筆授權 $5 / 百萬次) | < $5 |
 | Lambda / API Gateway | 高用量 | ~$300 |
-| **合計** | | **~$2,600–3,400 / 月** |
+| **合計** | | **~$2,500–3,200 / 月** |
 
-**成本洞察**:多租戶把 Part 1 的「固定成本大戶」問題放大了——**向量庫的固定成本現在要被 200 個租戶分攤**,這正是 Pool 模型省錢的來源(共享固定成本),也是 Silo 模型昂貴的原因(固定成本 × 租戶數)。三個降本槓桿:
+**成本洞察**:多租戶把 Part 1 的「固定成本大戶」問題放大了——**向量庫的固定成本現在要被 200 個租戶分攤**,這正是 Pool 模型省錢的來源(共享固定成本),也是 Silo 模型昂貴的原因(每個使用獨立 KMS key 的租戶都要一份固定成本)。三個降本槓桿:
 
 - **語意快取直接砍生成成本**:30% 命中 = 30% 的 LLM 費用消失,而且延遲更低。命中率是這套系統最值得優化的單一指標。
 - **Bridge 混合隔離**:讓長尾租戶共享固定成本,只有付得起的大客戶才獨享 silo。若 silo 數量多,也可評估 S3 Vectors 這類按量計價、幾乎無固定成本的向量儲存(2025 年新服務,細節請見官方文件)。

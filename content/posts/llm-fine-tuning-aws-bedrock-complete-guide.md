@@ -4,17 +4,18 @@ date: 2025-12-21T11:00:00Z
 draft: false
 authors: ["yen"]
 categories: ["all", "ai", "infrastructure"]
-tags: ["AWS Bedrock", "LLM", "Fine-tuning", "Machine Learning", "AI", "Claude", "Titan", "AWS CDK", "Python", "Reinforcement Learning", "AWS", "MLOps"]
-summary: "Comprehensive guide to fine-tuning and customizing Large Language Models (LLMs) with AWS Bedrock - covering supervised fine-tuning, continued pre-training, and reinforcement fine-tuning with practical examples and AWS CDK infrastructure setup."
-description: "Comprehensive guide to fine-tuning and customizing Large Language Models (LLMs) with AWS Bedrock - covering supervised fine-tuning, continued pre-training, and reinforcement fine-tuning with practical examples and AWS CDK infrastructure setup."
+tags: ["LLM", "Fine-tuning", "ML", "AI", "Claude", "Python", "AWS", "MLOps"]
+description: "Fine-tune a foundation model on AWS Bedrock end to end: supervised fine-tuning, distillation, reinforcement fine-tuning, CDK and evaluation."
 readTime: "28 min"
 ---
+
+> The model IDs, data format, and limits below were checked against the AWS documentation in December 2026. The Python code was tested against the boto3 API definitions, not by running a paid training job.
 
 ## 🎯 Introduction to LLM Post-Training with AWS Bedrock
 
 ### 📋 What is LLM Fine-Tuning?
 
-**Fine-tuning** is the process of taking a pre-trained Large Language Model (LLM) and further training it on your specific dataset to improve its performance for your particular use case. While foundation models like Claude, Titan, or Llama are incredibly capable, they're trained on broad, general data. Fine-tuning allows you to:
+**Fine-tuning** is the process of taking a pre-trained Large Language Model (LLM) and further training it on your specific dataset to improve its performance for your particular use case. While foundation models like Claude, Nova, or Llama are incredibly capable, they're trained on broad, general data. Fine-tuning allows you to:
 
 - **Improve accuracy** for domain-specific tasks (legal, medical, finance)
 - **Adapt writing style** to match your brand voice
@@ -28,17 +29,18 @@ readTime: "28 min"
 **AWS Bedrock** provides a fully managed service for customizing foundation models without needing deep ML expertise or managing infrastructure:
 
 ✅ **No Infrastructure Management** - AWS handles compute, storage, and scaling
-✅ **Multiple Customization Methods** - Fine-tuning, continued pre-training, reinforcement learning
-✅ **Data Privacy** - Your training data never leaves your AWS account or trains other models
+✅ **Multiple Customization Methods** - Supervised fine-tuning, distillation, reinforcement fine-tuning
+✅ **Data Privacy** - AWS states that your data is not used to train the base models or shared with model providers
 ✅ **Multiple Model Support** - Amazon Nova, Meta Llama, and more (check the Bedrock console for which models support customization in your region)
 
-> **Note on the examples:** the runnable code below targets `amazon.titan-text-express-v1` and the Titan `inputText` request body. Titan Text has since been superseded by **Amazon Nova**; for new projects, pick a fine-tunable Nova model and use its messages-style request format instead of `inputText`.
 ✅ **Cost-Effective** - Pay only for training time and inference
 ✅ **Enterprise Security** - Customer managed keys, VPC endpoints, IAM integration
 
-### 🎯 Recent Updates (December 2025)
+The examples in this guide fine-tune **Amazon Nova Micro** (`amazon.nova-micro-v1:0:128k`), which Bedrock can only customize in `us-east-1`. Other models use a different data format, different hyperparameters, and sometimes a different region, so check the documentation for your model before you reuse the scripts.
 
-Amazon Bedrock now supports **Reinforcement Fine-Tuning**, delivering **66% accuracy gains** on average over base models. This new capability allows you to:
+### 🎯 Reinforcement Fine-Tuning (Added December 2025)
+
+Amazon Bedrock also supports **Reinforcement Fine-Tuning**. AWS claims accuracy gains of up to 66% on average over base models; measure the gain on your own task. This capability allows you to:
 
 - Train models with small sets of prompts instead of large labeled datasets
 - Use rule-based or AI-based judges to define reward functions
@@ -48,40 +50,40 @@ Amazon Bedrock now supports **Reinforcement Fine-Tuning**, delivering **66% accu
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│                  AWS Bedrock Customization                   │
-└─────────────────────────────────────────────────────────────┘
-                            │
-        ┌───────────────────┼───────────────────┐
-        │                   │                   │
-        ▼                   ▼                   ▼
-┌───────────────┐   ┌──────────────┐   ┌──────────────────┐
-│  Fine-Tuning  │   │  Continued   │   │  Reinforcement   │
-│               │   │ Pre-Training │   │  Fine-Tuning     │
-└───────────────┘   └──────────────┘   └──────────────────┘
-│                   │                   │
-│ Labeled data      │ Unlabeled data    │ Prompt + feedback│
-│ Task-specific     │ Domain knowledge  │ Alignment-focused│
-│ 100-10K examples  │ Large corpus      │ Small prompt set │
-└───────────────────┴──────────────────┴──────────────────┘
+│                  AWS Bedrock Customization                  │
+└──────────────────────────────┬──────────────────────────────┘
+           ┌───────────────────┼───────────────────┐
+           ▼                   ▼                   ▼
+┌───────────────────┬───────────────────┬─────────────────────┐
+│ Supervised        │ Distillation      │ Reinforcement       │
+│ Fine-Tuning       │                   │ Fine-Tuning         │
+├───────────────────┼───────────────────┼─────────────────────┤
+│ Labeled data      │ Prompts only      │ Prompts + reward fn │
+│ Task behavior     │ Small model from  │ Optimizes a score   │
+│                   │ a larger teacher  │                     │
+│ 100+ examples     │ Teacher answers   │ 100+ prompts        │
+└───────────────────┴───────────────────┴─────────────────────┘
 ```
 
 #### 1. Supervised Fine-Tuning
 **Best for:** Task-specific improvements with labeled data
-- Provide prompt-completion pairs
+- Provide example conversations that end with the ideal answer
 - Improves accuracy on specific tasks
-- Requires 100-10,000 labeled examples
+- AWS recommends at least 100 examples per task for Nova models
 
-#### 2. Continued Pre-Training
-**Best for:** Domain adaptation with unlabeled data
-- Train on domain-specific text corpus
-- Model learns domain vocabulary and concepts
-- No labels required, just relevant text
+#### 2. Distillation
+**Best for:** Getting close to a large model's quality from a cheaper, faster one
+- A larger teacher model answers your prompts
+- Bedrock fine-tunes a smaller student model on those answers
+- Labeled answers are optional
+
+Older guides, including the first version of this one, also list **continued pre-training** on unlabeled text. That method was offered for Titan Text models, and AWS no longer lists it among the Bedrock customization methods.
 
 #### 3. Reinforcement Fine-Tuning (NEW)
-**Best for:** Alignment and preference optimization
-- Uses small prompt sets with feedback
-- Rule-based or AI-based reward signals
-- Ideal for instruction following and safety
+**Best for:** Tasks where you can score an answer but cannot easily write the ideal one
+- Training data is prompts plus an optional reference answer
+- A reward function scores each response: your own Lambda code or a model acting as judge
+- Supported base models: Nova 2 Lite (`us-east-1`), gpt-oss-20B and Qwen3 32B (`us-west-2`)
 
 ## 🚀 Getting Started: Prerequisites and Setup
 
@@ -91,12 +93,13 @@ Amazon Bedrock now supports **Reinforcement Fine-Tuning**, delivering **66% accu
 - AWS account with Bedrock access
 - IAM permissions for Bedrock, S3, IAM
 - Service quota for model customization (request if needed)
+- `us-east-1`, the only region where Nova Micro can be customized
 
 **Development Environment:**
-- Python 3.9+
+- Python 3.10+
 - AWS CLI configured
 - boto3 SDK
-- AWS CDK (for infrastructure as code)
+- Node.js and the AWS CDK CLI (for infrastructure as code)
 
 **Knowledge Requirements:**
 - Basic understanding of LLMs
@@ -116,11 +119,12 @@ python -m venv venv
 source venv/bin/activate  # Windows: venv\Scripts\activate
 
 # Install required packages
-pip install boto3 pandas jsonlines aws-cdk-lib constructs
+pip install boto3 jsonlines aws-cdk-lib constructs
+npm install -g aws-cdk
 
 # Configure AWS credentials
 aws configure
-# Enter your AWS Access Key ID, Secret Key, Region (us-east-1), and format (json)
+# Prefer short-lived credentials ("aws configure sso"); use region us-east-1 and format json
 
 # Verify Bedrock access
 aws bedrock list-foundation-models --region us-east-1
@@ -134,61 +138,58 @@ bedrock-finetuning/
 │   ├── training/
 │   │   ├── training_data.jsonl
 │   │   └── validation_data.jsonl
-│   └── synthetic/
-│       └── generated_samples.jsonl
+│   └── raw/
+│       └── samples.jsonl
 ├── scripts/
 │   ├── prepare_data.py
 │   ├── start_training.py
-│   ├── evaluate_model.py
+│   ├── monitor_training.py
 │   └── inference.py
 ├── infrastructure/
-│   ├── cdk/
-│   │   ├── app.py
-│   │   ├── bedrock_stack.py
-│   │   └── requirements.txt
-│   └── config.yaml
-├── notebooks/
-│   └── data_exploration.ipynb
-├── logs/
-├── models/
-│   └── custom_models/
-└── requirements.txt
+│   └── cdk/
+│       ├── app.py
+│       ├── bedrock_stack.py
+│       └── cdk.json
+└── test_prompts.txt
 ```
 
 ## 💻 Part 1: Data Preparation for Fine-Tuning
 
 ### 📝 Data Format Requirements
 
-**For Fine-Tuning (Prompt-Completion Pairs):**
+**For Fine-Tuning (Nova conversation format):**
+
+Each line of the JSONL file is one conversation. It starts with a `user` turn and ends with the `assistant` turn that the model should learn to produce:
 
 ```jsonl
-{"prompt": "Classify the sentiment of this review: The product exceeded my expectations!", "completion": "positive"}
-{"prompt": "Classify the sentiment of this review: Terrible quality, broke after one day.", "completion": "negative"}
-{"prompt": "Classify the sentiment of this review: It's okay, nothing special.", "completion": "neutral"}
+{"schemaVersion": "bedrock-conversation-2024", "messages": [{"role": "user", "content": [{"text": "Classify the sentiment of this review: The product exceeded my expectations!"}]}, {"role": "assistant", "content": [{"text": "positive"}]}]}
+{"schemaVersion": "bedrock-conversation-2024", "messages": [{"role": "user", "content": [{"text": "Classify the sentiment of this review: Terrible quality, broke after one day."}]}, {"role": "assistant", "content": [{"text": "negative"}]}]}
 ```
 
-**For Continued Pre-Training (Raw Text):**
+An optional `"system": [{"text": "..."}]` field holds a system prompt. If you train with one, send the same one at inference time.
 
-```jsonl
-{"text": "Machine learning is a subset of artificial intelligence that focuses on enabling systems to learn from data..."}
-{"text": "Neural networks consist of interconnected layers of nodes, where each connection has an associated weight..."}
-```
+Two rules cause most rejected Nova jobs:
 
-**For Reinforcement Fine-Tuning (Prompts with Multiple Responses):**
+- The strings `User:`, `Bot:`, `Assistant:`, `System:`, `<image>`, `<video>`, and `[EOS]` are reserved. A prompt that contains one of them makes the job fail.
+- File names may contain only letters, digits, underscores, hyphens, slashes, and dots. Wildcards such as `train_*.jsonl` do not work.
 
-> Illustrative only: Bedrock's RFT jobs take prompts plus a reward function or grader rather than pre-scored responses like the sample below. Check the current Bedrock RFT documentation for the exact input format.
+**For Reinforcement Fine-Tuning (Prompts Plus a Reference Answer):**
 
-```jsonl
+Each line holds the prompt in OpenAI chat format and an optional `reference_answer`, which Bedrock passes to your reward function. You do not supply candidate responses or scores; the model generates the responses, and the reward function scores them. At least 100 records are required. One record, formatted here for readability:
+
+```json
 {
-  "prompt": "Write a Python function to calculate fibonacci numbers",
-  "responses": [
-    {"text": "def fib(n):\n    if n <= 1: return n\n    return fib(n-1) + fib(n-2)", "score": 0.6},
-    {"text": "def fib(n):\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a", "score": 1.0}
-  ]
+  "messages": [
+    {"role": "system", "content": "You are a math tutor"},
+    {"role": "user", "content": "Solve: 2x + 5 = 13"}
+  ],
+  "reference_answer": {"solution": "x = 4"}
 }
 ```
 
 ### 🛠️ Data Preparation Script
+
+The script reads simple `{"prompt": ..., "completion": ...}` records, checks them, and writes them in the Nova format.
 
 **scripts/prepare_data.py:**
 
@@ -201,7 +202,6 @@ Validates format, splits data, uploads to S3
 
 import json
 import jsonlines
-import pandas as pd
 import boto3
 from pathlib import Path
 from typing import List, Dict, Any
@@ -210,6 +210,22 @@ import logging
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# Default quota for Nova Micro (training + validation records); adjustable in Service Quotas
+MAX_RECORDS = 20000
+# Nova customization jobs fail if a prompt contains any of these
+RESERVED = ("User:", "Bot:", "Assistant:", "System:", "<image>", "<video>", "[EOS]")
+
+
+def to_nova_record(record: Dict[str, str]) -> Dict[str, Any]:
+    """Convert a prompt/completion pair to the Bedrock conversation format"""
+    return {
+        "schemaVersion": "bedrock-conversation-2024",
+        "messages": [
+            {"role": "user", "content": [{"text": record["prompt"]}]},
+            {"role": "assistant", "content": [{"text": record["completion"]}]},
+        ],
+    }
 
 
 class BedrockDataPreparator:
@@ -228,10 +244,11 @@ class BedrockDataPreparator:
         - Each record must have 'prompt' and 'completion'
         - Prompt must be non-empty string
         - Completion must be non-empty string
-        - Max 10,000 records
+        - Prompt must not contain a reserved keyword
+        - At most MAX_RECORDS records
         """
-        if len(data) > 10000:
-            logger.error(f"Dataset has {len(data)} records. Max is 10,000.")
+        if len(data) > MAX_RECORDS:
+            logger.error(f"Dataset has {len(data)} records. Max is {MAX_RECORDS}.")
             return False
 
         for idx, record in enumerate(data):
@@ -240,14 +257,20 @@ class BedrockDataPreparator:
                 logger.error(f"Record {idx} missing 'prompt' or 'completion'")
                 return False
 
-            # Check non-empty
-            if not record['prompt'] or not record['completion']:
-                logger.error(f"Record {idx} has empty prompt or completion")
-                return False
-
             # Check types
             if not isinstance(record['prompt'], str) or not isinstance(record['completion'], str):
                 logger.error(f"Record {idx} has non-string prompt or completion")
+                return False
+
+            # Check non-empty
+            if not record['prompt'].strip() or not record['completion'].strip():
+                logger.error(f"Record {idx} has empty prompt or completion")
+                return False
+
+            # Check reserved keywords
+            found = [word for word in RESERVED if word in record['prompt']]
+            if found:
+                logger.error(f"Record {idx} contains reserved keyword(s): {found}")
                 return False
 
             # Check length (recommended)
@@ -273,7 +296,8 @@ class BedrockDataPreparator:
             Tuple of (training_data, validation_data)
         """
         import random
-        random.shuffle(data)
+        data = data[:]  # Do not reorder the caller's list
+        random.Random(42).shuffle(data)
 
         split_idx = int(len(data) * train_ratio)
         train_data = data[:split_idx]
@@ -283,12 +307,12 @@ class BedrockDataPreparator:
         return train_data, val_data
 
     def save_jsonl(self, data: List[Dict[str, Any]], filepath: str):
-        """Save data in JSONL format"""
+        """Save data as JSONL in the Nova conversation format"""
         Path(filepath).parent.mkdir(parents=True, exist_ok=True)
 
         with jsonlines.open(filepath, mode='w') as writer:
             for record in data:
-                writer.write(record)
+                writer.write(to_nova_record(record))
 
         logger.info(f"Saved {len(data)} records to {filepath}")
 
@@ -321,7 +345,7 @@ class BedrockDataPreparator:
             upload: Whether to upload to S3
 
         Returns:
-            Dictionary with S3 URIs for train/val data
+            Dictionary with local paths and, if uploaded, S3 URIs
         """
         logger.info("=" * 60)
         logger.info("Starting Data Preparation Pipeline")
@@ -329,9 +353,9 @@ class BedrockDataPreparator:
 
         # Load data
         logger.info(f"Loading data from {input_file}")
-        with open(input_file, 'r') as f:
+        with open(input_file, 'r', encoding='utf-8') as f:
             if input_file.endswith('.jsonl'):
-                data = [json.loads(line) for line in f]
+                data = [json.loads(line) for line in f if line.strip()]
             else:
                 data = json.load(f)
 
@@ -372,7 +396,10 @@ class BedrockDataPreparator:
 
 def create_sample_dataset(output_file: str, num_samples: int = 100):
     """
-    Create sample sentiment analysis dataset for testing
+    Create a sample dataset to test the pipeline
+
+    It repeats 15 fixed sentences, so the training and validation sets overlap.
+    Do not use it to judge model quality.
 
     Args:
         output_file: Where to save the sample data
@@ -419,7 +446,7 @@ def create_sample_dataset(output_file: str, num_samples: int = 100):
     Path(output_file).parent.mkdir(parents=True, exist_ok=True)
 
     with jsonlines.open(output_file, mode='w') as writer:
-        writer.writeall(samples)
+        writer.write_all(samples)
 
     logger.info(f"Created {num_samples} sample records in {output_file}")
 
@@ -449,8 +476,8 @@ if __name__ == "__main__":
     )
 
     print("\n✅ Data preparation complete!")
-    print(f"Training data: {result['train_s3_uri']}")
-    print(f"Validation data: {result['val_s3_uri']}")
+    print(f"Training data: {result.get('train_s3_uri', result['train_local'])}")
+    print(f"Validation data: {result.get('val_s3_uri', result['val_local'])}")
 ```
 
 ## 💻 Part 2: Fine-Tuning Job Execution
@@ -466,7 +493,6 @@ Start AWS Bedrock fine-tuning job
 """
 
 import boto3
-import json
 import time
 from datetime import datetime
 from typing import Dict, Any
@@ -496,10 +522,10 @@ class BedrockFineTuner:
 
         Args:
             job_name: Unique name for the job
-            base_model_id: Foundation model to fine-tune (e.g., 'amazon.titan-text-express-v1')
+            base_model_id: Foundation model to fine-tune (e.g., 'amazon.nova-micro-v1:0:128k')
             training_data_s3_uri: S3 URI for training data
             validation_data_s3_uri: S3 URI for validation data
-            output_s3_uri: S3 URI for output model
+            output_s3_uri: S3 URI for training metrics (Bedrock keeps the model itself)
             role_arn: IAM role ARN with permissions
             hyperparameters: Training hyperparameters
 
@@ -510,13 +536,12 @@ class BedrockFineTuner:
         logger.info("Creating Fine-Tuning Job")
         logger.info("=" * 70)
 
-        # Default hyperparameters for Titan models
+        # Documented defaults for Nova models, which have no batchSize parameter
         if hyperparameters is None:
             hyperparameters = {
-                "epochCount": "3",
-                "batchSize": "1",
+                "epochCount": "2",
                 "learningRate": "0.00001",
-                "learningRateWarmupSteps": "0"
+                "learningRateWarmupSteps": "10"
             }
 
         try:
@@ -567,14 +592,14 @@ class BedrockFineTuner:
 
     def wait_for_completion(self, job_arn: str,
                            check_interval: int = 60,
-                           timeout: int = 7200) -> Dict[str, Any]:
+                           timeout: int = 86400) -> Dict[str, Any]:
         """
         Wait for fine-tuning job to complete
 
         Args:
             job_arn: Job ARN to monitor
             check_interval: Seconds between status checks
-            timeout: Maximum seconds to wait
+            timeout: Maximum seconds to wait (jobs can run for hours)
 
         Returns:
             Final job status
@@ -617,8 +642,9 @@ class BedrockFineTuner:
     def list_custom_models(self) -> list:
         """List all custom models"""
         try:
-            response = self.bedrock.list_custom_models()
-            models = response.get('modelSummaries', [])
+            paginator = self.bedrock.get_paginator('list_custom_models')
+            models = [m for page in paginator.paginate()
+                      for m in page.get('modelSummaries', [])]
 
             logger.info(f"Found {len(models)} custom models:")
             for model in models:
@@ -629,35 +655,33 @@ class BedrockFineTuner:
             logger.error(f"Failed to list custom models: {e}")
             raise
 
-    def create_provisioned_throughput(self,
-                                     model_arn: str,
-                                     throughput_name: str,
-                                     model_units: int = 1) -> str:
+    def deploy_on_demand(self, model_arn: str, deployment_name: str,
+                         timeout: int = 1800) -> str:
         """
-        Create provisioned throughput for custom model
-
-        Args:
-            model_arn: ARN of custom model
-            throughput_name: Name for provisioned throughput
-            model_units: Number of model units (1-10)
+        Deploy a custom model for on-demand (pay-per-token) inference
 
         Returns:
-            Provisioned throughput ARN
+            Deployment ARN, which is the modelId for inference calls
         """
-        try:
-            response = self.bedrock.create_provisioned_model_throughput(
-                modelUnits=model_units,
-                provisionedModelName=throughput_name,
-                modelId=model_arn
+        response = self.bedrock.create_custom_model_deployment(
+            modelDeploymentName=deployment_name,
+            modelArn=model_arn
+        )
+        deployment_arn = response['customModelDeploymentArn']
+        deadline = time.time() + timeout
+
+        while time.time() < deadline:
+            deployment = self.bedrock.get_custom_model_deployment(
+                customModelDeploymentIdentifier=deployment_arn
             )
+            if deployment['status'] == 'Active':
+                logger.info(f"✅ Deployment ready: {deployment_arn}")
+                return deployment_arn
+            if deployment['status'] == 'Failed':
+                raise RuntimeError(f"Deployment failed: {deployment.get('failureMessage')}")
+            time.sleep(30)
 
-            throughput_arn = response['provisionedModelArn']
-            logger.info(f"✅ Created provisioned throughput: {throughput_arn}")
-
-            return throughput_arn
-        except Exception as e:
-            logger.error(f"Failed to create provisioned throughput: {e}")
-            raise
+        raise TimeoutError(f"Deployment not active after {timeout}s: {deployment_arn}")
 
 
 def main():
@@ -667,18 +691,22 @@ def main():
     parser = argparse.ArgumentParser(description="Start Bedrock fine-tuning job")
     parser.add_argument("--job-name", required=True, help="Job name")
     parser.add_argument("--base-model", required=True,
-                       help="Base model ID (e.g., amazon.titan-text-express-v1)")
+                       help="Base model ID (e.g., amazon.nova-micro-v1:0:128k)")
     parser.add_argument("--train-data", required=True, help="S3 URI for training data")
     parser.add_argument("--val-data", required=True, help="S3 URI for validation data")
     parser.add_argument("--output-s3", required=True, help="S3 URI for output")
     parser.add_argument("--role-arn", required=True, help="IAM role ARN")
-    parser.add_argument("--epochs", type=int, default=3, help="Number of epochs")
-    parser.add_argument("--batch-size", type=int, default=1, help="Batch size")
-    parser.add_argument("--learning-rate", type=float, default=0.00001, help="Learning rate")
+    parser.add_argument("--epochs", type=int, default=2, help="Number of epochs (1-5 for Nova)")
+    parser.add_argument("--warmup-steps", type=int, default=10, help="Learning rate warmup steps (0-100)")
+    parser.add_argument("--learning-rate", type=float, default=0.00001, help="Learning rate (1e-6 to 1e-4)")
     parser.add_argument("--region", default="us-east-1", help="AWS region")
     parser.add_argument("--wait", action="store_true", help="Wait for completion")
+    parser.add_argument("--deploy", metavar="NAME",
+                       help="After --wait, deploy the model for on-demand inference")
 
     args = parser.parse_args()
+    if args.deploy and not args.wait:
+        parser.error("--deploy requires --wait")
 
     # Create fine-tuner
     fine_tuner = BedrockFineTuner(region=args.region)
@@ -686,9 +714,8 @@ def main():
     # Set hyperparameters
     hyperparameters = {
         "epochCount": str(args.epochs),
-        "batchSize": str(args.batch_size),
-        "learningRate": str(args.learning_rate),
-        "learningRateWarmupSteps": "0"
+        "learningRate": f"{args.learning_rate:f}",  # Avoid "1e-05"
+        "learningRateWarmupSteps": str(args.warmup_steps)
     }
 
     # Create job
@@ -710,6 +737,12 @@ def main():
         final_status = fine_tuner.wait_for_completion(job_arn)
         print(f"\nFinal status: {final_status['status']}")
 
+        if args.deploy and final_status['status'] == 'Completed':
+            deployment_arn = fine_tuner.deploy_on_demand(
+                final_status['outputModelArn'], args.deploy
+            )
+            print(f"Deployment ARN: {deployment_arn}")
+
 
 if __name__ == "__main__":
     main()
@@ -727,7 +760,7 @@ Monitor Bedrock fine-tuning job progress
 
 import boto3
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 import logging
 
 logging.basicConfig(level=logging.INFO)
@@ -743,7 +776,7 @@ def monitor_job(job_arn: str, region: str = "us-east-1"):
     print(f"Monitoring Fine-Tuning Job")
     print("=" * 80)
     print(f"Job ARN: {job_arn}")
-    print(f"Started at: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"Monitoring since: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print("=" * 80 + "\n")
 
     start_time = time.time()
@@ -756,7 +789,7 @@ def monitor_job(job_arn: str, region: str = "us-east-1"):
 
             status = response['status']
             elapsed = time.time() - start_time
-            elapsed_str = time.strftime('%H:%M:%S', time.gmtime(elapsed))
+            elapsed_str = str(timedelta(seconds=int(elapsed)))
 
             # Display status
             print(f"[{datetime.now().strftime('%H:%M:%S')}] Status: {status} | Elapsed: {elapsed_str}")
@@ -766,8 +799,8 @@ def monitor_job(job_arn: str, region: str = "us-east-1"):
                 metrics = response['trainingMetrics']
                 print(f"  Training Loss: {metrics.get('trainingLoss', 'N/A')}")
 
-            if 'validationMetrics' in response:
-                metrics = response['validationMetrics']
+            # One entry per validation dataset
+            for metrics in response.get('validationMetrics', []):
                 print(f"  Validation Loss: {metrics.get('validationLoss', 'N/A')}")
 
             # Terminal states
@@ -821,7 +854,6 @@ from aws_cdk import (
     Stack,
     aws_s3 as s3,
     aws_iam as iam,
-    aws_logs as logs,
     RemovalPolicy,
     Duration,
 )
@@ -841,6 +873,8 @@ class BedrockFineTuningStack(Stack):
             encryption=s3.BucketEncryption.S3_MANAGED,
             block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
             versioned=True,
+            enforce_ssl=True,
+            # Deletes training data AND job metrics after 90 days; copy what you need to keep
             lifecycle_rules=[
                 s3.LifecycleRule(
                     id="DeleteOldTrainingData",
@@ -854,40 +888,22 @@ class BedrockFineTuningStack(Stack):
         # IAM role for Bedrock service
         self.bedrock_role = iam.Role(
             self, "BedrockServiceRole",
-            assumed_by=iam.ServicePrincipal("bedrock.amazonaws.com"),
+            assumed_by=iam.ServicePrincipal(
+                "bedrock.amazonaws.com",
+                # Only customization jobs in this account may assume the role
+                conditions={
+                    "StringEquals": {"aws:SourceAccount": self.account},
+                    "ArnLike": {
+                        "aws:SourceArn": f"arn:aws:bedrock:{self.region}:{self.account}:model-customization-job/*"
+                    },
+                },
+            ),
             description="Role for Bedrock model customization"
         )
 
-        # Grant Bedrock access to S3 bucket
+        # The service role only needs S3 access. The caller, not this role,
+        # needs the bedrock:* permissions that create and manage jobs.
         self.training_bucket.grant_read_write(self.bedrock_role)
-
-        # Policy for Bedrock model customization
-        self.bedrock_role.add_to_policy(
-            iam.PolicyStatement(
-                effect=iam.Effect.ALLOW,
-                actions=[
-                    "bedrock:CreateModelCustomizationJob",
-                    "bedrock:GetModelCustomizationJob",
-                    "bedrock:ListModelCustomizationJobs",
-                    "bedrock:StopModelCustomizationJob",
-                    "bedrock:CreateProvisionedModelThroughput",
-                    "bedrock:GetProvisionedModelThroughput",
-                    "bedrock:DeleteProvisionedModelThroughput",
-                    "bedrock:ListCustomModels",
-                    "bedrock:GetCustomModel",
-                    "bedrock:DeleteCustomModel"
-                ],
-                resources=["*"]
-            )
-        )
-
-        # CloudWatch Logs for training job logs
-        self.log_group = logs.LogGroup(
-            self, "BedrockTrainingLogs",
-            log_group_name="/aws/bedrock/training",
-            retention=logs.RetentionDays.ONE_MONTH,
-            removal_policy=RemovalPolicy.DESTROY
-        )
 
         # IAM role for Lambda functions (if using Lambda for orchestration)
         self.lambda_role = iam.Role(
@@ -901,19 +917,30 @@ class BedrockFineTuningStack(Stack):
         )
 
         # Grant Lambda permissions to interact with Bedrock
+        arn = f"arn:aws:bedrock:{self.region}:{self.account}"
         self.lambda_role.add_to_policy(
             iam.PolicyStatement(
                 effect=iam.Effect.ALLOW,
                 actions=[
-                    "bedrock:InvokeModel",
-                    "bedrock:InvokeModelWithResponseStream",
                     "bedrock:CreateModelCustomizationJob",
-                    "bedrock:GetModelCustomizationJob",
-                    "bedrock:ListModelCustomizationJobs"
+                    "bedrock:GetModelCustomizationJob"
                 ],
-                resources=["*"]
+                resources=[
+                    f"arn:aws:bedrock:{self.region}::foundation-model/amazon.nova-micro-v1:0*",
+                    f"{arn}:model-customization-job/*",
+                    f"{arn}:custom-model/*"
+                ]
             )
         )
+        self.lambda_role.add_to_policy(
+            iam.PolicyStatement(
+                effect=iam.Effect.ALLOW,
+                actions=["bedrock:InvokeModel"],
+                resources=[f"{arn}:custom-model-deployment/*"]
+            )
+        )
+        # Creating a job also requires passing the service role to Bedrock
+        self.bedrock_role.grant_pass_role(self.lambda_role)
 
         # Grant Lambda access to S3
         self.training_bucket.grant_read_write(self.lambda_role)
@@ -948,6 +975,8 @@ class BedrockFineTuningStack(Stack):
 CDK App for Bedrock Fine-Tuning Infrastructure
 """
 
+import os
+
 import aws_cdk as cdk
 from bedrock_stack import BedrockFineTuningStack
 
@@ -956,8 +985,8 @@ app = cdk.App()
 BedrockFineTuningStack(
     app, "BedrockFineTuningStack",
     env=cdk.Environment(
-        account=app.node.try_get_context("account"),
-        region=app.node.try_get_context("region") or "us-east-1"
+        account=os.environ["CDK_DEFAULT_ACCOUNT"],  # Set by the CDK CLI from your credentials
+        region="us-east-1"  # Nova models can only be customized here
     ),
     description="Infrastructure for AWS Bedrock LLM fine-tuning"
 )
@@ -965,14 +994,19 @@ BedrockFineTuningStack(
 app.synth()
 ```
 
+**infrastructure/cdk/cdk.json:**
+
+```json
+{
+  "app": "python app.py"
+}
+```
+
 **Deploy the infrastructure:**
 
 ```bash
 # Navigate to CDK directory
 cd infrastructure/cdk
-
-# Install CDK dependencies
-pip install -r requirements.txt
 
 # Bootstrap CDK (first time only)
 cdk bootstrap
@@ -997,7 +1031,6 @@ Inference with fine-tuned Bedrock model
 
 import boto3
 import json
-from typing import Dict, Any
 import logging
 
 logging.basicConfig(level=logging.INFO)
@@ -1017,41 +1050,26 @@ class BedrockInference:
                     model_arn: str,
                     prompt: str,
                     max_tokens: int = 512,
-                    temperature: float = 0.7) -> Dict[str, Any]:
+                    temperature: float = 0.0) -> str:
         """
         Invoke fine-tuned model
 
         Args:
-            model_arn: ARN of fine-tuned model or provisioned throughput
+            model_arn: Custom model deployment ARN, provisioned model ARN, or base model ID
             prompt: Input prompt
             max_tokens: Maximum tokens to generate
             temperature: Sampling temperature
 
         Returns:
-            Model response
+            Generated text
         """
-        # Build request body (format depends on base model)
-        request_body = {
-            "inputText": prompt,
-            "textGenerationConfig": {
-                "maxTokenCount": max_tokens,
-                "temperature": temperature,
-                "topP": 0.9
-            }
-        }
-
         try:
-            response = self.bedrock_runtime.invoke_model(
+            response = self.bedrock_runtime.converse(
                 modelId=model_arn,
-                body=json.dumps(request_body),
-                contentType="application/json",
-                accept="application/json"
+                messages=[{"role": "user", "content": [{"text": prompt}]}],
+                inferenceConfig={"maxTokens": max_tokens, "temperature": temperature}
             )
-
-            # Parse response
-            response_body = json.loads(response['body'].read())
-
-            return response_body
+            return response['output']['message']['content'][0]['text']
 
         except Exception as e:
             logger.error(f"Inference failed: {e}")
@@ -1097,7 +1115,7 @@ def compare_models(base_model_id: str,
 
     Args:
         base_model_id: Base foundation model ID
-        custom_model_arn: Fine-tuned model ARN
+        custom_model_arn: Deployment ARN of the fine-tuned model
         test_prompts: List of test prompts
         region: AWS region
     """
@@ -1115,7 +1133,7 @@ def compare_models(base_model_id: str,
         print("Base Model Response:")
         try:
             base_response = inference.invoke_model(base_model_id, prompt)
-            print(json.dumps(base_response, indent=2))
+            print(base_response)
         except Exception as e:
             print(f"Error: {e}")
 
@@ -1125,7 +1143,7 @@ def compare_models(base_model_id: str,
         print("Fine-Tuned Model Response:")
         try:
             custom_response = inference.invoke_model(custom_model_arn, prompt)
-            print(json.dumps(custom_response, indent=2))
+            print(custom_response)
         except Exception as e:
             print(f"Error: {e}")
 
@@ -1136,10 +1154,10 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description="Run inference with fine-tuned model")
-    parser.add_argument("--model-arn", required=True, help="Fine-tuned model ARN")
+    parser.add_argument("--model-arn", required=True, help="Custom model deployment ARN")
     parser.add_argument("--prompt", help="Single prompt for inference")
     parser.add_argument("--prompts-file", help="File with multiple prompts")
-    parser.add_argument("--compare", help="Base model ID for comparison")
+    parser.add_argument("--compare", help="Base model ID for comparison (with --prompts-file)")
     parser.add_argument("--region", default="us-east-1", help="AWS region")
 
     args = parser.parse_args()
@@ -1149,7 +1167,7 @@ if __name__ == "__main__":
     if args.prompt:
         # Single prompt
         result = inference.invoke_model(args.model_arn, args.prompt)
-        print(json.dumps(result, indent=2))
+        print(result)
 
     elif args.prompts_file:
         # Multiple prompts from file
@@ -1161,6 +1179,9 @@ if __name__ == "__main__":
         else:
             results = inference.batch_inference(args.model_arn, prompts)
             print(json.dumps(results, indent=2))
+
+    else:
+        parser.error("Provide --prompt or --prompts-file")
 ```
 
 ## 🎯 Complete End-to-End Example
@@ -1168,44 +1189,47 @@ if __name__ == "__main__":
 ### Step-by-Step Fine-Tuning Workflow
 
 ```bash
+# Run from the project root. Replace ACCOUNT with your AWS account ID.
+
 # Step 1: Deploy infrastructure
-cd infrastructure/cdk
-cdk deploy
-# Note the outputs: BucketName, BedrockRoleArn
+(cd infrastructure/cdk && cdk deploy)
+# Note the outputs: TrainingBucketName, BedrockRoleArn
 
 # Step 2: Create sample data (or use your own)
 python -c "from scripts.prepare_data import create_sample_dataset; create_sample_dataset('data/raw/samples.jsonl', 500)"
 
-# Step 3: Prepare and upload data
+# Step 3: Prepare and upload data; the script prints both S3 URIs
 python scripts/prepare_data.py \
   --input data/raw/samples.jsonl \
-  --bucket bedrock-training-ACCOUNT-REGION \
+  --bucket bedrock-training-ACCOUNT-us-east-1 \
   --prefix training-data
 
-# Step 4: Start fine-tuning job
+# Step 4: Start the job, wait for it, then deploy the model.
+# Paste the exact URIs from step 3 (wildcards are not supported).
 python scripts/start_training.py \
   --job-name sentiment-classifier-v1 \
-  --base-model amazon.titan-text-express-v1 \
-  --train-data s3://bedrock-training-ACCOUNT-REGION/training-data/train_*.jsonl \
-  --val-data s3://bedrock-training-ACCOUNT-REGION/training-data/val_*.jsonl \
-  --output-s3 s3://bedrock-training-ACCOUNT-REGION/models/ \
-  --role-arn arn:aws:iam::ACCOUNT:role/BedrockServiceRole \
-  --epochs 3 \
-  --wait
+  --base-model amazon.nova-micro-v1:0:128k \
+  --train-data s3://bedrock-training-ACCOUNT-us-east-1/training-data/train_TIMESTAMP.jsonl \
+  --val-data s3://bedrock-training-ACCOUNT-us-east-1/training-data/val_TIMESTAMP.jsonl \
+  --output-s3 s3://bedrock-training-ACCOUNT-us-east-1/output/ \
+  --role-arn BEDROCK_ROLE_ARN_FROM_STEP_1 \
+  --epochs 2 \
+  --wait \
+  --deploy sentiment-classifier-v1
 
 # Step 5: Monitor training (in another terminal)
-python scripts/monitor_training.py arn:aws:bedrock:REGION:ACCOUNT:model-customization-job/JOB_ID
+python scripts/monitor_training.py JOB_ARN_FROM_STEP_4
 
-# Step 6: Test fine-tuned model
+# Step 6: Test the fine-tuned model
 python scripts/inference.py \
-  --model-arn arn:aws:bedrock:REGION:ACCOUNT:provisioned-model/MODEL_ID \
+  --model-arn DEPLOYMENT_ARN_FROM_STEP_4 \
   --prompt "Classify the sentiment of this review: Best product ever!"
 
-# Step 7: Compare with base model
+# Step 7: Compare with the base model (on-demand ID, without the :128k suffix)
 python scripts/inference.py \
-  --model-arn arn:aws:bedrock:REGION:ACCOUNT:provisioned-model/MODEL_ID \
+  --model-arn DEPLOYMENT_ARN_FROM_STEP_4 \
   --prompts-file test_prompts.txt \
-  --compare amazon.titan-text-express-v1
+  --compare amazon.nova-micro-v1:0
 ```
 
 ## 🎯 Best Practices and Tips
@@ -1213,9 +1237,9 @@ python scripts/inference.py \
 ### 📊 Data Quality Best Practices
 
 1. **Data Volume**
-   - Minimum: 100 examples for simple tasks
-   - Recommended: 500-1,000 examples for most use cases
-   - Maximum: 10,000 examples per job
+   - AWS recommends at least 100 examples for each task the model should learn
+   - A few hundred consistent, reviewed examples usually beat thousands of noisy ones
+   - Default limit for Nova Micro: 20,000 training plus validation records (adjustable)
 
 2. **Data Diversity**
    - Cover all edge cases and variations
@@ -1229,25 +1253,24 @@ python scripts/inference.py \
 
 ### 🔧 Hyperparameter Tuning
 
+Nova models accept `epochCount` (1-5), `learningRate` (1e-6 to 1e-4), and `learningRateWarmupSteps` (0-100). The defaults are 2, 1e-5, and 10. Start there and change one value at a time, guided by validation loss. The sets below are illustrative starting points, not benchmark results:
+
 ```python
 # Conservative (safe, slower learning)
 conservative_params = {
     "epochCount": "2",
-    "batchSize": "1",
     "learningRate": "0.000005"
 }
 
-# Moderate (recommended starting point)
+# Moderate
 moderate_params = {
     "epochCount": "3",
-    "batchSize": "1",
     "learningRate": "0.00001"
 }
 
 # Aggressive (faster, risk of overfitting)
 aggressive_params = {
     "epochCount": "5",
-    "batchSize": "2",
     "learningRate": "0.00005"
 }
 ```
@@ -1256,40 +1279,37 @@ aggressive_params = {
 
 - **Use validation sets** to prevent overfitting (saves re-training costs)
 - **Start with smaller datasets** to validate approach
-- **Use on-demand inference** for testing, provisioned throughput for production
+- **Start with on-demand inference**, billed per token; consider provisioned throughput only for steady, high traffic
 - **Delete unused custom models** to avoid storage costs
-- **Monitor training time** - stop if loss plateaus early
+- **Watch the validation loss** and lower the epoch count if it stops improving
 
 ### 🔒 Security Best Practices
 
 ```python
-# Always use encryption
-training_config = {
-    "s3Uri": "s3://bucket/data/",
-    "encryption": {
-        "type": "KMS",
-        "kmsKeyId": "arn:aws:kms:region:account:key/key-id"
+# Extra arguments for create_model_customization_job
+secure_options = {
+    # Encrypt the custom model with your own KMS key (AWS-owned key by default)
+    "customModelKmsKeyId": "arn:aws:kms:us-east-1:ACCOUNT:key/KEY_ID",
+    # Read the training data through your VPC
+    "vpcConfig": {
+        "subnetIds": ["subnet-xxx", "subnet-yyy"],
+        "securityGroupIds": ["sg-xxx"]
     }
 }
-
-# Use VPC endpoints for private connectivity
-vpc_config = {
-    "subnetIds": ["subnet-xxx", "subnet-yyy"],
-    "securityGroupIds": ["sg-xxx"]
-}
-
-# Enable CloudTrail logging for audit
-# Enable S3 bucket versioning for data recovery
-# Use IAM policies with least privilege principle
 ```
+
+- To encrypt the training data itself, set a KMS key on the S3 bucket.
+- The service role then needs permission to use both keys. For the VPC option, it also needs the EC2 network interface permissions listed in the Bedrock documentation.
+- CloudTrail records Bedrock control-plane calls for auditing.
+- Keep the service role and the caller's permissions separate, as in the CDK stack above.
 
 ## 🎉 Conclusion
 
 You've now learned how to fine-tune LLMs with AWS Bedrock, covering:
 
-✅ **Three customization approaches** - Fine-tuning, continued pre-training, reinforcement fine-tuning
+✅ **Three customization approaches** - Supervised fine-tuning, distillation, reinforcement fine-tuning
 ✅ **Complete data preparation pipeline** - Validation, formatting, upload to S3
-✅ **Production-ready Python scripts** - Training job management, monitoring, inference
+✅ **Python scripts** - Training job management, monitoring, inference
 ✅ **Infrastructure as Code** - CDK stack for reproducible deployments
 ✅ **Best practices** - Data quality, hyperparameters, cost optimization, security
 
@@ -1297,7 +1317,7 @@ You've now learned how to fine-tune LLMs with AWS Bedrock, covering:
 
 1. **Start Simple** - Begin with a small dataset and basic fine-tuning
 2. **Validate Thoroughly** - Use held-out validation data to prevent overfitting
-3. **Monitor Costs** - Fine-tuning is charged by the hour, monitor your jobs
+3. **Monitor Costs** - Fine-tuning is billed on tokens processed (training tokens × epochs), plus a monthly storage fee per custom model and the inference cost of the provisioned/on-demand endpoint you deploy it to — not by training hours, so dataset size and epoch count drive the bill
 4. **Iterate** - Fine-tuning is iterative; expect to refine data and hyperparameters
 5. **Secure Your Data** - Use encryption, VPCs, and IAM best practices
 
@@ -1319,24 +1339,17 @@ You've now learned how to fine-tune LLMs with AWS Bedrock, covering:
 ### Resources
 
 Sources:
-- [Customize models in Amazon Bedrock with your own data using fine-tuning and continued pre-training | AWS News Blog](https://aws.amazon.com/blogs/aws/customize-models-in-amazon-bedrock-with-your-own-data-using-fine-tuning-and-continued-pre-training/)
+- [Prepare data for fine-tuning Amazon Nova understanding models](https://docs.aws.amazon.com/nova/latest/userguide/fine-tune-prepare-data-understanding.html)
+- [Deploy a custom model for on-demand inference - Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/deploy-custom-model-on-demand.html)
+- [Customize models in Amazon Bedrock with your own data using fine-tuning and continued pre-training | AWS News Blog (2023, Titan models)](https://aws.amazon.com/blogs/aws/customize-models-in-amazon-bedrock-with-your-own-data-using-fine-tuning-and-continued-pre-training/)
 - [Amazon Bedrock now supports reinforcement fine-tuning delivering 66% accuracy gains on average over base models - AWS](https://aws.amazon.com/about-aws/whats-new/2025/12/bedrock-reinforcement-fine-tuning-66-base-models/)
 - [Customize your model to improve its performance for your use case - Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/custom-models.html)
 - [Code samples for model customization - Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/model-customization-code-samples.html)
 - [Prepare your training datasets for fine-tuning and continued pre-training - Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/model-customization-prepare.html)
 - [Fine-tune LLMs with synthetic data for context-based Q&A using Amazon Bedrock | Artificial Intelligence](https://aws.amazon.com/blogs/machine-learning/fine-tune-llms-with-synthetic-data-for-context-based-qa-using-amazon-bedrock/)
 
-## 相關文章與正典版本
+## Related Articles
 
 - Open-source counterpart (SFT, DPO, RLHF with TRL, in Traditional Chinese) — [開源 LLM Post-Training 全攻略：從 SFT 到 RLHF](/posts/llm-post-training-approaches-open-source-zh/)
 - Fine-tuning code: Datasets, Trainer and LoRA/QLoRA — [Hugging Face 實戰（三）：微調實戰 — Datasets、Trainer 與 LoRA/QLoRA](/posts/hugging-face-part3-fine-tuning-zh/)
 - Post-training code: SFT, DPO, ORPO and GRPO — [Hugging Face 實戰（四）：後訓練 — 從 SFT 到 DPO、ORPO 與 GRPO](/posts/hugging-face-part4-post-training-zh/)
-
----
-
-## 🏷️ Tags & Categories
-
-**Tags**: AWS Bedrock, LLM, fine-tuning, machine-learning, AI, Claude, Titan, AWS CDK, Python, boto3, reinforcement-learning
-**Categories**: AI, AWS, Machine Learning, MLOps
-**Difficulty**: Intermediate to Advanced
-**Time to Complete**: 6-8 hours

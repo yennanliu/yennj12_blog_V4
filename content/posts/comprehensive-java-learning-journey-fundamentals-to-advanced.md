@@ -4,9 +4,8 @@ date: 2025-09-27T10:00:00Z
 draft: false
 authors: ["yen"]
 categories: ["all", "engineering"]
-tags: ["java-fundamentals", "oop", "Design Patterns", "Concurrency", "Testing", "frameworks", "reactive-programming", "Microservices", "Java", "programming", "software-engineering"]
-summary: "Complete exploration of Java programming concepts through practical examples, covering core language features, object-oriented principles, design patterns, modern frameworks, and advanced topics like reactive programming and microservices."
-description: "Complete exploration of Java programming concepts through practical examples, covering core language features, object-oriented principles, design patterns, modern frameworks, and advanced topics like reactive programming and microservices."
+tags: ["Design Patterns", "Concurrency", "Testing", "Microservices", "Java"]
+description: "Work through Java from syntax to architecture with a concept map of OOP, design patterns, concurrency, testing, Spring and reactive programming; code lives in the linked repository."
 readTime: "25 min"
 ---
 
@@ -196,9 +195,9 @@ graph TD
     A[Throwable] --> B[Error]
     A --> C[Exception]
 
-    B --> D[OutOfMemoryError]
-    B --> E[StackOverflowError]
     B --> F[VirtualMachineError]
+    F --> D[OutOfMemoryError]
+    F --> E[StackOverflowError]
 
     C --> G[Checked Exceptions]
     C --> H[Unchecked Exceptions]
@@ -294,7 +293,6 @@ graph TD
     A --> C[Runtime Polymorphism]
 
     B --> D[Method Overloading]
-    B --> E[Operator Overloading]
 
     C --> F[Method Overriding]
     C --> G[Interface Implementation]
@@ -354,8 +352,8 @@ graph TD
     A --> D[Copy Constructor]
     A --> E[Constructor Chaining]
 
-    E --> F[this() Calls]
-    E --> G[super() Calls]
+    E --> F["this() Calls"]
+    E --> G["super() Calls"]
 
     H[Object Creation Patterns] --> I[Direct Instantiation]
     H --> J[Factory Methods]
@@ -392,7 +390,7 @@ graph TD
     E --> G[Product B]
 
     H[Fluent Builder] --> I[Method Chaining]
-    I --> J[build()]
+    I --> J["build()"]
     J --> K[Final Product]
 
     style C fill:#4ecdc4
@@ -523,19 +521,19 @@ Modern Java applications require sophisticated understanding of concurrent progr
 **Thread State Transitions**:
 ```mermaid
 stateDiagram-v2
-    [*] --> New
+    [*] --> New: new Thread()
     New --> Runnable: start()
-    Runnable --> Running: CPU Allocation
-    Running --> Runnable: Time Slice Expired
-    Running --> Blocked: Wait for Lock
-    Running --> Waiting: wait()/join()
-    Running --> Timed_Waiting: sleep()/wait(timeout)
+    Runnable --> Blocked: Wait for monitor lock
+    Runnable --> Waiting: wait()/join()
+    Runnable --> Timed_Waiting: sleep()/wait(timeout)
     Blocked --> Runnable: Lock Available
     Waiting --> Runnable: notify()/notifyAll()
     Timed_Waiting --> Runnable: Timeout/Interrupt
-    Running --> Terminated: Complete/Exception
+    Runnable --> Terminated: Complete/Exception
     Terminated --> [*]
 ```
+
+These are the six `Thread.State` values. There is no `Running` state in Java: a thread the scheduler is currently executing is still reported as `RUNNABLE`.
 
 **Threading Best Practices**:
 - **Thread Pool Management**: Using ExecutorService for efficient thread reuse
@@ -588,7 +586,6 @@ graph TD
 graph TD
     A[Generic Programming] --> B[Type Safety]
     A --> C[Code Reusability]
-    A --> D[Performance]
     A --> E[API Design]
 
     B --> F[Compile-Time Checking]
@@ -598,9 +595,6 @@ graph TD
     C --> I[Generic Methods]
     C --> J[Generic Interfaces]
 
-    D --> K[Avoid Boxing/Unboxing]
-    D --> L[Reduced Memory Usage]
-
     E --> M[Bounded Type Parameters]
     E --> N[Wildcard Types]
 
@@ -609,7 +603,7 @@ graph TD
 ```
 
 **Generic Design Patterns**:
-- **Type Erasure Understanding**: How generics work at runtime and their limitations
+- **Type Erasure Understanding**: How generics work at runtime and their limitations (primitives must be boxed, so `List<Integer>` is not a performance win over `int[]`)
 - **Bounded Wildcards**: Using PECS (Producer Extends, Consumer Super) principle
 - **Generic Method Design**: Creating flexible, reusable utility methods
 - **Type Token Pattern**: Working around type erasure limitations
@@ -624,22 +618,22 @@ graph TD
     A --> D[Field Access]
     A --> E[Constructor Usage]
 
-    B --> F[getClass()]
-    B --> G[Class.forName()]
-    B --> H[getSuperclass()]
+    B --> F["getClass()"]
+    B --> G["Class.forName()"]
+    B --> H["getSuperclass()"]
 
-    C --> I[getDeclaredMethods()]
-    C --> J[invoke()]
+    C --> I["getDeclaredMethods()"]
+    C --> J["invoke()"]
 
-    D --> K[getDeclaredFields()]
-    D --> L[get()/set()]
+    D --> K["getDeclaredFields()"]
+    D --> L["get()/set()"]
 
-    F[Annotation Processing] --> G[Runtime Annotations]
-    F --> H[Compile-Time Processing]
-    F --> I[Custom Annotations]
+    M[Annotation Processing] --> N[Runtime Annotations]
+    M --> O[Compile-Time Processing]
+    M --> P[Custom Annotations]
 
     style A fill:#96ceb4
-    style F fill:#feca57
+    style M fill:#feca57
 ```
 
 **Reflection Applications**:
@@ -769,7 +763,7 @@ graph TD
     B --> H[Backward Compatibility]
 
     C --> I[Multiplexing]
-    C --> J[Server Push]
+    C --> J[Flow Control]
     C --> K[Header Compression]
 
     E --> L[Unary RPC]
@@ -1055,7 +1049,7 @@ graph LR
 ### 📊 Project Impact & Learning Outcomes
 
 **Technical Achievements**:
-- **Comprehensive Coverage**: 50+ Java concepts explored through practical implementations
+- **Comprehensive Coverage**: a broad set of Java concepts explored through practical implementations
 - **Pattern Recognition**: Deep understanding of when and how to apply design patterns
 - **Framework Proficiency**: Hands-on experience with modern Java frameworks and tools
 - **Best Practices**: Industry-standard approaches to testing, performance, and architecture

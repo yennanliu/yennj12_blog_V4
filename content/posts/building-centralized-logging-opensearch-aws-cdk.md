@@ -4,10 +4,9 @@ date: 2024-12-15T14:30:00+08:00
 draft: false
 authors: ["yen"]
 categories: ["all", "engineering", "architecture", "infrastructure"]
-tags: ["opensearch", "AWS", "CDK", "Kubernetes", "Logging", "Kinesis", "Observability", "CloudWatch"]
-summary: "Deep dive into architecting a production-ready centralized logging solution using OpenSearch, Kinesis Data Firehose, and AWS CDK for comprehensive Kubernetes cluster observability."
-description: "Learn how to build a scalable centralized logging platform using OpenSearch, Kinesis Data Firehose, and AWS CDK to collect, process, and analyze logs from Kubernetes clusters and containerized applications."
-readTime: "16 min"
+tags: ["AWS", "CDK", "Kubernetes", "Logging", "Kinesis", "Observability", "CloudWatch"]
+description: "Ship Kubernetes logs into one searchable OpenSearch cluster with a Lambda forwarder and Data Firehose, all in AWS CDK, including role mapping and retention."
+readTime: "12 min"
 ---
 
 Modern cloud-native applications running on Kubernetes generate massive amounts of log data across multiple services, pods, and infrastructure components. Without a centralized logging strategy, debugging issues, monitoring system health, and gaining operational insights becomes nearly impossible. This post explores building a production-ready centralized logging platform using OpenSearch, Kinesis Data Firehose, and AWS CDK.
@@ -50,422 +49,451 @@ OpenSearch provides powerful search and analytics capabilities specifically desi
 - **Time-series analysis** for performance monitoring and trend analysis
 - **Flexible querying** with complex filters and aggregations
 - **Dashboards and visualizations** through OpenSearch Dashboards
-- **Cost-effective** compared to managed Elasticsearch alternatives
 
 ### **Kinesis Data Firehose: Reliable Log Delivery**
 
-Kinesis Data Firehose (renamed **Amazon Data Firehose** in 2024; the CDK module and APIs keep the old name) provides reliable, scalable log delivery with built-in transformation:
+Kinesis Data Firehose (renamed **Amazon Data Firehose** in 2024; the CDK module and APIs keep the old name) buffers records, retries delivery and keeps what it could not deliver:
 
 | Traditional Approach | Kinesis Firehose Approach |
 |---------------------|---------------------------|
 | Custom log shipping agents | Managed delivery service |
 | Manual scaling and monitoring | Automatic scaling |
-| Data transformation complexity | Built-in Lambda transformation |
+| Lost data when the target is down | Retries, then backup to S3 |
 | Single points of failure | Built-in redundancy |
 
 ## Architecture Overview: End-to-End Log Pipeline
 
-Our centralized logging architecture follows a modern, serverless approach that scales automatically and requires minimal operational overhead:
+One constraint shapes the pipeline. CloudWatch Logs packs many log events into a single gzip-compressed record, and Firehose requires exactly one transformed record per input record. The OpenSearch destination in turn cannot index several events from one record, so [AWS documents a direct CloudWatch Logs → Firehose → OpenSearch path as unsupported](https://docs.aws.amazon.com/firehose/latest/dev/writing-with-cloudwatch-logs.html). A Firehose transform Lambda cannot fix this, because it may not return more records than it received.
+
+The fix is to put the Lambda function *in front of* Firehose. It unpacks each batch and writes one Firehose record per log event:
 
 ```
-┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐
-│   EKS Cluster   │    │  CloudWatch     │    │   Kinesis       │
-│                 │ -> │     Logs        │ -> │ Data Firehose   │
-│ • Pod Logs      │    │                 │    │                 │
-│ • App Logs      │    └─────────────────┘    └─────────────────┘
-└─────────────────┘                                    │
-                                                       v
-┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐
-│      S3         │    │     Lambda      │    │   OpenSearch    │
-│  (Error Logs)   │ <- │  Transformation │ -> │    Service      │
-│                 │    │                 │    │                 │
-└─────────────────┘    └─────────────────┘    └─────────────────┘
+┌──────────────┐    ┌──────────────┐    ┌───────────────────┐
+│ EKS cluster  │    │ CloudWatch   │    │ Lambda            │
+│ (Fluent Bit) │───▶│ Logs         │───▶│ • gunzip batch    │
+│              │    │ subscription │    │ • one JSON doc    │
+└──────────────┘    └──────────────┘    │   per log event   │
+                                        └─────────┬─────────┘
+                                                  │ PutRecordBatch
+                                                  ▼
+┌──────────────┐    ┌──────────────┐    ┌───────────────────┐
+│ S3           │◀───│ failed docs  │◀───│ Data Firehose     │
+│ failed-logs/ │    └──────────────┘    │ buffer + retry    │
+└──────────────┘                        └─────────┬─────────┘
+                                                  ▼
+                                        ┌───────────────────┐
+                                        │ OpenSearch domain │
+                                        │ one index per day │
+                                        └───────────────────┘
 ```
 
-### **Data Flow Breakdown:**
+1. **Collection**: Fluent Bit (installed with Container Insights) sends pod logs to a CloudWatch log group.
+2. **Fan-out**: A subscription filter invokes the Lambda function with each batch.
+3. **Transformation**: The function writes one enriched JSON document per log event to Firehose.
+4. **Indexing**: Firehose buffers documents and bulk-indexes them into a daily index.
+5. **Error handling**: Documents that still fail after the retry window go to S3.
 
-1. **Log Generation**: Kubernetes pods and applications generate logs
-2. **Collection**: CloudWatch Logs captures logs via subscription filters
-3. **Streaming**: Kinesis Data Firehose receives log streams in real-time
-4. **Transformation**: Lambda functions process and enrich log data
-5. **Indexing**: Processed logs are indexed in OpenSearch for analysis
-6. **Error Handling**: Failed records are stored in S3 for retry and debugging
+If you control the cluster, Fluent Bit can also write to Firehose or OpenSearch directly. That removes CloudWatch Logs and this Lambda function, at the cost of losing CloudWatch as a second place to look when the pipeline is down.
 
 ## Infrastructure as Code: AWS CDK Implementation
 
-Let's explore the key components of our CDK implementation that makes this architecture deployable and maintainable.
-
-### **Configuration-Driven Architecture**
-
-The stack uses environment-specific configurations to support multiple deployment scenarios:
+### **Configuration per Environment**
 
 ```typescript
-// default-values.json
-{
-  "dev": {
-    "opensearchInstanceType": "t3.small.search",
-    "opensearchInstanceCount": 1,
-    "firehoseBufferSize": 5,
-    "logRetentionDays": 7
+// lib/config.ts
+export interface LoggingConfig {
+  dataNodes: number;
+  dataNodeInstanceType: string;
+  volumeSizeGiB: number;
+  availabilityZones: 1 | 2 | 3;
+  bufferSizeMiB: number;      // Firehose allows 1-100 for OpenSearch
+  bufferSeconds: number;
+}
+
+export const configs: Record<string, LoggingConfig> = {
+  dev: {
+    dataNodes: 1, dataNodeInstanceType: 't3.small.search', volumeSizeGiB: 10,
+    availabilityZones: 1, bufferSizeMiB: 1, bufferSeconds: 60,
   },
-  "prod": {
-    "opensearchInstanceType": "r6g.large.search",
-    "opensearchInstanceCount": 3,
-    "firehoseBufferSize": 128,
-    "logRetentionDays": 365
+  prod: {
+    dataNodes: 3, dataNodeInstanceType: 'r6g.large.search', volumeSizeGiB: 200,
+    availabilityZones: 3, bufferSizeMiB: 5, bufferSeconds: 60,
+  },
+};
+```
+
+The volume size is a placeholder. Size it from your daily log volume × retention × (1 + replicas), plus free space for merges.
+
+### **The Stack**
+
+```typescript
+// lib/logging-stack.ts
+import * as cdk from 'aws-cdk-lib';
+import { Construct } from 'constructs';
+import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
+import * as ec2 from 'aws-cdk-lib/aws-ec2';
+import * as firehose from 'aws-cdk-lib/aws-kinesisfirehose';
+import * as iam from 'aws-cdk-lib/aws-iam';
+import * as lambda from 'aws-cdk-lib/aws-lambda';
+import * as logs from 'aws-cdk-lib/aws-logs';
+import * as destinations from 'aws-cdk-lib/aws-logs-destinations';
+import * as opensearch from 'aws-cdk-lib/aws-opensearchservice';
+import * as s3 from 'aws-cdk-lib/aws-s3';
+import { LoggingConfig } from './config';
+
+export interface LoggingStackProps extends cdk.StackProps {
+  config: LoggingConfig;
+  /** e.g. /aws/containerinsights/my-cluster/application */
+  logGroupName: string;
+}
+
+export class LoggingStack extends cdk.Stack {
+  constructor(scope: Construct, id: string, props: LoggingStackProps) {
+    super(scope, id, props);
+    const { config } = props;
+
+    const domain = new opensearch.Domain(this, 'LoggingDomain', {
+      version: opensearch.EngineVersion.OPENSEARCH_2_19,
+      capacity: {
+        dataNodes: config.dataNodes,
+        dataNodeInstanceType: config.dataNodeInstanceType,
+        multiAzWithStandbyEnabled: false,
+      },
+      zoneAwareness: config.availabilityZones > 1
+        ? { enabled: true, availabilityZoneCount: config.availabilityZones }
+        : undefined,
+      ebs: {
+        volumeSize: config.volumeSizeGiB,
+        volumeType: ec2.EbsDeviceVolumeType.GP3,
+      },
+      nodeToNodeEncryption: true,
+      encryptionAtRest: { enabled: true },
+      enforceHttps: true,
+      // CDK generates the password in Secrets Manager
+      fineGrainedAccessControl: { masterUserName: 'admin' },
+    });
+    // With fine-grained access control on, the security plugin decides who may
+    // do what; the resource policy only lets requests reach it.
+    domain.addAccessPolicies(new iam.PolicyStatement({
+      principals: [new iam.AnyPrincipal()],
+      actions: ['es:ESHttp*'],
+      resources: [`${domain.domainArn}/*`],
+    }));
+
+    // --- Firehose ---
+    const failedLogs = new s3.Bucket(this, 'FailedLogs', {
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      enforceSSL: true,
+      lifecycleRules: [{ expiration: cdk.Duration.days(30) }],
+    });
+
+    const firehoseRole = new iam.Role(this, 'FirehoseRole', {
+      assumedBy: new iam.ServicePrincipal('firehose.amazonaws.com'),
+    });
+    const bucketGrant = failedLogs.grantReadWrite(firehoseRole);
+    const domainGrant = iam.Grant.addToPrincipal({
+      grantee: firehoseRole,
+      actions: [
+        'es:DescribeDomain', 'es:DescribeDomains', 'es:DescribeDomainConfig',
+        'es:ESHttpGet', 'es:ESHttpPost', 'es:ESHttpPut',
+      ],
+      resourceArns: [domain.domainArn, `${domain.domainArn}/*`],
+    });
+
+    const stream = new firehose.CfnDeliveryStream(this, 'LogStream', {
+      deliveryStreamType: 'DirectPut',
+      amazonopensearchserviceDestinationConfiguration: {
+        domainArn: domain.domainArn,
+        indexName: 'application-logs',
+        indexRotationPeriod: 'OneDay', // application-logs-YYYY-MM-DD
+        roleArn: firehoseRole.roleArn,
+        bufferingHints: {
+          sizeInMBs: config.bufferSizeMiB,
+          intervalInSeconds: config.bufferSeconds,
+        },
+        retryOptions: { durationInSeconds: 3600 },
+        s3BackupMode: 'FailedDocumentsOnly',
+        s3Configuration: {
+          roleArn: firehoseRole.roleArn,
+          bucketArn: failedLogs.bucketArn,
+          prefix: 'failed-logs/',
+        },
+      },
+    });
+    bucketGrant.applyBefore(stream);
+    domainGrant.applyBefore(stream);
+
+    // --- CloudWatch Logs → Lambda → Firehose ---
+    const forwarder = new lambda.Function(this, 'LogForwarder', {
+      runtime: lambda.Runtime.PYTHON_3_13,
+      handler: 'forwarder.handler',
+      code: lambda.Code.fromAsset('lambda'),
+      timeout: cdk.Duration.minutes(1),
+      memorySize: 512,
+      environment: { STREAM_NAME: stream.ref },
+    });
+    forwarder.addToRolePolicy(new iam.PolicyStatement({
+      actions: ['firehose:PutRecordBatch'],
+      resources: [stream.attrArn],
+    }));
+
+    new logs.SubscriptionFilter(this, 'Subscription', {
+      logGroup: logs.LogGroup.fromLogGroupName(this, 'Source', props.logGroupName),
+      destination: new destinations.LambdaDestination(forwarder),
+      filterPattern: logs.FilterPattern.allEvents(),
+    });
+
+    // --- Monitoring the pipeline itself ---
+    const firehoseMetric = (metricName: string, statistic: string) =>
+      new cloudwatch.Metric({
+        namespace: 'AWS/Firehose',
+        metricName,
+        dimensionsMap: { DeliveryStreamName: stream.ref },
+        statistic,
+        period: cdk.Duration.minutes(5),
+      });
+
+    // Age in seconds of the oldest undelivered record. It climbs while Firehose
+    // is retrying, well before documents start landing in S3.
+    new cloudwatch.Alarm(this, 'DeliveryStuck', {
+      metric: firehoseMetric('DeliveryToAmazonOpenSearchService.DataFreshness', 'Maximum'),
+      threshold: 900,
+      evaluationPeriods: 2,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    // No data at all is also a failure, so missing data must breach here.
+    new cloudwatch.Alarm(this, 'NoLogsArriving', {
+      metric: firehoseMetric('IncomingRecords', 'Sum'),
+      threshold: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      evaluationPeriods: 3,
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+    });
+    new cloudwatch.Alarm(this, 'ForwarderErrors', {
+      metric: forwarder.metricErrors(),
+      threshold: 1,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    new cloudwatch.Alarm(this, 'ClusterRed', {
+      metric: domain.metricClusterStatusRed(),
+      threshold: 1,
+      evaluationPeriods: 1,
+    });
+
+    new cdk.CfnOutput(this, 'DomainEndpoint', { value: domain.domainEndpoint });
+    new cdk.CfnOutput(this, 'FirehoseRoleArn', { value: firehoseRole.roleArn });
   }
 }
 ```
 
-This approach enables:
-- **Environment consistency** with different resource sizing
-- **Cost optimization** for development environments
-- **Production reliability** with appropriate redundancy
-- **Easy configuration management** without code changes
+The domain endpoint is public but requires the generated `admin` credentials or a mapped IAM role. To keep it off the internet, pass `vpc`, `vpcSubnets` and `securityGroups` to the domain and give Firehose a matching `vpcConfiguration`. Switching an existing domain between public and VPC access means creating a new domain, so decide this first.
 
-### **OpenSearch Domain Setup**
+### **Map the Firehose Role Inside OpenSearch**
 
-The OpenSearch domain is configured for high availability and security:
+IAM permission alone is not enough once fine-grained access control is on. Until the Firehose role is mapped to an OpenSearch role, every delivery is rejected with a 403 and the documents land in S3. Run this once, as `admin`:
 
-```typescript
-const opensearchDomain = new opensearch.Domain(this, 'LoggingDomain', {
-  version: opensearch.EngineVersion.OPENSEARCH_2_3,
-  capacity: {
-    masterNodes: config.opensearch.masterNodeCount,
-    masterNodeInstanceType: config.opensearch.masterInstanceType,
-    dataNodes: config.opensearch.dataNodeCount,
-    dataNodeInstanceType: config.opensearch.dataInstanceType,
-  },
-  ebs: {
-    volumeSize: config.opensearch.volumeSize,
-    volumeType: ec2.EbsDeviceVolumeType.GP3,
-  },
-  nodeToNodeEncryption: true,
-  encryptionAtRest: { enabled: true },
-  enforceHttps: true,
-  accessPolicies: [
-    new iam.PolicyStatement({
-      principals: [new iam.ServicePrincipal('firehose.amazonaws.com')],
-      actions: ['es:ESHttpPost', 'es:ESHttpPut'],
-      resources: ['*'],
-    }),
-  ],
-});
+```bash
+# Create a role that may write the log indices
+curl -u "admin:$PASSWORD" -H 'Content-Type: application/json' \
+  -X PUT "https://$DOMAIN_ENDPOINT/_plugins/_security/api/roles/firehose_writer" -d '{
+    "cluster_permissions": ["cluster_composite_ops", "cluster_monitor"],
+    "index_permissions": [{
+      "index_patterns": ["application-logs*"],
+      "allowed_actions": ["crud", "create_index", "manage"]
+    }]
+  }'
+
+# Map the IAM role used by Firehose to it
+curl -u "admin:$PASSWORD" -H 'Content-Type: application/json' \
+  -X PUT "https://$DOMAIN_ENDPOINT/_plugins/_security/api/rolesmapping/firehose_writer" \
+  -d "{\"backend_roles\": [\"$FIREHOSE_ROLE_ARN\"]}"
 ```
 
-**Key architectural decisions:**
-- **Multi-AZ deployment** for high availability
-- **Encryption at rest and in transit** for security compliance
-- **Fine-grained access control** limiting service access
-- **GP3 storage** for cost-effective performance
+## Log Transformation
 
-### **Kinesis Data Firehose Configuration**
-
-The Firehose delivery stream handles log transportation with automatic retry and error handling:
-
-```typescript
-const deliveryStream = new kinesisFirehose.CfnDeliveryStream(this, 'LogDeliveryStream', {
-  deliveryStreamType: 'DirectPut',
-  deliveryStreamName: `${config.stackName}-logs`,
-  amazonopensearchserviceDestinationConfiguration: {
-    domainArn: opensearchDomain.domainArn,
-    indexName: 'application-logs',
-    roleArn: firehoseRole.roleArn,
-    processingConfiguration: {
-      enabled: true,
-      processors: [{
-        type: 'Lambda',
-        parameters: [{
-          parameterName: 'LambdaArn',
-          parameterValue: transformFunction.functionArn,
-        }],
-      }],
-    },
-    bufferingHints: {
-      sizeInMBs: config.firehose.bufferSize,
-      intervalInSeconds: config.firehose.bufferInterval,
-    },
-    retryOptions: {
-      durationInSeconds: 3600,
-    },
-    s3BackupMode: 'FailedDocumentsOnly',
-    s3Configuration: {
-      roleArn: firehoseRole.roleArn,
-      bucketArn: errorBucket.bucketArn,
-      prefix: 'failed-logs/',
-    },
-  },
-});
-```
-
-**Performance optimizations:**
-- **Configurable buffering** to balance latency and throughput
-- **Lambda transformation** for data enrichment and formatting
-- **Automatic retry** with exponential backoff for transient failures
-- **S3 backup** for failed records to prevent data loss
-
-## Log Transformation: Lambda Processing Pipeline
-
-The Lambda function handles log transformation, enrichment, and formatting for optimal OpenSearch indexing:
-
-### **Log Processing Logic**
+Container Insights writes each pod log line as a JSON object with the raw text in `log` and the pod details in `kubernetes`. The Kubernetes fields therefore come from the message, not from the log group name:
 
 ```python
-import json
+# lambda/forwarder.py
 import base64
 import gzip
-from datetime import datetime
+import json
+import os
+import time
+from datetime import datetime, timezone
 
-def lambda_handler(event, context):
-    output = []
+import boto3
 
-    for record in event['records']:
-        # Decode the log data
-        compressed_payload = base64.b64decode(record['data'])
-        uncompressed_payload = gzip.decompress(compressed_payload)
-        log_data = json.loads(uncompressed_payload)
+firehose = boto3.client('firehose')
+STREAM = os.environ['STREAM_NAME']
 
-        # Process each log event
-        for log_event in log_data['logEvents']:
-            processed_event = process_log_event(log_event, log_data)
+MAX_RECORDS = 500          # PutRecordBatch limits: 500 records ...
+MAX_BYTES = 3_500_000      # ... and 4 MiB per call, with some headroom
 
-            # Format for OpenSearch
-            output_record = {
-                'recordId': record['recordId'],
-                'result': 'Ok',
-                'data': base64.b64encode(
-                    json.dumps(processed_event).encode('utf-8')
-                ).decode('utf-8')
-            }
-            output.append(output_record)
 
-    return {'records': output}
+def handler(event, context):
+    payload = json.loads(gzip.decompress(base64.b64decode(event['awslogs']['data'])))
+    if payload['messageType'] != 'DATA_MESSAGE':
+        return  # CONTROL_MESSAGE: CloudWatch checking that we are reachable
 
-def process_log_event(log_event, metadata):
-    """Process and enrich individual log events"""
+    batch, size = [], 0
+    for log_event in payload['logEvents']:
+        data = json.dumps(to_document(log_event, payload)).encode('utf-8')
+        if batch and (len(batch) == MAX_RECORDS or size + len(data) > MAX_BYTES):
+            send(batch)
+            batch, size = [], 0
+        batch.append({'Data': data})
+        size += len(data)
+    if batch:
+        send(batch)
 
-    # Extract Kubernetes metadata
-    log_group = metadata.get('logGroup', '')
-    kubernetes_info = parse_kubernetes_metadata(log_group)
 
-    # Parse application log message
-    message = log_event['message']
-    parsed_message = parse_application_log(message)
+def send(records, attempts=4):
+    """PutRecordBatch can fail for individual records; resend only those."""
+    for attempt in range(attempts):
+        result = firehose.put_record_batch(DeliveryStreamName=STREAM, Records=records)
+        if result['FailedPutCount'] == 0:
+            return
+        records = [record for record, outcome
+                   in zip(records, result['RequestResponses']) if 'ErrorCode' in outcome]
+        time.sleep(0.2 * 2 ** attempt)
+    raise RuntimeError(f'{len(records)} records rejected by Firehose')
 
-    # Create enriched log document
-    enriched_log = {
-        '@timestamp': datetime.utcfromtimestamp(
-            log_event['timestamp'] / 1000
-        ).isoformat(),
-        'kubernetes': kubernetes_info,
-        'log_level': parsed_message.get('level', 'INFO'),
-        'message': parsed_message.get('message', message),
-        'request_id': parsed_message.get('request_id'),
-        'source': {
-            'log_group': log_group,
-            'log_stream': metadata.get('logStream', ''),
-        }
+
+def to_document(log_event, payload):
+    entry = parse_json(log_event['message'])
+    line = entry.get('log', log_event['message'])
+    app = parse_json(line)
+    k8s = entry.get('kubernetes', {})
+
+    return {
+        '@timestamp': datetime.fromtimestamp(
+            log_event['timestamp'] / 1000, tz=timezone.utc).isoformat(),
+        'event_id': log_event['id'],
+        'kubernetes': {
+            'namespace': k8s.get('namespace_name'),
+            'pod_name': k8s.get('pod_name'),
+            'container': k8s.get('container_name'),
+        },
+        'log_level': str(app.get('level', 'UNKNOWN')).upper(),
+        'message': app.get('message', line.rstrip()),
+        'request_id': app.get('request_id'),
+        'log_group': payload['logGroup'],
+        'log_stream': payload['logStream'],
     }
 
-    return enriched_log
+
+def parse_json(text):
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
 ```
 
-### **Kubernetes Metadata Extraction**
+If the function raises, Lambda retries the whole batch, so some events can be indexed twice. The `event_id` field lets you spot duplicates.
 
-The transformation function extracts valuable Kubernetes context from CloudWatch log groups:
+## Deployment
 
-```python
-def parse_kubernetes_metadata(log_group):
-    """Extract Kubernetes metadata from log group names"""
+```typescript
+// bin/app.ts
+import * as cdk from 'aws-cdk-lib';
+import { configs } from '../lib/config';
+import { LoggingStack } from '../lib/logging-stack';
 
-    # Example: /aws/eks/my-cluster/application/namespace/pod-name
-    parts = log_group.split('/')
+const app = new cdk.App();
+const envName = app.node.tryGetContext('env') ?? 'dev';
+const config = configs[envName];
+if (!config) throw new Error(`Unknown env "${envName}"`);
 
-    if 'eks' in parts:
-        return {
-            'cluster_name': parts[3] if len(parts) > 3 else 'unknown',
-            'namespace': parts[5] if len(parts) > 5 else 'default',
-            'pod_name': parts[6] if len(parts) > 6 else 'unknown',
-        }
-
-    return {'source': 'application'}
+new LoggingStack(app, `Logging-${envName}`, {
+  config,
+  logGroupName: app.node.tryGetContext('logGroup')
+    ?? '/aws/containerinsights/my-cluster/application',
+});
 ```
-
-## Deployment and Configuration Management
-
-The CDK stack supports flexible deployment scenarios through configuration-driven infrastructure:
-
-### **Multi-Environment Deployment**
-
-Deploy different configurations for various environments:
 
 ```bash
-# Development environment with minimal resources
-cdk deploy --all --context env=dev
-
-# Production environment with high availability
-cdk deploy --all --context env=prod \
-    --context enableVpc=true \
-    --context opensearchInstanceCount=3
+cdk deploy -c env=dev -c logGroup=/aws/containerinsights/my-cluster/application
 ```
 
-### **Selective Log Stream Configuration**
+The log group must already exist, which means Container Insights has to be installed on the cluster first.
 
-Configure specific log groups for OpenSearch ingestion:
+### **Retention**
 
-```bash
-# Deploy with specific EKS log groups
-cdk deploy --all \
-    --context eksPodGroup="/aws/eks/MyCluster/application" \
-    --context logRetentionDays=30
-```
-
-### **VPC Integration**
-
-For enhanced security, deploy OpenSearch within a VPC:
-
-```typescript
-// Enable VPC deployment
-const vpcStack = new VpcStack(app, 'LoggingVpcStack', {
-  env: { region: 'us-west-2' }
-});
-
-const opensearchStack = new OpenSearchStack(app, 'OpenSearchStack', {
-  vpc: vpcStack.vpc,
-  env: { region: 'us-west-2' }
-});
-```
-
-## Monitoring and Observability
-
-A centralized logging platform requires comprehensive monitoring of its own performance:
-
-### **Key Metrics to Track**
-
-```typescript
-// CloudWatch metrics for monitoring
-const logIngestionRate = new cloudwatch.Metric({
-  namespace: 'AWS/Kinesis/Firehose',
-  metricName: 'IncomingRecords',
-  dimensionsMap: {
-    DeliveryStreamName: deliveryStream.deliveryStreamName,
-  },
-});
-
-const opensearchIndexingErrors = new cloudwatch.Metric({
-  namespace: 'AWS/ES',
-  metricName: 'IndexingErrors',
-  dimensionsMap: {
-    DomainName: opensearchDomain.domainName,
-  },
-});
-```
-
-### **Alerting Configuration**
-
-```typescript
-// Alert on high error rates
-new cloudwatch.Alarm(this, 'HighIndexingErrors', {
-  metric: opensearchIndexingErrors,
-  threshold: 10,
-  evaluationPeriods: 2,
-  treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-});
-
-// Alert on low log ingestion (potential pipeline issues)
-new cloudwatch.Alarm(this, 'LowLogIngestion', {
-  metric: logIngestionRate,
-  threshold: 100,
-  evaluationPeriods: 3,
-  comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
-});
-```
-
-## Production Considerations and Best Practices
-
-### **Cost Optimization Strategies**
-
-1. **Right-sizing OpenSearch instances** based on actual usage patterns
-2. **Implementing log lifecycle policies** for automated data archival
-3. **Using reserved instances** for predictable workloads
-4. **Configuring appropriate buffer sizes** to optimize Firehose costs
-
-### **Security and Compliance**
-
-```typescript
-// Fine-grained access control
-const logAnalystRole = new iam.Role(this, 'LogAnalystRole', {
-  assumedBy: new iam.ServicePrincipal('opensearch.amazonaws.com'),
-  inlinePolicies: {
-    LogSearchPolicy: new iam.PolicyDocument({
-      statements: [
-        new iam.PolicyStatement({
-          actions: ['es:ESHttpGet', 'es:ESHttpPost'],
-          resources: [`${opensearchDomain.domainArn}/application-logs/_search`],
-        }),
-      ],
-    }),
-  },
-});
-```
-
-### **Disaster Recovery**
-
-1. **Cross-region replication** for critical log data
-2. **Automated backup strategies** using S3 lifecycle policies
-3. **Infrastructure versioning** through CDK and Git
-4. **Runbook procedures** for common failure scenarios
-
-## Real-World Usage Patterns
-
-### **Application Performance Monitoring**
-
-Query examples for common operational scenarios:
+Daily indices make retention cheap: dropping an old index is far less work for the cluster than deleting documents. An Index State Management policy does it automatically:
 
 ```json
 {
+  "policy": {
+    "description": "Delete application logs after 30 days",
+    "default_state": "hot",
+    "states": [
+      {
+        "name": "hot",
+        "actions": [],
+        "transitions": [
+          { "state_name": "delete", "conditions": { "min_index_age": "30d" } }
+        ]
+      },
+      { "name": "delete", "actions": [{ "delete": {} }], "transitions": [] }
+    ],
+    "ism_template": [{ "index_patterns": ["application-logs-*"], "priority": 100 }]
+  }
+}
+```
+
+Send it with `PUT _plugins/_ism/policies/application-logs`. It applies to indices created after the policy exists. Set a retention period on the CloudWatch log group as well, or you pay to store the same logs twice.
+
+## Diagnosing the Pipeline
+
+| Symptom | Look at | Likely cause |
+|---------|---------|--------------|
+| `IncomingRecords` is zero | Lambda `Invocations` and `Errors` | Missing subscription filter, or the function is failing |
+| Records arrive, `DeliveryToAmazonOpenSearchService.DataFreshness` climbs | Objects under `failed-logs/` in S3 | 403: role not mapped. 400: mapping conflict between documents |
+| Delivery succeeds only after retries | `ThreadpoolWriteRejected` in `AWS/ES` | Cluster undersized for the write rate |
+| Writes stop entirely | `ClusterIndexWritesBlocked`, `FreeStorageSpace` | Disk full; shorten retention or grow the volumes |
+
+## Querying the Logs
+
+With default dynamic mapping, strings are analysed text with a `.keyword` sub-field. Exact matches and aggregations must use the sub-field; `{"term": {"log_level": "ERROR"}}` finds nothing, because the analysed value is lowercase.
+
+Errors in the last hour, by namespace:
+
+```json
+{
+  "size": 0,
   "query": {
     "bool": {
-      "must": [
-        {"range": {"@timestamp": {"gte": "now-1h"}}},
-        {"term": {"log_level": "ERROR"}},
-        {"exists": {"field": "request_id"}}
+      "filter": [
+        { "range": { "@timestamp": { "gte": "now-1h" } } },
+        { "term": { "log_level.keyword": "ERROR" } }
       ]
     }
   },
   "aggs": {
-    "error_by_service": {
-      "terms": {"field": "kubernetes.namespace"}
+    "errors_by_namespace": {
+      "terms": { "field": "kubernetes.namespace.keyword" }
     }
   }
 }
 ```
 
-### **Debugging Distributed Transactions**
-
-Trace requests across multiple services using correlation IDs:
+One request across all services:
 
 ```json
 {
-  "query": {
-    "term": {"request_id": "req-123456789"}
-  },
-  "sort": [{"@timestamp": "asc"}]
+  "query": { "term": { "request_id.keyword": "req-123456789" } },
+  "sort": [{ "@timestamp": "asc" }]
 }
 ```
 
-## Conclusion: Building Reliable Observability
+## Key Takeaways
 
-This centralized logging architecture provides a foundation for comprehensive Kubernetes observability that scales with your infrastructure. The combination of OpenSearch's powerful search capabilities, Kinesis Firehose's reliable delivery, and CDK's infrastructure-as-code approach creates a maintainable, cost-effective solution.
+- **One log event must become one Firehose record.** CloudWatch Logs batches break that rule, so unpack them before Firehose, not in its transform step.
+- **Fine-grained access control needs a role mapping.** Without it, IAM looks right and every document still fails.
+- **Alarm on silence.** A logging pipeline that stops completely produces no errors, only missing data.
+- **A provisioned domain still needs capacity planning**, unlike OpenSearch Serverless.
 
-### **Key Takeaways**
-
-- **Managed services** (Firehose, Lambda, a managed OpenSearch domain) reduce operational overhead; the provisioned OpenSearch domain still needs capacity planning, unlike OpenSearch Serverless
-- **Configuration-driven deployment** enables consistent multi-environment management
-- **Comprehensive error handling** prevents log data loss during system failures
-- **Built-in monitoring** provides visibility into the logging pipeline itself
-- **Cost optimization** through right-sizing and lifecycle policies
-
-As your Kubernetes infrastructure grows, this logging platform provides the observability foundation needed for maintaining reliable, performant applications at scale.
-
-The complete implementation is available in the [CDK Playground repository](https://github.com/yennanliu/cdk-playground/tree/main/opensearch-stack-1), including deployment scripts, configuration examples, and monitoring templates.
+The original demo is in the [CDK Playground repository](https://github.com/yennanliu/cdk-playground/tree/fe6a02dfb5bd7f4bb8a8e703c9ad0e280f0394f2/archived/opensearch-stack-1) (archived). It uses the unsupported transform-in-Firehose layout and a hard-coded master password, so use the code above rather than copying it.

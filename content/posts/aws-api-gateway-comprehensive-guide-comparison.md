@@ -2,12 +2,14 @@
 title: "AWS API Gateway: Complete Guide with Load Balancer Comparison, Microservices Architecture, and Java Implementation"
 date: 2025-09-29T08:19:47+08:00
 draft: false
-description: "Master AWS API Gateway with comprehensive comparisons to load balancers, microservices integration patterns, and production-ready Java implementations. Learn when to use API Gateway vs Load Balancer, security best practices, and scaling strategies."
+description: "When AWS API Gateway beats a load balancer and when it does not: REST vs HTTP vs WebSocket APIs, Lambda and Spring Boot integration, caching and auth."
 categories: ["all", "engineering", "architecture", "infrastructure"]
-tags: ["AWS API Gateway", "Load Balancer", "Microservices", "Java", "Spring Boot", "AWS Lambda", "REST API", "System Design", "Cloud Architecture", "Serverless", "AWS"]
+tags: ["Microservices", "Java", "Spring Boot", "REST API", "System Design", "Cloud Architecture", "Serverless", "AWS"]
 authors: ["yen"]
-readTime: "30 min"
+readTime: "22 min"
 ---
+
+> Versions, APIs and prices in this guide are as of 2025-09 (the post date); AWS services and SDKs change frequently — verify against the current docs.
 
 ## 🎯 Introduction
 
@@ -88,8 +90,8 @@ graph TD
         F4[Request/Response Transformation]
         F5[Caching]
         F6[Monitoring & Analytics]
-        F7[Load Balancing]
-        F8[Circuit Breaker]
+        F7[Usage Plans & API Keys]
+        F8[Stages & Canary Releases]
     end
 
     AG -.-> F1
@@ -112,12 +114,12 @@ graph TD
     style F8 fill:#2ecc71
 ```
 
-An API Gateway acts as a **traffic cop** that directs and controls the flow of requests, solving microservices challenges by:
+An API Gateway acts as a **concierge desk** that checks and directs each request, solving microservices challenges by:
 
 - **Single Entry Point**: Unified interface for all client interactions
 - **Centralized Cross-Cutting Concerns**: Authentication, rate limiting, monitoring in one place
 - **Smart Routing**: Path-based and method-based request routing
-- **Performance Optimization**: Caching, response aggregation, connection pooling
+- **Performance Optimization**: Response caching per stage, and throttling that protects the backends
 
 ## 🏗️ AWS API Gateway Architecture
 
@@ -159,7 +161,10 @@ sequenceDiagram
 1. **Request Handling**: Clients send all API requests to the gateway
 2. **Routing**: Gateway inspects requests and routes to appropriate backend services
 3. **Cross-Cutting Features**: Handles authentication, rate limiting, caching, logging
-4. **Response Aggregation**: Combines data from multiple services into single responses
+
+AWS API Gateway forwards each request to **one** integration. It does not combine responses from several services by itself; put a Lambda function or a small backend-for-frontend service behind it for that (section 5 below).
+
+Two hard limits shape the design: the integration timeout is 29 seconds by default, and the payload limit is 10 MB. Longer work needs an asynchronous flow, and larger files should go to S3 through presigned URLs.
 
 ## ⚖️ API Gateway vs Load Balancer: Detailed Comparison
 
@@ -171,9 +176,9 @@ sequenceDiagram
 | **OSI Layer** | Network/Transport Layer (L4) or Application Layer (L7) | Application Layer (L7 only) |
 | **Core Function** | Balances traffic for availability and fault tolerance | Routes, authenticates, throttles, transforms API requests |
 | **HTTP API Understanding** | Only L7 load balancers understand HTTP | Built specifically for HTTP APIs |
-| **Smart Routing** | Basic (round-robin, IP hash, least connections) | Advanced (path-based `/users`, method-based `POST /auth`) |
-| **Security Features** | SSL termination, basic IP filtering | Built-in auth, rate limiting, request validation, CORS |
-| **Aggregation/Orchestration** | ❌ No | ✅ Can aggregate multiple services into one response |
+| **Smart Routing** | L4: by connection. L7 (ALB): by path, host, header, method, query string | By path and method, with path variables and per-method settings |
+| **Security Features** | TLS termination, security groups; ALB adds OIDC/Cognito login and WAF | IAM, Cognito and Lambda authorizers, throttling, request validation, CORS, WAF |
+| **Aggregation/Orchestration** | ❌ No | ⚠️ Not built in on AWS: needs a Lambda function or BFF service behind it |
 | **Request Transformation** | ❌ Limited | ✅ Request/response transformation |
 | **Caching** | ❌ Basic (some L7 balancers) | ✅ Built-in response caching |
 | **API Management** | ❌ No | ✅ Versioning, documentation, SDK generation |
@@ -222,7 +227,6 @@ graph TD
 - Require request/response transformation
 - API versioning and documentation needed
 - Rate limiting and throttling required
-- Response aggregation from multiple services
 - Detailed API analytics and monitoring needed
 
 #### ✅ **Use Both Together:**
@@ -240,14 +244,14 @@ Most enterprise architectures use **both** - API Gateway for API management and 
     <dependency>
         <groupId>software.amazon.awssdk</groupId>
         <artifactId>apigateway</artifactId>
-        <version>2.21.29</version>
+        <version>2.34.0</version>
     </dependency>
 
-    <!-- AWS SDK for Lambda (for backend integration) -->
+    <!-- AWS SDK for CloudWatch (for the metrics service) -->
     <dependency>
         <groupId>software.amazon.awssdk</groupId>
-        <artifactId>lambda</artifactId>
-        <version>2.21.29</version>
+        <artifactId>cloudwatch</artifactId>
+        <version>2.34.0</version>
     </dependency>
 
     <!-- Spring Boot for API development -->
@@ -256,18 +260,42 @@ Most enterprise architectures use **both** - API Gateway for API management and 
         <artifactId>spring-boot-starter-web</artifactId>
     </dependency>
 
-    <!-- Spring Cloud AWS -->
+    <!-- Caching and rate limiting -->
     <dependency>
-        <groupId>io.awspring.cloud</groupId>
-        <artifactId>spring-cloud-starter-aws</artifactId>
-        <version>2.4.4</version>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-data-redis</artifactId>
     </dependency>
 
-    <!-- For API Gateway custom authorizers -->
+    <!-- Circuit breaker and retry annotations (Spring Boot 3; they need AOP) -->
+    <dependency>
+        <groupId>io.github.resilience4j</groupId>
+        <artifactId>resilience4j-spring-boot3</artifactId>
+        <version>2.3.0</version>
+    </dependency>
+    <dependency>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-aop</artifactId>
+    </dependency>
+    <dependency>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-actuator</artifactId>
+    </dependency>
+
+    <!-- For the Lambda authorizer (package it separately from the Spring application) -->
+    <dependency>
+        <groupId>com.amazonaws</groupId>
+        <artifactId>aws-lambda-java-core</artifactId>
+        <version>1.3.0</version>
+    </dependency>
     <dependency>
         <groupId>com.amazonaws</groupId>
         <artifactId>aws-lambda-java-events</artifactId>
-        <version>3.11.0</version>
+        <version>3.16.1</version>
+    </dependency>
+    <dependency>
+        <groupId>com.auth0</groupId>
+        <artifactId>java-jwt</artifactId>
+        <version>4.5.0</version>
     </dependency>
 
     <!-- JSON processing -->
@@ -286,6 +314,8 @@ Most enterprise architectures use **both** - API Gateway for API management and 
 
 ### 2. API Gateway Configuration Service
 
+The backends in this example are private, so the integrations go through a **VPC Link**. For a REST API that is a link to an internal Network Load Balancer. One NLB can serve all four services: forward its listener to an internal ALB, and let the ALB route by host name. With a VPC Link, the host in the integration URI is not resolved; it only becomes the `Host` header that the ALB rules match on.
+
 ```java
 @Service
 @Slf4j
@@ -293,12 +323,12 @@ public class ApiGatewayService {
 
     private final ApiGatewayClient apiGatewayClient;
     private final String region;
-    private final String accountId;
+    private final String vpcLinkId;
 
     public ApiGatewayService(@Value("${aws.region}") String region,
-                           @Value("${aws.account-id}") String accountId) {
+                           @Value("${aws.apigateway.vpc-link-id}") String vpcLinkId) {
         this.region = region;
-        this.accountId = accountId;
+        this.vpcLinkId = vpcLinkId;
         this.apiGatewayClient = ApiGatewayClient.builder()
             .region(Region.of(region))
             .build();
@@ -312,7 +342,8 @@ public class ApiGatewayService {
                 .endpointConfiguration(EndpointConfiguration.builder()
                     .types(EndpointType.REGIONAL)
                     .build())
-                .policy(createApiPolicy())
+                // No resource policy. One that allows Principal "*" can only loosen access; use a
+                // policy to restrict callers, for example to a VPC endpoint or an IP range
                 .build();
 
             CreateRestApiResponse response = apiGatewayClient.createRestApi(request);
@@ -347,64 +378,42 @@ public class ApiGatewayService {
         }
     }
 
+    private static final Pattern PATH_VARIABLE = Pattern.compile("\\{(\\w+)}");
+
     public void createMethod(String restApiId, String resourceId, String httpMethod,
                            boolean requireAuth, String integrationUri) {
         try {
-            // Create method
-            PutMethodRequest methodRequest = PutMethodRequest.builder()
+            // Every {variable} in the URI must be declared on the method and mapped to the integration
+            Map<String, Boolean> methodParameters = new HashMap<>();
+            Map<String, String> integrationParameters = new HashMap<>();
+            PATH_VARIABLE.matcher(integrationUri).results().map(m -> m.group(1)).forEach(name -> {
+                methodParameters.put("method.request.path." + name, true);
+                integrationParameters.put("integration.request.path." + name, "method.request.path." + name);
+            });
+
+            apiGatewayClient.putMethod(PutMethodRequest.builder()
                 .restApiId(restApiId)
                 .resourceId(resourceId)
                 .httpMethod(httpMethod)
-                .authorizationType(requireAuth ? AuthorizationType.AWS_IAM : AuthorizationType.NONE)
-                .requestParameters(Map.of(
-                    "method.request.header.Content-Type", false,
-                    "method.request.header.Authorization", requireAuth
-                ))
-                .build();
+                .authorizationType(requireAuth ? "AWS_IAM" : "NONE")
+                .apiKeyRequired(true)  // Usage plans only meter requests that carry an API key
+                .requestParameters(methodParameters)
+                .build());
 
-            apiGatewayClient.putMethod(methodRequest);
-
-            // Create integration
-            PutIntegrationRequest integrationRequest = PutIntegrationRequest.builder()
+            apiGatewayClient.putIntegration(PutIntegrationRequest.builder()
                 .restApiId(restApiId)
                 .resourceId(resourceId)
                 .httpMethod(httpMethod)
                 .type(IntegrationType.HTTP_PROXY)
-                .integrationHttpMethod("POST")
+                .integrationHttpMethod(httpMethod)  // The backend sees the method the client used
+                .connectionType(ConnectionType.VPC_LINK)
+                .connectionId(vpcLinkId)
                 .uri(integrationUri)
-                .requestParameters(Map.of(
-                    "integration.request.header.Content-Type", "'application/json'"
-                ))
-                .build();
+                .requestParameters(integrationParameters)
+                .build());
 
-            apiGatewayClient.putIntegration(integrationRequest);
-
-            // Create method response
-            PutMethodResponseRequest methodResponseRequest = PutMethodResponseRequest.builder()
-                .restApiId(restApiId)
-                .resourceId(resourceId)
-                .httpMethod(httpMethod)
-                .statusCode("200")
-                .responseModels(Map.of("application/json", "Empty"))
-                .responseParameters(Map.of(
-                    "method.response.header.Access-Control-Allow-Origin", false
-                ))
-                .build();
-
-            apiGatewayClient.putMethodResponse(methodResponseRequest);
-
-            // Create integration response
-            PutIntegrationResponseRequest integrationResponseRequest = PutIntegrationResponseRequest.builder()
-                .restApiId(restApiId)
-                .resourceId(resourceId)
-                .httpMethod(httpMethod)
-                .statusCode("200")
-                .responseParameters(Map.of(
-                    "method.response.header.Access-Control-Allow-Origin", "'*'"
-                ))
-                .build();
-
-            apiGatewayClient.putIntegrationResponse(integrationResponseRequest);
+            // A proxy integration returns the backend's status, headers and body unchanged, so there is
+            // no method response to define here. CORS headers must come from the backend
 
             log.info("Created method {} for resource {}", httpMethod, resourceId);
 
@@ -414,7 +423,15 @@ public class ApiGatewayService {
         }
     }
 
-    public void deployApi(String restApiId, String stageName, String description) {
+    public String getRootResourceId(String restApiId) {
+        return apiGatewayClient.getResources(r -> r.restApiId(restApiId)).items().stream()
+            .filter(resource -> "/".equals(resource.path()))
+            .findFirst()
+            .map(Resource::id)
+            .orElseThrow(() -> new IllegalStateException("Root resource not found"));
+    }
+
+    public String deployApi(String restApiId, String stageName, String description) {
         try {
             CreateDeploymentRequest request = CreateDeploymentRequest.builder()
                 .restApiId(restApiId)
@@ -422,12 +439,13 @@ public class ApiGatewayService {
                 .description(description)
                 .build();
 
-            CreateDeploymentResponse response = apiGatewayClient.createDeployment(request);
+            apiGatewayClient.createDeployment(request);
 
             String invokeUrl = String.format("https://%s.execute-api.%s.amazonaws.com/%s",
                 restApiId, region, stageName);
 
             log.info("Deployed API to stage: {} with URL: {}", stageName, invokeUrl);
+            return invokeUrl;
 
         } catch (Exception e) {
             log.error("Failed to deploy API: {}", restApiId, e);
@@ -435,7 +453,7 @@ public class ApiGatewayService {
         }
     }
 
-    public void createUsagePlan(String restApiId, String planName, String stageName,
+    public String createUsagePlan(String restApiId, String planName, String stageName,
                               int throttleRate, int throttleBurst, int quotaLimit) {
         try {
             CreateUsagePlanRequest request = CreateUsagePlanRequest.builder()
@@ -446,7 +464,7 @@ public class ApiGatewayService {
                     .stage(stageName)
                     .build())
                 .throttle(ThrottleSettings.builder()
-                    .rateLimit(throttleRate)
+                    .rateLimit((double) throttleRate)
                     .burstLimit(throttleBurst)
                     .build())
                 .quota(QuotaSettings.builder()
@@ -458,6 +476,7 @@ public class ApiGatewayService {
             CreateUsagePlanResponse response = apiGatewayClient.createUsagePlan(request);
 
             log.info("Created usage plan: {} with ID: {}", planName, response.id());
+            return response.id();
 
         } catch (Exception e) {
             log.error("Failed to create usage plan: {}", planName, e);
@@ -465,18 +484,15 @@ public class ApiGatewayService {
         }
     }
 
-    private String createApiPolicy() {
-        return "{\n" +
-               "  \"Version\": \"2012-10-17\",\n" +
-               "  \"Statement\": [\n" +
-               "    {\n" +
-               "      \"Effect\": \"Allow\",\n" +
-               "      \"Principal\": \"*\",\n" +
-               "      \"Action\": \"execute-api:Invoke\",\n" +
-               "      \"Resource\": \"*\"\n" +
-               "    }\n" +
-               "  ]\n" +
-               "}";
+    // A usage plan has no effect until a client's API key is attached to it.
+    // An API key identifies a client for quotas; it is not authentication
+    public String createClientKey(String usagePlanId, String clientName) {
+        CreateApiKeyResponse key = apiGatewayClient.createApiKey(r -> r.name(clientName).enabled(true));
+        apiGatewayClient.createUsagePlanKey(r -> r
+            .usagePlanId(usagePlanId)
+            .keyId(key.id())
+            .keyType("API_KEY"));
+        return key.id();
     }
 
     public void cleanup(String restApiId) {
@@ -497,56 +513,37 @@ public class ApiGatewayService {
 
 ### 3. Complete Microservices Setup with API Gateway
 
+This creates real infrastructure, so run it once from an admin tool or a deployment job. Do not put it behind a web endpoint. In production you would normally describe the same API in CDK, CloudFormation or Terraform.
+
 ```java
-@RestController
-@RequestMapping("/api/gateway-demo")
+@Component
 @Slf4j
-public class ApiGatewayDemoController {
+public class EcommerceApiSetup {
 
     private final ApiGatewayService apiGatewayService;
-    private final MicroserviceOrchestrator orchestrator;
 
-    public ApiGatewayDemoController(ApiGatewayService apiGatewayService,
-                                  MicroserviceOrchestrator orchestrator) {
+    public EcommerceApiSetup(ApiGatewayService apiGatewayService) {
         this.apiGatewayService = apiGatewayService;
-        this.orchestrator = orchestrator;
     }
 
-    @PostMapping("/setup-complete-api")
-    public ResponseEntity<ApiSetupResponse> setupCompleteApi() {
-        try {
-            // 1. Create REST API
-            String restApiId = apiGatewayService.createRestApi(
-                "E-commerce-API",
-                "Complete e-commerce microservices API"
-            );
+    /** Returns the invoke URL of the new stage. */
+    public String setupCompleteApi() {
+        // 1. Create REST API
+        String restApiId = apiGatewayService.createRestApi(
+            "E-commerce-API",
+            "Complete e-commerce microservices API"
+        );
 
-            // 2. Get root resource
-            String rootResourceId = getRootResourceId(restApiId);
+        // 2. Setup API resources and methods
+        setupEcommerceApi(restApiId, apiGatewayService.getRootResourceId(restApiId));
 
-            // 3. Setup API resources and methods
-            setupEcommerceApi(restApiId, rootResourceId);
+        // 3. Deploy to stage. Methods added later need another deployment
+        String invokeUrl = apiGatewayService.deployApi(restApiId, "prod", "Production deployment");
 
-            // 4. Deploy to stage
-            apiGatewayService.deployApi(restApiId, "prod", "Production deployment");
+        // 4. Create usage plans
+        setupUsagePlans(restApiId);
 
-            // 5. Create usage plans
-            setupUsagePlans(restApiId);
-
-            ApiSetupResponse response = new ApiSetupResponse(
-                restApiId,
-                String.format("https://%s.execute-api.%s.amazonaws.com/prod",
-                    restApiId, "us-east-1"),
-                "API Gateway setup completed successfully"
-            );
-
-            return ResponseEntity.ok(response);
-
-        } catch (Exception e) {
-            log.error("Failed to setup API Gateway", e);
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(new ApiSetupResponse(null, null, "Setup failed: " + e.getMessage()));
-        }
+        return invokeUrl;
     }
 
     private void setupEcommerceApi(String restApiId, String rootResourceId) {
@@ -588,169 +585,72 @@ public class ApiGatewayDemoController {
 
     private void setupUsagePlans(String restApiId) {
         // Basic plan
-        apiGatewayService.createUsagePlan(restApiId, "BasicPlan", "prod",
+        String basicPlanId = apiGatewayService.createUsagePlan(restApiId, "BasicPlan", "prod",
             100, 200, 10000); // 100 req/sec, burst 200, 10k daily quota
+        apiGatewayService.createClientKey(basicPlanId, "client-1");
 
         // Premium plan
-        apiGatewayService.createUsagePlan(restApiId, "PremiumPlan", "prod",
+        String premiumPlanId = apiGatewayService.createUsagePlan(restApiId, "PremiumPlan", "prod",
             1000, 2000, 100000); // 1000 req/sec, burst 2000, 100k daily quota
+        apiGatewayService.createClientKey(premiumPlanId, "client-2");
 
         log.info("Usage plans setup completed");
-    }
-
-    private String getRootResourceId(String restApiId) {
-        try {
-            GetResourcesRequest request = GetResourcesRequest.builder()
-                .restApiId(restApiId)
-                .build();
-
-            GetResourcesResponse response = apiGatewayService.apiGatewayClient.getResources(request);
-
-            return response.items().stream()
-                .filter(resource -> "/".equals(resource.path()))
-                .findFirst()
-                .map(Resource::id)
-                .orElseThrow(() -> new RuntimeException("Root resource not found"));
-
-        } catch (Exception e) {
-            throw new RuntimeException("Failed to get root resource", e);
-        }
-    }
-
-    // Supporting classes
-    public static class ApiSetupResponse {
-        private final String restApiId;
-        private final String invokeUrl;
-        private final String message;
-
-        public ApiSetupResponse(String restApiId, String invokeUrl, String message) {
-            this.restApiId = restApiId;
-            this.invokeUrl = invokeUrl;
-            this.message = message;
-        }
-
-        // Getters
-        public String getRestApiId() { return restApiId; }
-        public String getInvokeUrl() { return invokeUrl; }
-        public String getMessage() { return message; }
     }
 }
 ```
 
 ### 4. Custom Authorizer Implementation
 
+This Lambda function is an alternative to the IAM authorization above, for clients that send a JWT. It is written for an authorizer of type `REQUEST`. API Gateway caches the returned policy, so the policy covers the whole stage: a policy for only the current method would deny the client's next call to another path until the cache entry expires.
+
 ```java
-@Component
-public class ApiGatewayCustomAuthorizer implements RequestHandler<APIGatewayProxyRequestEvent, APIGatewayCustomAuthorizerResponse> {
+public class ApiGatewayCustomAuthorizer
+        implements RequestHandler<APIGatewayCustomAuthorizerEvent, IamPolicyResponse> {
 
-    private final JWTVerifier jwtVerifier;
-    private final UserService userService;
-
-    public ApiGatewayCustomAuthorizer() {
-        // Initialize JWT verifier
-        Algorithm algorithm = Algorithm.HMAC256(System.getenv("JWT_SECRET"));
-        this.jwtVerifier = JWT.require(algorithm)
-            .withIssuer("your-app")
-            .build();
-        this.userService = new UserService();
-    }
+    private final JWTVerifier jwtVerifier = JWT.require(Algorithm.HMAC256(System.getenv("JWT_SECRET")))
+        .withIssuer("your-app")
+        .withClaimPresence("sub")
+        .build();
+    private final UserService userService = new UserService();
 
     @Override
-    public APIGatewayCustomAuthorizerResponse handleRequest(APIGatewayProxyRequestEvent input, Context context) {
+    public IamPolicyResponse handleRequest(APIGatewayCustomAuthorizerEvent input, Context context) {
+        DecodedJWT jwt;
         try {
-            String token = extractToken(input);
-
-            if (token == null) {
-                return createResponse("Deny", null, input.getRequestContext().getRequestId());
-            }
-
-            // Verify JWT token
-            DecodedJWT decodedJWT = jwtVerifier.verify(token);
-            String userId = decodedJWT.getSubject();
-
-            // Additional user validation
-            if (!userService.isUserActive(userId)) {
-                return createResponse("Deny", userId, input.getRequestContext().getRequestId());
-            }
-
-            // Create policy with user context
-            return createResponse("Allow", userId, input.getRequestContext().getRequestId());
-
+            jwt = jwtVerifier.verify(extractToken(input));
         } catch (JWTVerificationException e) {
             context.getLogger().log("JWT verification failed: " + e.getMessage());
-            return createResponse("Deny", null, input.getRequestContext().getRequestId());
-        } catch (Exception e) {
-            context.getLogger().log("Authorization error: " + e.getMessage());
-            return createResponse("Deny", null, input.getRequestContext().getRequestId());
-        }
-    }
-
-    private String extractToken(APIGatewayProxyRequestEvent input) {
-        String authHeader = input.getHeaders().get("Authorization");
-        if (authHeader != null && authHeader.startsWith("Bearer ")) {
-            return authHeader.substring(7);
+            // API Gateway turns exactly this message into a 401; any other error becomes a 500
+            throw new RuntimeException("Unauthorized");
         }
 
-        // Try query parameter
-        if (input.getQueryStringParameters() != null) {
-            return input.getQueryStringParameters().get("token");
-        }
+        String userId = jwt.getSubject();
+        // arn:aws:execute-api:region:account:apiId/stage/METHOD/path -> .../apiId/stage/*
+        String[] arnParts = input.getMethodArn().split("/");
+        String stageArn = arnParts[0] + "/" + arnParts[1] + "/*";
 
-        return null;
+        return IamPolicyResponse.builder()
+            .withPrincipalId(userId)
+            .withPolicyDocument(IamPolicyResponse.PolicyDocument.builder()
+                .withVersion(IamPolicyResponse.VERSION_2012_10_17)
+                .withStatement(List.of(userService.isUserActive(userId)
+                    ? IamPolicyResponse.allowStatement(stageArn)
+                    : IamPolicyResponse.denyStatement(stageArn)))  // 403
+                .build())
+            .withContext(Map.of("userId", userId))  // Available to the backend mapping
+            .build();
     }
 
-    private APIGatewayCustomAuthorizerResponse createResponse(String effect, String userId, String requestId) {
-        APIGatewayCustomAuthorizerResponse response = new APIGatewayCustomAuthorizerResponse();
-
-        // Set principal ID
-        response.setPrincipalId(userId != null ? userId : "anonymous");
-
-        // Create policy document
-        PolicyDocument policyDocument = new PolicyDocument();
-        policyDocument.setVersion("2012-10-17");
-
-        Statement statement = new Statement();
-        statement.setEffect(effect);
-        statement.setAction("execute-api:Invoke");
-        statement.setResource("*"); // In production, be more specific
-
-        policyDocument.setStatement(Arrays.asList(statement));
-        response.setPolicyDocument(policyDocument);
-
-        // Add context information
-        Map<String, Object> context = new HashMap<>();
-        context.put("userId", userId);
-        context.put("requestId", requestId);
-        context.put("authorizedAt", System.currentTimeMillis());
-        response.setContext(context);
-
-        return response;
-    }
-
-    // Supporting classes for policy document
-    public static class PolicyDocument {
-        private String version;
-        private List<Statement> statement;
-
-        // Getters and setters
-        public String getVersion() { return version; }
-        public void setVersion(String version) { this.version = version; }
-        public List<Statement> getStatement() { return statement; }
-        public void setStatement(List<Statement> statement) { this.statement = statement; }
-    }
-
-    public static class Statement {
-        private String effect;
-        private String action;
-        private String resource;
-
-        // Getters and setters
-        public String getEffect() { return effect; }
-        public void setEffect(String effect) { this.effect = effect; }
-        public String getAction() { return action; }
-        public void setAction(String action) { this.action = action; }
-        public String getResource() { return resource; }
-        public void setResource(String resource) { this.resource = resource; }
+    // Header only: a token in the query string ends up in access logs and browser history
+    private String extractToken(APIGatewayCustomAuthorizerEvent input) {
+        Map<String, String> headers = input.getHeaders() == null ? Map.of() : input.getHeaders();
+        return headers.entrySet().stream()
+            .filter(h -> h.getKey().equalsIgnoreCase("Authorization"))
+            .map(Map.Entry::getValue)
+            .filter(value -> value.startsWith("Bearer "))
+            .map(value -> value.substring(7))
+            .findFirst()
+            .orElse("");  // Fails verification, so the caller gets a 401
     }
 
     // Mock user service
@@ -765,254 +665,141 @@ public class ApiGatewayCustomAuthorizer implements RequestHandler<APIGatewayProx
 
 ### 5. Response Aggregation Service
 
+This service runs behind the gateway, as the backend-for-frontend that API Gateway itself does not provide. The remote calls live in a separate bean: Spring applies `@CircuitBreaker` and `@Retry` through a proxy, so the annotations do nothing on private methods or on calls inside the same class.
+
 ```java
+@Service
+@Slf4j
+public class DownstreamClients {
+
+    private final RestTemplate restTemplate;
+
+    public DownstreamClients(RestTemplateBuilder builder) {
+        this.restTemplate = builder
+            .connectTimeout(Duration.ofSeconds(1))
+            .readTimeout(Duration.ofSeconds(2))  // Without a timeout, a slow service blocks the caller
+            .build();
+    }
+
+    // UserProfile, Order and the other data classes are nested in ResponseAggregationService below.
+    // Retry is the outer layer and the circuit breaker the inner one (the Resilience4j default),
+    // so the fallback belongs on @Retry. On @CircuitBreaker it would hide the failure from the retry.
+    // A fallback returns null, meaning "unavailable". Do not invent a user, a price or a stock level
+    @Retry(name = "user-service", fallbackMethod = "unavailable")
+    @CircuitBreaker(name = "user-service")
+    public UserProfile userProfile(String userId) {
+        return restTemplate.getForObject("http://user-service/users/{id}", UserProfile.class, userId);
+    }
+
+    @Retry(name = "order-service", fallbackMethod = "unavailableList")
+    @CircuitBreaker(name = "order-service")
+    public List<Order> userOrders(String userId) {
+        return List.of(restTemplate.getForObject("http://order-service/orders?userId={id}", Order[].class, userId));
+    }
+
+    @Retry(name = "preference-service", fallbackMethod = "noPreferences")
+    @CircuitBreaker(name = "preference-service")
+    public UserPreferences userPreferences(String userId) {
+        return restTemplate.getForObject("http://preference-service/preferences/{id}", UserPreferences.class, userId);
+    }
+
+    @Retry(name = "recommendation-service", fallbackMethod = "noRecommendations")
+    @CircuitBreaker(name = "recommendation-service")
+    public List<Recommendation> recommendations(String userId) {
+        return List.of(restTemplate.getForObject(
+            "http://recommendation-service/recommendations/{id}", Recommendation[].class, userId));
+    }
+
+    // product(), reviews(), inventory() and price() follow the same pattern
+
+    // A fallback has the same parameters plus the exception, and the same return type
+    private UserProfile unavailable(String userId, Exception e) {
+        log.warn("user-service unavailable for {}", userId, e);
+        return null;
+    }
+
+    private List<Order> unavailableList(String userId, Exception e) {
+        log.warn("order-service unavailable for {}", userId, e);
+        return null;
+    }
+
+    private UserPreferences noPreferences(String userId, Exception e) {
+        log.warn("preference-service unavailable for {}", userId, e);
+        return null;
+    }
+
+    private List<Recommendation> noRecommendations(String userId, Exception e) {
+        log.warn("recommendation-service unavailable for {}", userId, e);
+        return null;
+    }
+}
+
 @Service
 @Slf4j
 public class ResponseAggregationService {
 
-    private final RestTemplate restTemplate;
+    private final DownstreamClients clients;
     private final RedisTemplate<String, Object> redisTemplate;
     private final MeterRegistry meterRegistry;
+    private final Executor ioExecutor;  // Blocking calls do not belong on the common pool
 
-    public ResponseAggregationService(RestTemplate restTemplate,
+    public ResponseAggregationService(DownstreamClients clients,
                                     RedisTemplate<String, Object> redisTemplate,
-                                    MeterRegistry meterRegistry) {
-        this.restTemplate = restTemplate;
+                                    MeterRegistry meterRegistry,
+                                    @Qualifier("ioExecutor") Executor ioExecutor) {
+        this.clients = clients;
         this.redisTemplate = redisTemplate;
         this.meterRegistry = meterRegistry;
+        this.ioExecutor = ioExecutor;
     }
 
-    // Aggregate user profile with orders and preferences
-    @Async
+    // Aggregate user profile with orders, preferences and recommendations.
+    // getProductAggregate(productId) has the same shape with the four product calls
     public CompletableFuture<UserProfileAggregate> getUserProfileAggregate(String userId) {
+        // Check cache first
+        String cacheKey = "user_profile_aggregate:" + userId;
+        UserProfileAggregate cached = (UserProfileAggregate) redisTemplate.opsForValue().get(cacheKey);
+
+        if (cached != null) {
+            meterRegistry.counter("api_gateway.aggregation.cache_hit").increment();
+            return CompletableFuture.completedFuture(cached);
+        }
+        meterRegistry.counter("api_gateway.aggregation.cache_miss").increment();
+
         Timer.Sample sample = Timer.start(meterRegistry);
 
-        try {
-            // Check cache first
-            String cacheKey = "user_profile_aggregate:" + userId;
-            UserProfileAggregate cached = (UserProfileAggregate) redisTemplate.opsForValue().get(cacheKey);
+        // Parallel calls to multiple services
+        CompletableFuture<UserProfile> profile = async(() -> clients.userProfile(userId));
+        CompletableFuture<List<Order>> orders = async(() -> clients.userOrders(userId));
+        CompletableFuture<UserPreferences> preferences = async(() -> clients.userPreferences(userId));
+        CompletableFuture<List<Recommendation>> recommendations = async(() -> clients.recommendations(userId));
 
-            if (cached != null) {
-                meterRegistry.counter("api_gateway.aggregation.cache_hit").increment();
-                return CompletableFuture.completedFuture(cached);
-            }
-
-            // Parallel calls to multiple services
-            CompletableFuture<UserProfile> userProfileFuture = CompletableFuture.supplyAsync(() ->
-                fetchUserProfile(userId));
-
-            CompletableFuture<List<Order>> ordersFuture = CompletableFuture.supplyAsync(() ->
-                fetchUserOrders(userId));
-
-            CompletableFuture<UserPreferences> preferencesFuture = CompletableFuture.supplyAsync(() ->
-                fetchUserPreferences(userId));
-
-            CompletableFuture<List<Recommendation>> recommendationsFuture = CompletableFuture.supplyAsync(() ->
-                fetchRecommendations(userId));
-
-            // Wait for all calls to complete
-            CompletableFuture<Void> allOf = CompletableFuture.allOf(
-                userProfileFuture, ordersFuture, preferencesFuture, recommendationsFuture);
-
-            return allOf.thenApply(v -> {
+        return CompletableFuture.allOf(profile, orders, preferences, recommendations)
+            .thenApply(v -> {
                 UserProfileAggregate aggregate = new UserProfileAggregate();
-                aggregate.setUserProfile(userProfileFuture.join());
-                aggregate.setRecentOrders(ordersFuture.join());
-                aggregate.setPreferences(preferencesFuture.join());
-                aggregate.setRecommendations(recommendationsFuture.join());
+                aggregate.setUserProfile(profile.join());
+                aggregate.setRecentOrders(orders.join());
+                aggregate.setPreferences(preferences.join());
+                aggregate.setRecommendations(recommendations.join());
                 aggregate.setAggregatedAt(Instant.now());
 
-                // Cache for 5 minutes
-                redisTemplate.opsForValue().set(cacheKey, aggregate, Duration.ofMinutes(5));
-                meterRegistry.counter("api_gateway.aggregation.cache_miss").increment();
-
+                // Cache for 5 minutes, but only a complete answer: caching a partial one
+                // would keep showing the outage after the service has recovered
+                boolean complete = profile.join() != null && orders.join() != null
+                    && preferences.join() != null && recommendations.join() != null;
+                if (complete) {
+                    redisTemplate.opsForValue().set(cacheKey, aggregate, Duration.ofMinutes(5));
+                }
                 return aggregate;
-            });
-
-        } finally {
-            sample.stop(Timer.builder("api_gateway.aggregation.duration")
+            })
+            // Stop the timer when the calls are done, not when this method returns
+            .whenComplete((result, error) -> sample.stop(Timer.builder("api_gateway.aggregation.duration")
                 .tag("operation", "user_profile")
-                .register(meterRegistry));
-        }
+                .register(meterRegistry)));
     }
 
-    // Aggregate product details with reviews and inventory
-    @Async
-    public CompletableFuture<ProductAggregate> getProductAggregate(String productId) {
-        Timer.Sample sample = Timer.start(meterRegistry);
-
-        try {
-            String cacheKey = "product_aggregate:" + productId;
-            ProductAggregate cached = (ProductAggregate) redisTemplate.opsForValue().get(cacheKey);
-
-            if (cached != null) {
-                return CompletableFuture.completedFuture(cached);
-            }
-
-            // Parallel calls
-            CompletableFuture<Product> productFuture = CompletableFuture.supplyAsync(() ->
-                fetchProduct(productId));
-
-            CompletableFuture<List<Review>> reviewsFuture = CompletableFuture.supplyAsync(() ->
-                fetchProductReviews(productId));
-
-            CompletableFuture<InventoryStatus> inventoryFuture = CompletableFuture.supplyAsync(() ->
-                fetchInventoryStatus(productId));
-
-            CompletableFuture<PriceInfo> priceFuture = CompletableFuture.supplyAsync(() ->
-                fetchPriceInfo(productId));
-
-            return CompletableFuture.allOf(productFuture, reviewsFuture, inventoryFuture, priceFuture)
-                .thenApply(v -> {
-                    ProductAggregate aggregate = new ProductAggregate();
-                    aggregate.setProduct(productFuture.join());
-                    aggregate.setReviews(reviewsFuture.join());
-                    aggregate.setInventoryStatus(inventoryFuture.join());
-                    aggregate.setPriceInfo(priceFuture.join());
-                    aggregate.setAggregatedAt(Instant.now());
-
-                    // Cache for 10 minutes
-                    redisTemplate.opsForValue().set(cacheKey, aggregate, Duration.ofMinutes(10));
-
-                    return aggregate;
-                });
-
-        } finally {
-            sample.stop(Timer.builder("api_gateway.aggregation.duration")
-                .tag("operation", "product")
-                .register(meterRegistry));
-        }
-    }
-
-    // Service calls with circuit breaker pattern
-    @CircuitBreaker(name = "user-service", fallbackMethod = "fallbackUserProfile")
-    @TimeLimiter(name = "user-service")
-    @Retry(name = "user-service")
-    private UserProfile fetchUserProfile(String userId) {
-        try {
-            ResponseEntity<UserProfile> response = restTemplate.getForEntity(
-                "http://user-service/users/" + userId, UserProfile.class);
-
-            meterRegistry.counter("api_gateway.service_calls", "service", "user", "status", "success").increment();
-            return response.getBody();
-
-        } catch (Exception e) {
-            meterRegistry.counter("api_gateway.service_calls", "service", "user", "status", "error").increment();
-            throw e;
-        }
-    }
-
-    @CircuitBreaker(name = "order-service", fallbackMethod = "fallbackUserOrders")
-    private List<Order> fetchUserOrders(String userId) {
-        try {
-            ResponseEntity<Order[]> response = restTemplate.getForEntity(
-                "http://order-service/orders?userId=" + userId, Order[].class);
-
-            meterRegistry.counter("api_gateway.service_calls", "service", "order", "status", "success").increment();
-            return Arrays.asList(response.getBody());
-
-        } catch (Exception e) {
-            meterRegistry.counter("api_gateway.service_calls", "service", "order", "status", "error").increment();
-            throw e;
-        }
-    }
-
-    @CircuitBreaker(name = "preference-service", fallbackMethod = "fallbackUserPreferences")
-    private UserPreferences fetchUserPreferences(String userId) {
-        try {
-            ResponseEntity<UserPreferences> response = restTemplate.getForEntity(
-                "http://preference-service/preferences/" + userId, UserPreferences.class);
-
-            meterRegistry.counter("api_gateway.service_calls", "service", "preference", "status", "success").increment();
-            return response.getBody();
-
-        } catch (Exception e) {
-            meterRegistry.counter("api_gateway.service_calls", "service", "preference", "status", "error").increment();
-            throw e;
-        }
-    }
-
-    @CircuitBreaker(name = "recommendation-service", fallbackMethod = "fallbackRecommendations")
-    private List<Recommendation> fetchRecommendations(String userId) {
-        try {
-            ResponseEntity<Recommendation[]> response = restTemplate.getForEntity(
-                "http://recommendation-service/recommendations/" + userId, Recommendation[].class);
-
-            meterRegistry.counter("api_gateway.service_calls", "service", "recommendation", "status", "success").increment();
-            return Arrays.asList(response.getBody());
-
-        } catch (Exception e) {
-            meterRegistry.counter("api_gateway.service_calls", "service", "recommendation", "status", "error").increment();
-            throw e;
-        }
-    }
-
-    @CircuitBreaker(name = "product-service", fallbackMethod = "fallbackProduct")
-    private Product fetchProduct(String productId) {
-        try {
-            ResponseEntity<Product> response = restTemplate.getForEntity(
-                "http://product-service/products/" + productId, Product.class);
-            return response.getBody();
-        } catch (Exception e) {
-            throw e;
-        }
-    }
-
-    private List<Review> fetchProductReviews(String productId) {
-        try {
-            ResponseEntity<Review[]> response = restTemplate.getForEntity(
-                "http://review-service/reviews?productId=" + productId, Review[].class);
-            return Arrays.asList(response.getBody());
-        } catch (Exception e) {
-            return Collections.emptyList(); // Fail gracefully for reviews
-        }
-    }
-
-    private InventoryStatus fetchInventoryStatus(String productId) {
-        try {
-            ResponseEntity<InventoryStatus> response = restTemplate.getForEntity(
-                "http://inventory-service/inventory/" + productId, InventoryStatus.class);
-            return response.getBody();
-        } catch (Exception e) {
-            return new InventoryStatus(productId, 0, false); // Default fallback
-        }
-    }
-
-    private PriceInfo fetchPriceInfo(String productId) {
-        try {
-            ResponseEntity<PriceInfo> response = restTemplate.getForEntity(
-                "http://pricing-service/prices/" + productId, PriceInfo.class);
-            return response.getBody();
-        } catch (Exception e) {
-            return new PriceInfo(productId, BigDecimal.ZERO, null); // Default fallback
-        }
-    }
-
-    // Fallback methods
-    private UserProfile fallbackUserProfile(String userId, Exception e) {
-        log.warn("Fallback for user profile: {}", userId, e);
-        return new UserProfile(userId, "Unknown User", "user@example.com", false);
-    }
-
-    private List<Order> fallbackUserOrders(String userId, Exception e) {
-        log.warn("Fallback for user orders: {}", userId, e);
-        return Collections.emptyList();
-    }
-
-    private UserPreferences fallbackUserPreferences(String userId, Exception e) {
-        log.warn("Fallback for user preferences: {}", userId, e);
-        return new UserPreferences(userId, Collections.emptyMap());
-    }
-
-    private List<Recommendation> fallbackRecommendations(String userId, Exception e) {
-        log.warn("Fallback for recommendations: {}", userId, e);
-        return Collections.emptyList();
-    }
-
-    private Product fallbackProduct(String productId, Exception e) {
-        log.warn("Fallback for product: {}", productId, e);
-        return new Product(productId, "Product Unavailable", "Product temporarily unavailable",
-            BigDecimal.ZERO, false);
+    private <T> CompletableFuture<T> async(Supplier<T> call) {
+        return CompletableFuture.supplyAsync(call, ioExecutor);
     }
 
     // Aggregate response classes
@@ -1231,214 +1018,88 @@ public class ResponseAggregationService {
 
 ### 1. API Gateway Metrics Service
 
+REST API metrics are published per API (dimension `ApiName`, which is the API's **name**, not its ID) and per stage (`ApiName` plus `Stage`). A query without dimensions returns nothing. There is no throttle metric: throttled requests get a 429 and are counted in `4XXError`, so use access logs to tell them apart.
+
 ```java
 @Service
 @Slf4j
 public class ApiGatewayMetricsService {
 
     private final CloudWatchClient cloudWatchClient;
-    private final MeterRegistry meterRegistry;
+    private final String apiName;
+    private final String stage;
 
-    public ApiGatewayMetricsService(MeterRegistry meterRegistry) {
-        this.meterRegistry = meterRegistry;
-        this.cloudWatchClient = CloudWatchClient.builder().build();
-    }
+    // Latest values. Each gauge is registered once and reads from this map
+    private final Map<String, Double> latest = new ConcurrentHashMap<>();
 
-    @Scheduled(fixedRate = 60000) // Every minute
-    public void collectApiGatewayMetrics() {
-        try {
-            // Get API Gateway metrics from CloudWatch
-            collectLatencyMetrics();
-            collectErrorMetrics();
-            collectThrottleMetrics();
-            collectCacheMetrics();
+    public ApiGatewayMetricsService(MeterRegistry meterRegistry,
+                                    CloudWatchClient cloudWatchClient,
+                                    @Value("${aws.apigateway.api-name}") String apiName,
+                                    @Value("${aws.apigateway.stage}") String stage) {
+        this.cloudWatchClient = cloudWatchClient;
+        this.apiName = apiName;
+        this.stage = stage;
 
-        } catch (Exception e) {
-            log.error("Failed to collect API Gateway metrics", e);
+        for (String metric : List.of("Count", "Latency", "IntegrationLatency",
+                                     "4XXError", "5XXError", "CacheHitCount", "CacheMissCount")) {
+            latest.put(metric, 0.0);
+            Gauge.builder("api_gateway." + metric.toLowerCase(), latest, values -> values.get(metric))
+                .tag("api", apiName)
+                .tag("stage", stage)
+                .register(meterRegistry);
         }
     }
 
-    private void collectLatencyMetrics() {
-        GetMetricStatisticsRequest request = GetMetricStatisticsRequest.builder()
-            .namespace("AWS/ApiGateway")
-            .metricName("Latency")
-            .startTime(Instant.now().minus(Duration.ofMinutes(5)))
-            .endTime(Instant.now())
-            .period(300) // 5 minutes
-            .statistics(Statistic.AVERAGE, Statistic.MAXIMUM)
-            .build();
-
-        GetMetricStatisticsResponse response = cloudWatchClient.getMetricStatistics(request);
-
-        response.datapoints().forEach(datapoint -> {
-            if (datapoint.average() != null) {
-                Gauge.builder("api_gateway.latency.average")
-                    .description("API Gateway average latency")
-                    .register(meterRegistry, () -> datapoint.average());
-            }
-
-            if (datapoint.maximum() != null) {
-                Gauge.builder("api_gateway.latency.max")
-                    .description("API Gateway maximum latency")
-                    .register(meterRegistry, () -> datapoint.maximum());
+    @Scheduled(fixedRate = 300000) // Every 5 minutes, the same as the CloudWatch period
+    public void collectApiGatewayMetrics() {
+        latest.replaceAll((metric, previous) -> {
+            try {
+                return fetch(metric);
+            } catch (Exception e) {
+                log.error("Failed to collect API Gateway metric {}", metric, e);
+                return previous;
             }
         });
     }
 
-    private void collectErrorMetrics() {
-        // 4XX Errors
-        GetMetricStatisticsRequest request4xx = GetMetricStatisticsRequest.builder()
-            .namespace("AWS/ApiGateway")
-            .metricName("4XXError")
-            .startTime(Instant.now().minus(Duration.ofMinutes(5)))
-            .endTime(Instant.now())
-            .period(300)
-            .statistics(Statistic.SUM)
-            .build();
+    private double fetch(String metric) {
+        // Latency metrics are averaged; the others are summed over the period
+        Statistic statistic = metric.endsWith("Latency") ? Statistic.AVERAGE : Statistic.SUM;
 
-        GetMetricStatisticsResponse response4xx = cloudWatchClient.getMetricStatistics(request4xx);
-        response4xx.datapoints().forEach(datapoint -> {
-            if (datapoint.sum() != null) {
-                meterRegistry.counter("api_gateway.errors.4xx").increment(datapoint.sum());
-            }
-        });
-
-        // 5XX Errors
-        GetMetricStatisticsRequest request5xx = GetMetricStatisticsRequest.builder()
-            .namespace("AWS/ApiGateway")
-            .metricName("5XXError")
-            .startTime(Instant.now().minus(Duration.ofMinutes(5)))
-            .endTime(Instant.now())
-            .period(300)
-            .statistics(Statistic.SUM)
-            .build();
-
-        GetMetricStatisticsResponse response5xx = cloudWatchClient.getMetricStatistics(request5xx);
-        response5xx.datapoints().forEach(datapoint -> {
-            if (datapoint.sum() != null) {
-                meterRegistry.counter("api_gateway.errors.5xx").increment(datapoint.sum());
-            }
-        });
-    }
-
-    private void collectThrottleMetrics() {
-        GetMetricStatisticsRequest request = GetMetricStatisticsRequest.builder()
-            .namespace("AWS/ApiGateway")
-            .metricName("Throttles")
-            .startTime(Instant.now().minus(Duration.ofMinutes(5)))
-            .endTime(Instant.now())
-            .period(300)
-            .statistics(Statistic.SUM)
-            .build();
-
-        GetMetricStatisticsResponse response = cloudWatchClient.getMetricStatistics(request);
-        response.datapoints().forEach(datapoint -> {
-            if (datapoint.sum() != null) {
-                meterRegistry.counter("api_gateway.throttles").increment(datapoint.sum());
-            }
-        });
-    }
-
-    private void collectCacheMetrics() {
-        // Cache Hit Count
-        GetMetricStatisticsRequest hitRequest = GetMetricStatisticsRequest.builder()
-            .namespace("AWS/ApiGateway")
-            .metricName("CacheHitCount")
-            .startTime(Instant.now().minus(Duration.ofMinutes(5)))
-            .endTime(Instant.now())
-            .period(300)
-            .statistics(Statistic.SUM)
-            .build();
-
-        GetMetricStatisticsResponse hitResponse = cloudWatchClient.getMetricStatistics(hitRequest);
-        hitResponse.datapoints().forEach(datapoint -> {
-            if (datapoint.sum() != null) {
-                meterRegistry.counter("api_gateway.cache.hits").increment(datapoint.sum());
-            }
-        });
-
-        // Cache Miss Count
-        GetMetricStatisticsRequest missRequest = GetMetricStatisticsRequest.builder()
-            .namespace("AWS/ApiGateway")
-            .metricName("CacheMissCount")
-            .startTime(Instant.now().minus(Duration.ofMinutes(5)))
-            .endTime(Instant.now())
-            .period(300)
-            .statistics(Statistic.SUM)
-            .build();
-
-        GetMetricStatisticsResponse missResponse = cloudWatchClient.getMetricStatistics(missRequest);
-        missResponse.datapoints().forEach(datapoint -> {
-            if (datapoint.sum() != null) {
-                meterRegistry.counter("api_gateway.cache.misses").increment(datapoint.sum());
-            }
-        });
+        return cloudWatchClient.getMetricStatistics(GetMetricStatisticsRequest.builder()
+                .namespace("AWS/ApiGateway")
+                .metricName(metric)
+                .dimensions(
+                    Dimension.builder().name("ApiName").value(apiName).build(),
+                    Dimension.builder().name("Stage").value(stage).build())
+                .startTime(Instant.now().minus(Duration.ofMinutes(10)))
+                .endTime(Instant.now())
+                .period(300) // 5 minutes
+                .statistics(statistic)
+                .build())
+            .datapoints().stream()
+            .max(Comparator.comparing(Datapoint::timestamp))
+            .map(dp -> statistic == Statistic.SUM ? dp.sum() : dp.average())
+            .orElse(0.0);
     }
 
     public ApiGatewayHealthSummary getHealthSummary() {
-        try {
-            double avgLatency = getAverageLatency();
-            long errorRate4xx = getErrorRate4xx();
-            long errorRate5xx = getErrorRate5xx();
-            double cacheHitRatio = getCacheHitRatio();
-            long throttleCount = getThrottleCount();
+        double requests = latest.get("Count");
+        double errors5xx = latest.get("5XXError");
+        double hits = latest.get("CacheHitCount");
+        double lookups = hits + latest.get("CacheMissCount");
 
-            return new ApiGatewayHealthSummary(
-                avgLatency < 1000, // Healthy if under 1 second
-                avgLatency,
-                errorRate4xx,
-                errorRate5xx,
-                cacheHitRatio,
-                throttleCount,
-                Instant.now()
-            );
+        // Illustrative thresholds: set them from your own SLO
+        boolean healthy = latest.get("Latency") < 1000 && (requests == 0 || errors5xx / requests < 0.01);
 
-        } catch (Exception e) {
-            log.error("Failed to get health summary", e);
-            return new ApiGatewayHealthSummary(false, 0, 0, 0, 0, 0, Instant.now());
-        }
-    }
-
-    private double getAverageLatency() {
-        return meterRegistry.find("api_gateway.latency.average")
-            .gauge()
-            .map(Gauge::value)
-            .orElse(0.0);
-    }
-
-    private long getErrorRate4xx() {
-        return (long) meterRegistry.find("api_gateway.errors.4xx")
-            .counter()
-            .map(Counter::count)
-            .orElse(0.0);
-    }
-
-    private long getErrorRate5xx() {
-        return (long) meterRegistry.find("api_gateway.errors.5xx")
-            .counter()
-            .map(Counter::count)
-            .orElse(0.0);
-    }
-
-    private double getCacheHitRatio() {
-        double hits = meterRegistry.find("api_gateway.cache.hits")
-            .counter()
-            .map(Counter::count)
-            .orElse(0.0);
-
-        double misses = meterRegistry.find("api_gateway.cache.misses")
-            .counter()
-            .map(Counter::count)
-            .orElse(0.0);
-
-        return hits + misses > 0 ? hits / (hits + misses) : 0.0;
-    }
-
-    private long getThrottleCount() {
-        return (long) meterRegistry.find("api_gateway.throttles")
-            .counter()
-            .map(Counter::count)
-            .orElse(0.0);
+        return new ApiGatewayHealthSummary(
+            healthy,
+            latest.get("Latency"),
+            latest.get("4XXError").longValue(),
+            (long) errors5xx,
+            lookups > 0 ? hits / lookups : 0.0,
+            Instant.now()
+        );
     }
 
     public static class ApiGatewayHealthSummary {
@@ -1447,18 +1108,15 @@ public class ApiGatewayMetricsService {
         private final long error4xxCount;
         private final long error5xxCount;
         private final double cacheHitRatio;
-        private final long throttleCount;
         private final Instant timestamp;
 
         public ApiGatewayHealthSummary(boolean healthy, double averageLatency, long error4xxCount,
-                                     long error5xxCount, double cacheHitRatio, long throttleCount,
-                                     Instant timestamp) {
+                                     long error5xxCount, double cacheHitRatio, Instant timestamp) {
             this.healthy = healthy;
             this.averageLatency = averageLatency;
             this.error4xxCount = error4xxCount;
             this.error5xxCount = error5xxCount;
             this.cacheHitRatio = cacheHitRatio;
-            this.throttleCount = throttleCount;
             this.timestamp = timestamp;
         }
 
@@ -1468,14 +1126,13 @@ public class ApiGatewayMetricsService {
         public long getError4xxCount() { return error4xxCount; }
         public long getError5xxCount() { return error5xxCount; }
         public double getCacheHitRatio() { return cacheHitRatio; }
-        public long getThrottleCount() { return throttleCount; }
         public Instant getTimestamp() { return timestamp; }
 
         @Override
         public String toString() {
             return String.format(
-                "ApiGatewayHealth{healthy=%s, latency=%.2fms, 4xx=%d, 5xx=%d, cache=%.2f%%, throttles=%d}",
-                healthy, averageLatency, error4xxCount, error5xxCount, cacheHitRatio * 100, throttleCount
+                "ApiGatewayHealth{healthy=%s, latency=%.2fms, 4xx=%d, 5xx=%d, cache=%.2f%%}",
+                healthy, averageLatency, error4xxCount, error5xxCount, cacheHitRatio * 100
             );
         }
     }
@@ -1486,148 +1143,93 @@ public class ApiGatewayMetricsService {
 
 ### 1. API Security Configuration
 
-```yaml
-# application.yml - API Gateway Security Configuration
-aws:
-  apigateway:
-    security:
-      # API Keys
-      api-keys:
-        enabled: true
-        required-for-anonymous: true
+These controls are settings on the API itself. Nothing in the Spring application's `application.yml` turns them on.
 
-      # Request validation
-      request-validation:
-        enabled: true
-        validate-request-body: true
-        validate-request-parameters: true
-
-      # Rate limiting
-      rate-limiting:
-        requests-per-second: 100
-        burst-capacity: 200
-
-      # CORS
-      cors:
-        enabled: true
-        allowed-origins:
-          - "https://yourdomain.com"
-          - "https://app.yourdomain.com"
-        allowed-methods:
-          - GET
-          - POST
-          - PUT
-          - DELETE
-        allowed-headers:
-          - "Content-Type"
-          - "Authorization"
-          - "X-API-Key"
-        max-age: 3600
-
-      # SSL/TLS
-      ssl:
-        certificate-arn: "arn:aws:acm:region:account:certificate/certificate-id"
-        minimum-tls-version: "TLS_1_2"
-
-      # WAF Integration
-      waf:
-        enabled: true
-        web-acl-arn: "arn:aws:wafv2:region:account:regional/webacl/name/id"
-
-# Monitoring
-management:
-  endpoints:
-    web:
-      exposure:
-        include: health,metrics,info,apigateway
-  endpoint:
-    health:
-      show-details: always
-```
+| Control | Where it is set |
+|---|---|
+| Authentication | `authorizationType` on each method: `AWS_IAM`, `COGNITO_USER_POOLS` or `CUSTOM` (Lambda authorizer) |
+| API keys and quotas | `apiKeyRequired` on the method, plus a usage plan with the key attached |
+| Throttling for everyone | Stage method settings `throttling/rateLimit` and `throttling/burstLimit` |
+| Request validation | `CreateRequestValidator`, referenced by the method together with a JSON Schema model |
+| CORS | An `OPTIONS` method (`MOCK` integration) for the preflight; with proxy integrations, the backend adds the headers to its own responses. List exact origins, not `*` |
+| Minimum TLS 1.2 | `securityPolicy: TLS_1_2` on a custom domain name with an ACM certificate |
+| WAF | Associate a regional web ACL with the stage ARN |
+| Private backends | VPC Link, and backend security groups that only admit the load balancer |
 
 ### 2. Security Interceptor
 
+Prefer the gateway controls above. An interceptor in the backend is a second layer, and the place for rules that need application data. The interceptor only runs after a `WebMvcConfigurer` registers it.
+
 ```java
+@Configuration
+public class WebConfig implements WebMvcConfigurer {
+
+    private final ApiGatewaySecurityInterceptor securityInterceptor;
+
+    public WebConfig(ApiGatewaySecurityInterceptor securityInterceptor) {
+        this.securityInterceptor = securityInterceptor;
+    }
+
+    @Override
+    public void addInterceptors(InterceptorRegistry registry) {
+        registry.addInterceptor(securityInterceptor).excludePathPatterns("/actuator/health");
+    }
+}
+
 @Component
-@Order(1)
+@Slf4j
 public class ApiGatewaySecurityInterceptor implements HandlerInterceptor {
 
     private final ApiKeyValidator apiKeyValidator;
     private final RateLimitService rateLimitService;
     private final MeterRegistry meterRegistry;
+    private final ObjectMapper objectMapper;
 
     public ApiGatewaySecurityInterceptor(ApiKeyValidator apiKeyValidator,
                                        RateLimitService rateLimitService,
-                                       MeterRegistry meterRegistry) {
+                                       MeterRegistry meterRegistry,
+                                       ObjectMapper objectMapper) {
         this.apiKeyValidator = apiKeyValidator;
         this.rateLimitService = rateLimitService;
         this.meterRegistry = meterRegistry;
+        this.objectMapper = objectMapper;
     }
 
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) throws Exception {
-        String requestId = generateRequestId();
+        String requestId = UUID.randomUUID().toString();
         request.setAttribute("requestId", requestId);
 
-        try {
-            // 1. API Key validation
-            if (!validateApiKey(request)) {
-                meterRegistry.counter("api_gateway.security.api_key_invalid").increment();
-                sendSecurityError(response, HttpStatus.UNAUTHORIZED, "Invalid API Key", requestId);
-                return false;
-            }
-
-            // 2. Rate limiting
-            if (!checkRateLimit(request)) {
-                meterRegistry.counter("api_gateway.security.rate_limited").increment();
-                sendSecurityError(response, HttpStatus.TOO_MANY_REQUESTS, "Rate limit exceeded", requestId);
-                return false;
-            }
-
-            // 3. Request size validation
-            if (!validateRequestSize(request)) {
-                meterRegistry.counter("api_gateway.security.request_too_large").increment();
-                sendSecurityError(response, HttpStatus.PAYLOAD_TOO_LARGE, "Request too large", requestId);
-                return false;
-            }
-
-            // 4. Content type validation
-            if (!validateContentType(request)) {
-                meterRegistry.counter("api_gateway.security.invalid_content_type").increment();
-                sendSecurityError(response, HttpStatus.UNSUPPORTED_MEDIA_TYPE, "Invalid content type", requestId);
-                return false;
-            }
-
-            meterRegistry.counter("api_gateway.security.passed").increment();
-            return true;
-
-        } catch (Exception e) {
-            log.error("Security validation error for request: {}", requestId, e);
-            meterRegistry.counter("api_gateway.security.error").increment();
-            sendSecurityError(response, HttpStatus.INTERNAL_SERVER_ERROR, "Security validation failed", requestId);
-            return false;
-        }
-    }
-
-    private boolean validateApiKey(HttpServletRequest request) {
-        String apiKey = request.getHeader("X-API-Key");
-        if (apiKey == null) {
-            apiKey = request.getParameter("api_key");
+        // 1. API key. Header only: a key in the query string ends up in access logs
+        Optional<ApiKeyValidator.ApiKeyInfo> client = apiKeyValidator.find(request.getHeader("X-API-Key"));
+        if (client.isEmpty()) {
+            return reject(response, HttpStatus.UNAUTHORIZED, "Invalid API Key", "api_key_invalid", requestId);
         }
 
-        return apiKeyValidator.isValidApiKey(apiKey);
-    }
+        // 2. Rate limiting, per client and by the client's plan
+        if (!rateLimitService.isAllowed(client.get().clientId(), client.get().plan())) {
+            return reject(response, HttpStatus.TOO_MANY_REQUESTS, "Rate limit exceeded", "rate_limited", requestId);
+        }
 
-    private boolean checkRateLimit(HttpServletRequest request) {
-        String clientId = extractClientId(request);
-        String endpoint = request.getRequestURI();
+        // 3. Request size validation
+        if (!validateRequestSize(request)) {
+            return reject(response, HttpStatus.PAYLOAD_TOO_LARGE, "Request too large", "request_too_large", requestId);
+        }
 
-        return rateLimitService.isAllowed(clientId, endpoint);
+        // 4. Content type validation
+        if (!validateContentType(request)) {
+            return reject(response, HttpStatus.UNSUPPORTED_MEDIA_TYPE, "Invalid content type",
+                "invalid_content_type", requestId);
+        }
+
+        meterRegistry.counter("api_gateway.security.passed").increment();
+        return true;
     }
 
     private boolean validateRequestSize(HttpServletRequest request) {
-        long maxSize = 10 * 1024 * 1024; // 10MB
-        return request.getContentLength() <= maxSize;
+        long maxSize = 10 * 1024 * 1024; // 10MB, the API Gateway payload limit
+        // -1 (chunked, length unknown) passes here; the gateway enforces the limit for those
+        return request.getContentLengthLong() <= maxSize;
     }
 
     private boolean validateContentType(HttpServletRequest request) {
@@ -1640,149 +1242,70 @@ public class ApiGatewaySecurityInterceptor implements HandlerInterceptor {
         return true;
     }
 
-    private String extractClientId(HttpServletRequest request) {
-        // Try API key first
-        String apiKey = request.getHeader("X-API-Key");
-        if (apiKey != null) {
-            return apiKeyValidator.getClientIdForApiKey(apiKey);
-        }
-
-        // Fall back to IP address
-        return getClientIpAddress(request);
-    }
-
-    private String getClientIpAddress(HttpServletRequest request) {
-        String[] headerNames = {"X-Forwarded-For", "X-Real-IP", "Proxy-Client-IP", "WL-Proxy-Client-IP"};
-
-        for (String headerName : headerNames) {
-            String ip = request.getHeader(headerName);
-            if (ip != null && !ip.isEmpty() && !"unknown".equalsIgnoreCase(ip)) {
-                return ip.split(",")[0].trim();
-            }
-        }
-
-        return request.getRemoteAddr();
-    }
-
-    private void sendSecurityError(HttpServletResponse response, HttpStatus status,
-                                 String message, String requestId) throws IOException {
+    private boolean reject(HttpServletResponse response, HttpStatus status, String message,
+                           String reason, String requestId) throws IOException {
+        meterRegistry.counter("api_gateway.security.rejected", "reason", reason).increment();
         response.setStatus(status.value());
         response.setContentType("application/json");
-
-        ObjectMapper mapper = new ObjectMapper();
-        Map<String, Object> error = Map.of(
+        response.getWriter().write(objectMapper.writeValueAsString(Map.of(
             "error", status.getReasonPhrase(),
             "message", message,
             "requestId", requestId,
             "timestamp", Instant.now().toString()
-        );
-
-        response.getWriter().write(mapper.writeValueAsString(error));
-    }
-
-    private String generateRequestId() {
-        return "req_" + System.currentTimeMillis() + "_" + UUID.randomUUID().toString().substring(0, 8);
+        )));
+        return false;
     }
 }
 
 @Service
 public class ApiKeyValidator {
 
-    private final Map<String, ApiKeyInfo> validApiKeys = new ConcurrentHashMap<>();
+    public record ApiKeyInfo(String clientId, String plan) {}
 
-    @PostConstruct
-    public void initializeApiKeys() {
-        // In production, load from database
-        validApiKeys.put("ak_12345", new ApiKeyInfo("ak_12345", "client_1", "Basic Plan", true));
-        validApiKeys.put("ak_67890", new ApiKeyInfo("ak_67890", "client_2", "Premium Plan", true));
-    }
+    // Demo data. In production, look up a hash of the key in a database; never put keys in code
+    private final Map<String, ApiKeyInfo> validApiKeys = Map.of(
+        "ak_12345", new ApiKeyInfo("client_1", "basic"),
+        "ak_67890", new ApiKeyInfo("client_2", "premium"));
 
-    public boolean isValidApiKey(String apiKey) {
-        if (apiKey == null) return false;
-
-        ApiKeyInfo keyInfo = validApiKeys.get(apiKey);
-        return keyInfo != null && keyInfo.isActive();
-    }
-
-    public String getClientIdForApiKey(String apiKey) {
-        ApiKeyInfo keyInfo = validApiKeys.get(apiKey);
-        return keyInfo != null ? keyInfo.getClientId() : "unknown";
-    }
-
-    private static class ApiKeyInfo {
-        private final String apiKey;
-        private final String clientId;
-        private final String plan;
-        private final boolean active;
-
-        public ApiKeyInfo(String apiKey, String clientId, String plan, boolean active) {
-            this.apiKey = apiKey;
-            this.clientId = clientId;
-            this.plan = plan;
-            this.active = active;
-        }
-
-        public String getApiKey() { return apiKey; }
-        public String getClientId() { return clientId; }
-        public String getPlan() { return plan; }
-        public boolean isActive() { return active; }
+    public Optional<ApiKeyInfo> find(String apiKey) {
+        return apiKey == null ? Optional.empty() : Optional.ofNullable(validApiKeys.get(apiKey));
     }
 }
 
 @Service
+@Slf4j
 public class RateLimitService {
 
-    private final RedisTemplate<String, String> redisTemplate;
-    private final Map<String, RateLimitConfig> rateLimits;
+    private static final Duration WINDOW = Duration.ofMinutes(1);
+    private static final Map<String, Integer> LIMITS = Map.of("basic", 100, "premium", 1000);
 
-    public RateLimitService(RedisTemplate<String, String> redisTemplate) {
+    // Count and set the expiry in one atomic step. The expiry is set only on the first request,
+    // so a busy client cannot keep pushing the end of its own window back
+    private static final RedisScript<Long> COUNT_REQUEST = RedisScript.of("""
+        local count = redis.call('INCR', KEYS[1])
+        if count == 1 then
+          redis.call('PEXPIRE', KEYS[1], ARGV[1])
+        end
+        return count
+        """, Long.class);
+
+    private final StringRedisTemplate redisTemplate;
+
+    public RateLimitService(StringRedisTemplate redisTemplate) {
         this.redisTemplate = redisTemplate;
-        this.rateLimits = initializeRateLimits();
     }
 
-    private Map<String, RateLimitConfig> initializeRateLimits() {
-        Map<String, RateLimitConfig> limits = new HashMap<>();
-        limits.put("default", new RateLimitConfig(100, Duration.ofMinutes(1)));
-        limits.put("premium", new RateLimitConfig(1000, Duration.ofMinutes(1)));
-        return limits;
-    }
-
-    public boolean isAllowed(String clientId, String endpoint) {
-        RateLimitConfig config = rateLimits.getOrDefault("default", rateLimits.get("default"));
-        String key = "rate_limit:" + clientId + ":" + endpoint;
-
+    public boolean isAllowed(String clientId, String plan) {
         try {
-            String currentCount = redisTemplate.opsForValue().get(key);
-            int count = currentCount != null ? Integer.parseInt(currentCount) : 0;
-
-            if (count >= config.getLimit()) {
-                return false;
-            }
-
-            // Increment counter
-            redisTemplate.opsForValue().increment(key);
-            redisTemplate.expire(key, config.getWindow());
-
-            return true;
+            Long count = redisTemplate.execute(COUNT_REQUEST,
+                List.of("rate_limit:" + clientId), String.valueOf(WINDOW.toMillis()));
+            return count != null && count <= LIMITS.getOrDefault(plan, LIMITS.get("basic"));
 
         } catch (Exception e) {
-            // If Redis fails, allow the request (fail open)
+            // If Redis fails, allow the request (fail open); the gateway's throttle still applies
             log.warn("Rate limiting failed for {}: {}", clientId, e.getMessage());
             return true;
         }
-    }
-
-    private static class RateLimitConfig {
-        private final int limit;
-        private final Duration window;
-
-        public RateLimitConfig(int limit, Duration window) {
-            this.limit = limit;
-            this.window = window;
-        }
-
-        public int getLimit() { return limit; }
-        public Duration getWindow() { return window; }
     }
 }
 ```

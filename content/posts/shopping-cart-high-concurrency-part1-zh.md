@@ -3,15 +3,17 @@ title: "購物車系統的高並發改造（一）：Virtual Threads、HikariCP 
 date: 2026-05-24T09:00:00+08:00
 draft: false
 weight: 1
-description: "深入剖析一個真實 Spring Boot 購物車系統如何從「默認設定」升級到能承受 C10K 的生產級高並發架構：JDK 21 Virtual Threads、HikariCP 連線池調校、Redis 分層快取設計，以及升級到 Spring Boot 3.2 過程中的關鍵踩坑。"
+description: "深入剖析一個真實 Spring Boot 購物車系統如何從「默認設定」一步步拆掉高並發瓶頸：JDK 21 Virtual Threads、HikariCP 連線池調校、Redis 分層快取設計，以及升級到 Spring Boot 3.2 過程中的關鍵踩坑。"
 categories: ["all", "engineering", "architecture"]
-tags: ["Spring Boot", "Java", "High Concurrency", "Redis", "HikariCP", "Virtual Threads", "Backend", "繁體中文"]
+tags: ["Spring Boot", "Java", "High Concurrency", "Redis", "Backend"]
 authors: ["yen"]
 readTime: "17 min"
 series: ["shopping-cart-high-concurrency"]
 ---
 
 ## 前言
+
+> 本文環境：Spring Boot 3.2.5 / JDK 21（Virtual Threads 需 JDK 21，且要自己打開設定，詳見方案一的說明）。
 
 電商系統有一個非常典型的流量特徵：平時風平浪靜，一到促銷活動瞬間湧入幾千上萬個並發請求。
 
@@ -38,7 +40,7 @@ Spring Boot API (port 9999)
     ├── OrderController     → OrderService → MySQL (orders/order_items)
     │                                      → Stripe API (付款)
     ├── UserController      → UserService → MySQL (users)
-    └── AuthController      → AuthenticationService → MySQL (auth_tokens)
+    └── AuthController      → AuthenticationService → MySQL (tokens)
 ```
 
 技術棧：Spring Boot 3.2.5 / JPA + Hibernate / MySQL / Redis / Stripe
@@ -66,7 +68,7 @@ Spring Boot 預設的 Tomcat 有 200 個執行緒（`server.tomcat.threads.max=2
 1000 個並發請求到達
 → 200 個執行緒立刻被佔滿
 → 800 個請求在佇列中等待
-→ 等待超過 timeout → 返回 503
+→ 等待超過客戶端或負載平衡器的 timeout → 請求失敗
 ```
 
 ### 瓶頸二：資料庫連線池耗盡
@@ -77,7 +79,7 @@ HikariCP 預設的 `maximum-pool-size = 10`。
 200 個執行緒 → 同時需要資料庫連線
 → 只有 10 個連線可用
 → 190 個執行緒等待連線（connection timeout 預設 30 秒）
-→ 全部逾時，大量請求失敗
+→ 查詢越慢，排隊越久；排不到的請求以逾時失敗
 ```
 
 ### 瓶頸三：重複的高頻資料庫查詢
@@ -85,8 +87,8 @@ HikariCP 預設的 `maximum-pool-size = 10`。
 `AuthenticationService.getUser(token)` 在**每一個** API 請求都會被呼叫，直接打 MySQL：
 
 ```sql
-SELECT * FROM auth_tokens WHERE token = ?
--- 再 JOIN user 表
+SELECT * FROM tokens WHERE token = ?
+-- 再依 user_id 載入使用者
 SELECT * FROM users WHERE id = ?
 ```
 
@@ -121,11 +123,13 @@ Spring Boot 3.2+ 整合了 JDK 21 Virtual Threads，只需一行設定：
 ```properties
 # application.properties
 # Approach 1 — Virtual Threads (JDK 21 + Spring Boot 3.2)
-# REQUIRES Java 21. Each HTTP request gets a lightweight virtual thread.
+# REQUIRES a Java 21+ runtime. Each HTTP request gets a lightweight virtual thread.
 spring.threads.virtual.enabled=true
 ```
 
 Spring Boot 會自動把 Tomcat 的執行緒池換成 Virtual Thread executor，**每個請求都跑在自己的虛擬執行緒上**，不再受 Tomcat 執行緒數限制。
+
+這個設定**只在 JDK 21 以上的執行環境有效**，在 JDK 17 上不會報錯，只是沒有作用，Tomcat 仍然是 200 條平台執行緒。專案 repo 目前的狀態是：後端的 Dockerfile 已使用 JDK 21 映像，但 `application.properties` 裡的這一行仍是註解，部署時要自己打開。
 
 ### 為什麼購物車系統特別適合 Virtual Threads？
 
@@ -149,7 +153,7 @@ Virtual Thread 在所有這些 I/O 等待點都能把平台執行緒讓出，效
 
 ### 注意事項
 
-Virtual Threads 不適合 CPU 密集型任務（例如圖片處理、加密運算），這些工作用傳統的固定執行緒池更合適。此外要注意 pinning：在 JDK 21 中，Virtual Thread 若在 `synchronized` 區塊內執行阻塞 I/O，會被「釘」在載體執行緒（carrier thread）上無法卸載，等於退化成平台執行緒。舊版 MySQL connector（`mysql-connector-java`）內部大量使用 `synchronized`，因此要升級到已改用 `ReentrantLock` 的新版 `mysql-connector-j`。JDK 24 的 JEP 491 已解決 `synchronized` 造成的 pinning，升級到 JDK 24 以上後，`synchronized` 造成的 pinning 就不再是問題。
+Virtual Threads 不適合 CPU 密集型任務（例如圖片處理、加密運算），這些工作用傳統的固定執行緒池更合適。此外要注意 pinning：在 JDK 21 中，Virtual Thread 若在 `synchronized` 區塊內執行阻塞 I/O，會被「釘」在載體執行緒（carrier thread）上無法卸載，等於退化成平台執行緒。MySQL Connector/J 在 8.x 內部大量使用 `synchronized`，9.0.0 起才改用 `ReentrantLock`。Spring Boot 3.2.5 預設帶的是 8.3.0，所以在 JDK 21 上要另外在 `pom.xml` 覆寫 `<mysql.version>`（例如 `9.1.0`），否則每次等待資料庫都會釘住載體執行緒。JDK 24 的 JEP 491 已解決 `synchronized` 造成的 pinning，升級到 JDK 24 以上後，`synchronized` 造成的 pinning 就不再是問題。
 
 ---
 
@@ -195,10 +199,12 @@ MySQL 有一個硬限制：`max_connections`，預設是 151。超過這個數�
 最佳 pool size ≈ 核心數 × 2 + 有效的磁碟並行數
 ```
 
-對一台 8 核的應用伺服器，理論最佳值大約是 17-20。我們設定 50 是因為：
-- 考慮到多個應用實例共用 MySQL（`50 × n_instances < 151`）
+這裡的核心數是**資料庫伺服器**的核心數，不是應用伺服器的。以 8 核的資料庫來說，起點大約是 17-20 條，而且是所有應用實例加起來的總數。我們設定 50，比這個起點高，考量是：
+- 考慮到多個應用實例共用 MySQL（`50 × n_instances < 151`，也就是預設的 `max_connections` 下最多 3 個實例，3 × 50 = 150）。第二篇水平擴展時，每個實例降為 20 條，並把 MySQL 的 `max_connections` 調到 200
 - 購物車的查詢通常很短，連線快速釋放
-- 保留一定緩衝給 DBA 工具和監控系統使用
+- 連線數只是上限，不是目標：壓測時若調小 pool 後吞吐量沒有下降，就應該調小
+
+另外，上限不要用滿，要留幾條連線給 DBA 工具和監控系統。
 
 ### 搭配 Virtual Threads 的效果
 
@@ -234,6 +240,7 @@ HikariCP 的作用：確保有足夠的 DB 連線可用
 
 ```java
 @Configuration
+@EnableCaching  // 沒有這一行，@Cacheable 與 @CacheEvict 都不會生效
 public class RedisConfig {
 
     public static final String CACHE_TOKENS     = "tokens";
@@ -300,12 +307,28 @@ public User getUser(String token) {
     return null;
 }
 
-// 用戶重新登入時呼叫，必須讓舊 token 的快取失效
-@CacheEvict(value = RedisConfig.CACHE_TOKENS, key = "#authenticationToken.token")
-public void saveConfirmationToken(AuthenticationToken authenticationToken) {
-    repository.save(authenticationToken);
+// 更換 token（登出、改密碼、懷疑外洩時）：失效的必須是「舊」token
+@Transactional
+public AuthenticationToken rotateToken(User user) {
+    AuthenticationToken authToken = repository.findTokenByUser(user);
+    String oldToken = authToken.getToken();
+    authToken.setToken(UUID.randomUUID().toString());
+
+    // commit 之後才 evict。太早清掉的話，並發的請求會從 DB 讀到還沒更新的
+    // 舊 token，又把它放回快取
+    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+        @Override
+        public void afterCommit() {
+            cacheManager.getCache(RedisConfig.CACHE_TOKENS).evict(oldToken);
+        }
+    });
+    return authToken;
 }
 ```
+
+這裡不能只在儲存 token 的方法上標 `@CacheEvict(key = "#authenticationToken.token")`：那個 key 是**新** token，從來沒有被快取過，evict 是空操作，舊 token 會在 Redis 裡繼續有效，最長到 TTL 的 15 分鐘。PR #227 目前就是這個寫法；因為它登入時沿用同一個 token、沒有更換流程，問題還不會浮現，一旦加上登出或換 token 就會。
+
+即使 evict 正確，快取的是整個 `User` 物件這件事仍有代價：停用帳號或調整角色後，最長要 15 分鐘才會對帶著舊快取的請求生效。這類操作也要一併 evict。
 
 快取後的流程：
 
@@ -313,13 +336,12 @@ public void saveConfirmationToken(AuthenticationToken authenticationToken) {
 1000 個並發請求（帶同一個 token）
 
 沒有快取：
-  → 1000 次 DB 查詢（tokens 表 + users 表 JOIN）
-  → MySQL 承受 2000 次查詢
+  → 每次都查 tokens 表與 users 表
+  → MySQL 承受約 2000 次查詢
 
 有 Redis 快取：
-  → 第 1 次：查 DB，存入 Redis
-  → 第 2-1000 次：直接讀 Redis（微秒級）
-  → MySQL：只有 1 次查詢
+  → 快取已存在：全部讀 Redis，MySQL 0 次查詢
+  → 快取剛過期：第一筆寫回之前到達的請求都會各自查一次 DB，之後才全部命中
 ```
 
 **ProductService — 商品列表快取（含 Cache Evict 聯動）：**
@@ -356,9 +378,9 @@ public void updateProduct(Integer productID, ProductDto productDto, Category cat
 
 ```java
 // ❌ 舊的不安全設定
-mapper.enableDefaultTyping(LaissezFaireSubTypeValidator.instance, ...);
+mapper.activateDefaultTyping(LaissezFaireSubTypeValidator.instance, ...);
 // LaissezFaireSubTypeValidator 接受任意 Java 類型反序列化
-// 攻擊者可以在 Redis value 中注入惡意的 gadget chain，觸發 RCE
+// 能寫入 Redis 的攻擊者可以在 value 中放入惡意的 gadget chain，觸發 RCE
 ```
 
 修復後的設定，使用白名單限制可反序列化的型別：
@@ -453,7 +475,7 @@ Spring Boot 3 預設不再包含 Bean Validation，需要在 `pom.xml` 明確加
 
 ## 快取整合測試策略
 
-快取邏輯很容易寫錯（例如 evict 沒有正確觸發），但不需要真的跑 Redis 才能測試。我們用 `ConcurrentMapCacheManager` 替代：
+快取邏輯很容易寫錯（例如 evict 沒有正確觸發），但不需要真的跑 Redis 才能測試。我們用 `ConcurrentMapCacheManager` 替代（`product1`、`productDto` 等測試資料省略）：
 
 ```java
 @SpringJUnitConfig(ProductServiceCacheTest.TestConfig.class)
@@ -482,6 +504,18 @@ class ProductServiceCacheTest {
         public ProductService productService() {
             return new ProductService();
         }
+    }
+
+    @Autowired ProductService productService;
+    @Autowired ProductRepository productRepository;
+    @Autowired CacheManager cacheManager;
+
+    // Spring 會在測試之間重用同一個 context：不清掉的話，
+    // 前一個測試留下的快取與呼叫次數會影響下一個
+    @BeforeEach
+    void resetState() {
+        reset(productRepository);
+        cacheManager.getCacheNames().forEach(name -> cacheManager.getCache(name).clear());
     }
 
     @Test
@@ -545,30 +579,27 @@ class ProductServiceCacheTest {
 
 這次 PR 建立了高並發的基礎，但還有幾個進階方向值得繼續探索：
 
-### 1. 庫存超賣問題（分散式鎖）
+### 1. 庫存超賣問題
 
-目前的 `addToCart` 沒有庫存控制。如果商品有數量限制，需要引入 Redis 分散式鎖：
+目前的系統沒有庫存控制。超賣是**不同用戶**搶同一個商品，第二篇的 per-user 鎖擋不住，但也不需要為它再加一把分散式鎖。讓資料庫用一個有條件的 UPDATE 同時檢查和扣減就夠了：
 
 ```java
-// 概念示意：使用 Redisson 分散式鎖防止超賣
-public void addToCartWithStockCheck(AddToCartDto dto, Product product, User user) {
-    String lockKey = "stock:lock:" + product.getId();
-    RLock lock = redissonClient.getLock(lockKey);
-    try {
-        if (lock.tryLock(3, 10, TimeUnit.SECONDS)) {
-            // 在鎖保護下檢查並扣減庫存
-            int currentStock = getStock(product.getId());
-            if (currentStock < dto.getQuantity()) {
-                throw new InsufficientStockException("庫存不足");
-            }
-            decrementStock(product.getId(), dto.getQuantity());
-            cartRepository.save(new Cart(product, dto.getQuantity(), user));
-        }
-    } finally {
-        if (lock.isHeldByCurrentThread()) lock.unlock();
-    }
+public interface ProductRepository extends JpaRepository<Product, Integer> {
+
+    // 檢查與扣減在同一個語句裡完成，兩個並發請求不可能都通過最後一件庫存
+    @Modifying
+    @Query("update Product p set p.stock = p.stock - :quantity " +
+           "where p.id = :id and p.stock >= :quantity")
+    int decreaseStock(@Param("id") Integer id, @Param("quantity") int quantity);
+}
+
+// 在結帳的事務裡呼叫；拋出例外會讓整筆訂單 rollback
+if (productRepository.decreaseStock(product.getId(), item.getQuantity()) == 0) {
+    throw new InsufficientStockException("庫存不足");
 }
 ```
+
+扣庫存的時機應該是結帳，不是加入購物車，否則放在購物車裡沒買的商品會佔住庫存。單一商品的更新仍會在資料庫的 row lock 上排隊，當秒殺商品讓這一列成為瓶頸時，才需要考慮把庫存預扣移到 Redis。
 
 ### 2. 非同步訂單處理（消息佇列）
 

@@ -2,14 +2,16 @@
 title: "TypeScript Best Practices: A Comprehensive Guide to Type-Safe Development"
 date: 2025-11-30T10:00:00Z
 draft: false
-description: "Master TypeScript development with comprehensive best practices covering configuration, type system, design patterns, code style, and advanced techniques. Learn to write type-safe, maintainable, and scalable TypeScript applications."
+description: "Write TypeScript that catches bugs before runtime: strict tsconfig settings, type system idioms, design patterns, generics, utility types and pitfalls to avoid."
 categories: ["all", "engineering"]
-tags: ["TypeScript", "JavaScript", "Type Safety", "Design Patterns", "Code Quality", "Best Practices", "Software Architecture", "Frontend"]
+tags: ["TypeScript", "JavaScript", "Design Patterns", "Best Practices", "Software Architecture", "Frontend"]
 authors: ["yen"]
 readTime: "21 min"
 ---
 
 ## 🎯 Introduction
+
+> The code blocks were compiled with TypeScript 5.9 under the `tsconfig.json` below, with the unused-variable checks off. Each block stands on its own: names repeat between blocks, and `User` refers to the interface in the first type-system example unless a block declares its own.
 
 TypeScript has revolutionized JavaScript development by bringing static typing and advanced tooling to the ecosystem. However, leveraging TypeScript's full potential requires understanding not just the syntax, but the principles and patterns that lead to maintainable, type-safe code.
 
@@ -38,6 +40,7 @@ A properly configured `tsconfig.json` is the foundation of a type-safe TypeScrip
   "compilerOptions": {
     // Strict Type Checking
     "strict": true,                           // Enable all strict type checking options
+    // "strict" already turns on the next seven; they are listed to show what it covers
     "noImplicitAny": true,                   // Raise error on expressions with implied 'any'
     "strictNullChecks": true,                // Enable strict null checks
     "strictFunctionTypes": true,             // Enable strict checking of function types
@@ -157,6 +160,7 @@ interface User {
   id: string;
   name: string;
   email: string;
+  address?: { city: string };
 }
 
 interface AdminUser extends User {
@@ -182,14 +186,16 @@ interface Animal {
 }
 
 // Interfaces support declaration merging
-interface Window {
+interface PluginOptions {
   customProperty: string;
 }
 
-interface Window {
+interface PluginOptions {
   anotherProperty: number;
 }
-// Both declarations merge into one
+// Both declarations merge into one: PluginOptions needs both properties.
+// To extend a global such as Window from inside a module, wrap the interface
+// in `declare global { ... }`; otherwise you declare a new, local type.
 ```
 
 ### 🔒 Embrace Strict Null Checks
@@ -209,10 +215,12 @@ function getAddressCity(user?: User): string | undefined {
 }
 
 // ✅ GOOD: Nullish coalescing
-const displayName = user?.name ?? 'Anonymous';
+function getDisplayName(user?: User): string {
+  return user?.name ?? 'Anonymous';
+}
 
 // ❌ AVOID: Non-null assertion (use sparingly)
-function processUser(user: User | null) {
+function processUserUnsafe(user: User | null) {
   console.log(user!.name); // Dangerous! Runtime error if null
 }
 
@@ -268,15 +276,18 @@ function getArea(shape: Shape): number {
       return shape.width * shape.height;
     case 'square':
       return shape.size ** 2;
-    default:
-      // Exhaustiveness check
-      const _exhaustive: never = shape;
-      throw new Error(`Unhandled shape: ${_exhaustive}`);
+    default: {
+      // Exhaustiveness check: adding a shape without a case is a compile error here
+      const unhandled: never = shape;
+      throw new Error(`Unhandled shape: ${JSON.stringify(unhandled)}`);
+    }
   }
 }
 ```
 
 ### 🧩 Generics Best Practices
+
+`MyReadonly` and `MyPartial` below show how the built-in `Readonly` and `Partial` work. In real code, use the built-ins.
 
 ```typescript
 // ✅ GOOD: Generic function with constraints
@@ -308,11 +319,11 @@ type A = Unwrap<Promise<string>>;  // string
 type B = Unwrap<number>;           // number
 
 // ✅ GOOD: Mapped types
-type Readonly<T> = {
+type MyReadonly<T> = {
   readonly [P in keyof T]: T[P];
 };
 
-type Partial<T> = {
+type MyPartial<T> = {
   [P in keyof T]?: T[P];
 };
 
@@ -332,14 +343,16 @@ type SimpleValue<T, K extends keyof T> = T[K];
 ```typescript
 // ✅ GOOD: Clear, descriptive names
 // Interfaces and Types: PascalCase
-interface UserProfile { }
+interface UserProfile { bio: string; }
 type RequestStatus = 'pending' | 'success' | 'error';
 
 // Classes: PascalCase
 class UserService { }
 
 // Functions and variables: camelCase
-function calculateTotal(items: Item[]): number { }
+function calculateTotal(prices: number[]): number {
+  return prices.reduce((sum, price) => sum + price, 0);
+}
 const userName = 'John';
 
 // Constants: UPPER_SNAKE_CASE
@@ -354,11 +367,11 @@ enum HttpStatus {
 }
 
 // Private members: prefix with underscore (optional)
-class User {
-  private _password: string;
+class Counter {
+  private _count = 0;
 
-  constructor(password: string) {
-    this._password = password;
+  increment(): number {
+    return ++this._count;
   }
 }
 
@@ -396,8 +409,8 @@ interface UserOptions {
   email?: string;
 }
 
-function createUser({ name, age = 18, email }: UserOptions): User {
-  return { name, age, email: email ?? '' };
+function withDefaults({ name, age = 18, email = '' }: UserOptions): Required<UserOptions> {
+  return { name, age, email };
 }
 
 // ✅ GOOD: Arrow functions for callbacks
@@ -406,12 +419,13 @@ const doubled = numbers.map((n) => n * 2);
 const evenNumbers = numbers.filter((n) => n % 2 === 0);
 
 // ❌ AVOID: Implicit any parameters
-function process(data) { // Error: Parameter 'data' implicitly has an 'any' type
+// @ts-expect-error Parameter 'data' implicitly has an 'any' type
+function logUntyped(data) {
   console.log(data);
 }
 
 // ✅ GOOD: Typed parameters
-function process(data: unknown): void {
+function logTyped(data: unknown): void {
   console.log(data);
 }
 ```
@@ -449,7 +463,7 @@ const ROUTES = {
 type Route = typeof ROUTES[keyof typeof ROUTES]; // '/' | '/about' | '/contact'
 
 // ❌ AVOID: Regular enums if string unions suffice
-enum Status {
+enum StatusEnum {
   Pending = 'PENDING',
   Success = 'SUCCESS',
   Error = 'ERROR'
@@ -483,9 +497,11 @@ class DatabaseConnection {
     return DatabaseConnection.instance;
   }
 
-  public query<T>(sql: string): Promise<T[]> {
-    // Implementation
-    return Promise.resolve([]);
+  // T is a promise by the caller, not a check: the compiler cannot verify
+  // that the rows really have this shape.
+  public async query<T>(sql: string): Promise<T[]> {
+    console.log(`[${this.connectionString}] ${sql}`); // Implementation goes here
+    return [];
   }
 }
 
@@ -558,31 +574,23 @@ interface PaymentResult {
   error?: string;
 }
 
+// Both strategies take a token issued by the payment provider. Card numbers and
+// passwords must never reach your own code.
 class CreditCardPayment implements PaymentStrategy {
-  constructor(
-    private cardNumber: string,
-    private cvv: string,
-    private expiryDate: string
-  ) {}
+  constructor(private paymentMethodToken: string) {}
 
   async pay(amount: number): Promise<PaymentResult> {
-    // Implementation
-    return {
-      success: true,
-      transactionId: `cc-${Date.now()}`
-    };
+    // Implementation goes here
+    return { success: true, transactionId: `cc-${this.paymentMethodToken}-${amount}` };
   }
 }
 
 class PayPalPayment implements PaymentStrategy {
-  constructor(private email: string, private password: string) {}
+  constructor(private orderId: string) {}
 
   async pay(amount: number): Promise<PaymentResult> {
-    // Implementation
-    return {
-      success: true,
-      transactionId: `pp-${Date.now()}`
-    };
+    // Implementation goes here
+    return { success: true, transactionId: `pp-${this.orderId}-${amount}` };
   }
 }
 
@@ -599,12 +607,10 @@ class PaymentProcessor {
 }
 
 // Usage
-const processor = new PaymentProcessor(
-  new CreditCardPayment('1234-5678-9012-3456', '123', '12/25')
-);
+const processor = new PaymentProcessor(new CreditCardPayment('pm_token_from_provider'));
 await processor.processPayment(100);
 
-processor.setStrategy(new PayPalPayment('user@example.com', 'password'));
+processor.setStrategy(new PayPalPayment('order_id_from_paypal'));
 await processor.processPayment(50);
 ```
 
@@ -686,13 +692,21 @@ type UserImmutable = Readonly<User>;
 type UserRoles = Record<string, 'admin' | 'user' | 'guest'>;
 
 // ✅ GOOD: Custom utility types
-type DeepPartial<T> = {
-  [P in keyof T]?: T[P] extends object ? DeepPartial<T[P]> : T[P];
-};
+type AnyFunction = (...args: never[]) => unknown;
 
-type DeepReadonly<T> = {
-  readonly [P in keyof T]: T[P] extends object ? DeepReadonly<T[P]> : T[P];
-};
+// Functions are objects too, so without the first check a method would be
+// mapped to an object type that can no longer be called
+type DeepPartial<T> = T extends AnyFunction
+  ? T
+  : T extends object
+    ? { [P in keyof T]?: DeepPartial<T[P]> }
+    : T;
+
+type DeepReadonly<T> = T extends AnyFunction
+  ? T
+  : T extends object
+    ? { readonly [P in keyof T]: DeepReadonly<T[P]> }
+    : T;
 
 // Make specific keys optional
 type OptionalKeys<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
@@ -744,7 +758,13 @@ const style: Style = {
 
 ```typescript
 // ✅ GOOD: Branded types prevent mixing incompatible values
-type Brand<K, T> = K & { __brand: T };
+// __brand exists only in the type system; at runtime the value is a plain string
+type Brand<K, T> = K & { readonly __brand: T };
+
+interface Post {
+  id: string;
+  title: string;
+}
 
 type UserId = Brand<string, 'UserId'>;
 type PostId = Brand<string, 'PostId'>;
@@ -767,56 +787,51 @@ function createEmail(email: string): Email {
 }
 
 // Type-safe functions
-function getUserById(userId: UserId): User | null {
-  // Implementation
-  return null;
-}
-
-function getPostById(postId: PostId): Post | null {
-  // Implementation
-  return null;
-}
+declare function getUserById(userId: UserId): User | null;
+declare function getPostById(postId: PostId): Post | null;
 
 // Usage
 const userId = createUserId('user-123');
 const postId = createPostId('post-456');
 
 getUserById(userId); // ✅ OK
-getUserById(postId); // ❌ Error: Type 'PostId' is not assignable to type 'UserId'
+// ❌ Argument of type 'PostId' is not assignable to parameter of type 'UserId'
+// @ts-expect-error
+getUserById(postId);
 ```
 
 ### 🧪 Conditional Types and Inference
 
+`ReturnType`, `Parameters` and `Awaited` are built in. The `My…` versions below show how `infer` makes them work; in real code, use the built-ins.
+
 ```typescript
 // ✅ GOOD: Extract return type
-type ReturnType<T> = T extends (...args: any[]) => infer R ? R : never;
+type MyReturnType<T> = T extends (...args: any[]) => infer R ? R : never;
 
 function getUser(): User {
   return { id: '1', name: 'John', email: 'john@example.com' };
 }
 
-type UserType = ReturnType<typeof getUser>; // User
+type UserType = MyReturnType<typeof getUser>; // User
 
 // ✅ GOOD: Extract array element type
 type ArrayElement<T> = T extends (infer E)[] ? E : never;
 
 type StringArray = string[];
-type Element = ArrayElement<StringArray>; // string
+type Item = ArrayElement<StringArray>; // string
 
 // ✅ GOOD: Flatten promise types
-type Awaited<T> = T extends Promise<infer U> ? Awaited<U> : T;
+type MyAwaited<T> = T extends Promise<infer U> ? MyAwaited<U> : T;
 
 type NestedPromise = Promise<Promise<User>>;
-type FlattenedUser = Awaited<NestedPromise>; // User
+type FlattenedUser = MyAwaited<NestedPromise>; // User
 
 // ✅ GOOD: Function parameter types
-type Parameters<T> = T extends (...args: infer P) => any ? P : never;
+type MyParameters<T> = T extends (...args: infer P) => any ? P : never;
 
-function createUser(name: string, age: number, email: string): User {
-  return { id: '1', name, email };
-}
+declare function createUser(name: string, age: number, email: string): User;
 
-type CreateUserParams = Parameters<typeof createUser>; // [string, number, string]
+type CreateUserParams = MyParameters<typeof createUser>; // [name: string, age: number, email: string]
 ```
 
 ## 🧪 Testing Best Practices
@@ -824,7 +839,8 @@ type CreateUserParams = Parameters<typeof createUser>; // [string, number, strin
 ### ✅ Type-Safe Test Setup
 
 ```typescript
-// ✅ GOOD: Type-safe test data factories
+import { describe, expect, it, jest } from '@jest/globals';
+
 interface User {
   id: string;
   name: string;
@@ -832,7 +848,20 @@ interface User {
   age: number;
 }
 
-function createMockUser(overrides?: Partial<User>): User {
+interface UserService {
+  getUser(id: string): Promise<User>;
+  updateUser(id: string, data: Partial<User>): Promise<User>;
+}
+
+// The code under test (normally imported)
+async function buildGreeting(service: UserService, id: string): Promise<string> {
+  const user = await service.getUser(id);
+  return `Hello, ${user.name}!`;
+}
+
+// ✅ GOOD: Type-safe test data factory. A new required field in User breaks
+// this one function, not every test.
+function createMockUser(overrides: Partial<User> = {}): User {
   return {
     id: 'test-id',
     name: 'Test User',
@@ -843,67 +872,55 @@ function createMockUser(overrides?: Partial<User>): User {
 }
 
 // ✅ GOOD: Type-safe mocks with Jest
-import { jest } from '@jest/globals';
-
-interface UserService {
-  getUser(id: string): Promise<User>;
-  updateUser(id: string, data: Partial<User>): Promise<User>;
+function createMockUserService(): jest.Mocked<UserService> {
+  return { getUser: jest.fn<UserService['getUser']>(), updateUser: jest.fn<UserService['updateUser']>() };
 }
 
-const mockUserService: jest.Mocked<UserService> = {
-  getUser: jest.fn(),
-  updateUser: jest.fn()
-};
+describe('buildGreeting', () => {
+  it('greets the user by name', async () => {
+    const service = createMockUserService();
+    // mockResolvedValue only accepts a complete User
+    service.getUser.mockResolvedValue(createMockUser({ name: 'Ada' }));
 
-// Type-safe mock implementation
-mockUserService.getUser.mockResolvedValue(createMockUser());
-
-// ✅ GOOD: Type assertions in tests
-describe('User Service', () => {
-  it('should return user data', async () => {
-    const user = await userService.getUser('123');
-
-    // Type-safe assertions
-    expect(user).toMatchObject<Partial<User>>({
-      id: '123',
-      name: expect.any(String),
-      email: expect.any(String)
-    });
+    // Test your own code against the mock, never the mock itself
+    await expect(buildGreeting(service, '123')).resolves.toBe('Hello, Ada!');
+    expect(service.getUser).toHaveBeenCalledWith('123');
   });
 });
 ```
 
 ## ⚡ Performance and Optimization
 
-### 🎯 Type-Level Performance
+### 🎯 Compile-Time Performance
+
+Complicated types cost time in the compiler and in your editor. Measure before you rewrite anything: `npx tsc --noEmit --extendedDiagnostics` shows where the time goes, and `npx tsc --noEmit --generateTrace trace` records which types are expensive. The [TypeScript performance guide](https://github.com/microsoft/TypeScript/wiki/Performance) recommends two habits that cost nothing:
 
 ```typescript
-// ❌ AVOID: Deep type recursion
-type DeepNested<T, N extends number> = N extends 0
-  ? T
-  : DeepNested<T[], Subtract<N, 1>>;
+interface Entity { id: string; }
+interface Timestamped { createdAt: Date; }
 
-// ✅ GOOD: Limit recursion depth
-type DeepPartial<T> = T extends object
-  ? { [P in keyof T]?: DeepPartial<T[P]> }
-  : T;
+// ❌ SLOWER to check: intersections are merged again on every comparison
+type ArticleSlow = Entity & Timestamped & { title: string };
 
-// ❌ AVOID: Excessive union types
-type AllCombinations =
-  | Type1 | Type2 | Type3 | Type4 | Type5
-  | Type6 | Type7 | Type8 | Type9 | Type10; // ... 100 more
+// ✅ FASTER: an interface is one flat, cached object type
+interface Article extends Entity, Timestamped {
+  title: string;
+}
 
-// ✅ GOOD: Use discriminated unions
-type Action =
-  | { type: 'INCREMENT'; payload: number }
-  | { type: 'DECREMENT'; payload: number }
-  | { type: 'RESET' };
+// ✅ FASTER: with an explicit return type the compiler does not have to infer
+// a large type and write it into the .d.ts file
+export function findArticles(all: Article[], title: string): Article[] {
+  return all.filter((article) => article.title === title);
+}
 ```
 
-### 🚀 Runtime Performance
+### 🚀 Types Do Not Exist at Runtime
+
+Type annotations, interfaces, `as` and `as const` are erased when the code is compiled. They never make the program faster, and they never check anything while it runs.
 
 ```typescript
-// ✅ GOOD: Use const assertions to avoid runtime overhead
+// `as const` changes only the type, to literal and readonly properties.
+// The emitted JavaScript is a normal, mutable object; use Object.freeze to lock it.
 const config = {
   apiUrl: 'https://api.example.com',
   timeout: 5000,
@@ -912,18 +929,17 @@ const config = {
 
 // Type is: { readonly apiUrl: "https://api.example.com"; readonly timeout: 5000; readonly retries: 3 }
 
-// ✅ GOOD: Avoid unnecessary type casting
+// ✅ GOOD: A runtime check that the compiler also understands
 function processData(data: unknown): string {
-  // Type guard instead of casting
   if (typeof data === 'string') {
     return data.toUpperCase();
   }
   return String(data);
 }
 
-// ❌ AVOID: Excessive type assertions
-function process(value: unknown): string {
-  return (value as any).toString(); // Loses type safety
+// ❌ AVOID: The assertion checks nothing, so null throws a TypeError here
+function processUnsafe(value: unknown): string {
+  return (value as any).toString();
 }
 ```
 
@@ -933,7 +949,7 @@ function process(value: unknown): string {
 
 ```typescript
 // ❌ BAD: Unsafe type assertion
-function processUser(data: unknown) {
+function processUserUnsafe(data: unknown) {
   const user = data as User; // No runtime check!
   console.log(user.name.toUpperCase()); // May crash
 }
@@ -943,9 +959,9 @@ function isUser(data: unknown): data is User {
   return (
     typeof data === 'object' &&
     data !== null &&
-    'id' in data &&
-    'name' in data &&
-    'email' in data
+    'id' in data && typeof data.id === 'string' &&
+    'name' in data && typeof data.name === 'string' &&
+    'email' in data && typeof data.email === 'string'
   );
 }
 
@@ -953,20 +969,22 @@ function processUser(data: unknown) {
   if (!isUser(data)) {
     throw new Error('Invalid user data');
   }
-  console.log(data.name.toUpperCase()); // Safe!
+  console.log(data.name.toUpperCase()); // Safe: name was checked to be a string
 }
 ```
+
+The compiler trusts a type guard completely. A guard that only tests `'name' in data` would accept `{ name: 42 }` and move the crash to a later line. For larger objects, a schema library such as Zod derives the check and the type from one definition.
 
 ### ⚠️ Pitfall 2: Any vs Unknown
 
 ```typescript
 // ❌ BAD: Using 'any' loses type safety
-function processData(data: any): string {
+function describeAny(data: any): string {
   return data.toString(); // No type checking
 }
 
 // ✅ GOOD: Use 'unknown' and narrow the type
-function processData(data: unknown): string {
+function describe(data: unknown): string {
   if (typeof data === 'string') {
     return data;
   }
@@ -980,10 +998,11 @@ function processData(data: unknown): string {
 ### ⚠️ Pitfall 3: Optional vs Undefined
 
 ```typescript
-// ❌ CONFUSING: Mixing optional and undefined
-interface User {
-  name?: string | undefined;  // Redundant
-  email?: string;             // Better
+// By default these two mean the same thing. With "exactOptionalPropertyTypes"
+// (not part of "strict") email may be left out but not set to undefined.
+interface Contact {
+  name?: string | undefined;
+  email?: string;
 }
 
 // ✅ GOOD: Be explicit about intent
@@ -994,23 +1013,30 @@ interface Config {
 
 const config1: Config = { retries: undefined }; // ✅ OK
 const config2: Config = { retries: 3 }; // ✅ OK
-const config3: Config = {}; // ❌ Error: retries is required
+// @ts-expect-error ❌ Property 'retries' is missing
+const config3: Config = {};
 ```
 
 ### ⚠️ Pitfall 4: Array Methods and Type Narrowing
 
-```typescript
-// ❌ BAD: Filter doesn't narrow types automatically
-const values: (string | null)[] = ['a', null, 'b', null];
-const strings = values.filter(v => v !== null);
-// Type is still (string | null)[]
+Since TypeScript 5.5 the compiler infers a type predicate for simple callbacks, so `filter` narrows on its own. Before 5.5 the first example returned `(string | null)[]`.
 
-// ✅ GOOD: Use type predicate
-function isNotNull<T>(value: T | null): value is T {
-  return value !== null;
+```typescript
+const values: (string | null)[] = ['a', null, 'b', null];
+
+// ✅ TypeScript 5.5+: Type is string[]
+const strings = values.filter(v => v !== null);
+
+// ❌ No predicate can be inferred here: `false` does not mean "null",
+// it could also mean "empty string". Type is still (string | null)[]
+const nonEmpty = values.filter(v => !!v);
+
+// ✅ GOOD: State the predicate yourself, on any version
+function isNonEmpty(value: string | null): value is string {
+  return value !== null && value !== '';
 }
 
-const strings = values.filter(isNotNull); // Type is string[]
+const nonEmptyStrings = values.filter(isNonEmpty); // Type is string[]
 ```
 
 ## 📚 Summary and Quick Reference
@@ -1051,41 +1077,45 @@ npx tsx src/index.ts
 ```json
 {
   "devDependencies": {
-    "typescript": "^5.3.0",
-    "@typescript-eslint/eslint-plugin": "^6.0.0",
-    "@typescript-eslint/parser": "^6.0.0",
-    "eslint": "^8.0.0",
+    "@eslint/js": "^9.0.0",
+    "@jest/globals": "^30.0.0",
+    "@types/node": "^22.0.0",
+    "eslint": "^9.0.0",
+    "jest": "^30.0.0",
     "prettier": "^3.0.0",
-    "ts-node": "^10.0.0",
+    "ts-jest": "^29.4.0",
     "tsx": "^4.0.0",
-    "@types/node": "^20.0.0",
-    "jest": "^29.0.0",
-    "@types/jest": "^29.0.0",
-    "ts-jest": "^29.0.0"
+    "typescript": "^5.9.0",
+    "typescript-eslint": "^8.0.0"
   }
 }
 ```
 
+Newer major versions of TypeScript and ESLint exist. Check the peer dependencies before you upgrade: `ts-jest` 29 does not accept TypeScript 7.
+
 ### 🎨 ESLint Configuration for TypeScript
 
-```json
-{
-  "parser": "@typescript-eslint/parser",
-  "extends": [
-    "eslint:recommended",
-    "plugin:@typescript-eslint/recommended",
-    "plugin:@typescript-eslint/recommended-requiring-type-checking"
-  ],
-  "parserOptions": {
-    "project": "./tsconfig.json"
-  },
-  "rules": {
-    "@typescript-eslint/no-explicit-any": "error",
-    "@typescript-eslint/explicit-function-return-type": "warn",
-    "@typescript-eslint/no-unused-vars": "error",
-    "@typescript-eslint/no-non-null-assertion": "warn"
+ESLint 9 uses the flat config format. The older `.eslintrc` files belong to ESLint 8, which reached end of life in 2024.
+
+```javascript
+// eslint.config.mjs
+import eslint from '@eslint/js';
+import tseslint from 'typescript-eslint';
+
+export default tseslint.config(
+  { ignores: ['dist/', 'eslint.config.mjs'] },
+  eslint.configs.recommended,
+  tseslint.configs.recommendedTypeChecked, // rules that need type information
+  {
+    languageOptions: {
+      parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname }
+    },
+    rules: {
+      '@typescript-eslint/explicit-function-return-type': 'warn',
+      '@typescript-eslint/no-non-null-assertion': 'warn'
+    }
   }
-}
+);
 ```
 
 ## 🎓 Further Learning Resources
@@ -1108,4 +1138,3 @@ Remember: **TypeScript is not just about adding types—it's about designing bet
 - [Java Concurrency Deep Dive: Runnable and Callable Patterns](/posts/java-concurrency-deep-dive-runnable-callable-patterns-part2/)
 - [Building Advanced MCP Servers with Claude Code - Part 2](/posts/building-advanced-mcp-servers-claude-code-part2/)
 
-**Tags:** #TypeScript #JavaScript #TypeSafety #DesignPatterns #BestPractices #SoftwareEngineering #WebDevelopment #FrontendDevelopment

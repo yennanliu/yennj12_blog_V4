@@ -5,11 +5,13 @@ draft: false
 weight: 2
 description: "完整的 Docker 指令參考手冊，涵蓋容器管理、映像操作、網路配置、資料卷管理等實務操作，配合大量範例與表格說明，從基礎到進階全面掌握 Docker CLI。"
 categories: ["all", "engineering", "infrastructure"]
-tags: ["Docker", "容器化", "Docker CLI", "指令教學", "DevOps", "容器管理", "映像管理", "實務操作"]
+tags: ["Docker", "容器化", "DevOps", "實務操作"]
 authors: ["yen"]
 readTime: "28 min"
 series: ["docker-complete-guide"]
 ---
+
+> 本文的指令與版本於 2026-12 以 Docker Engine 29 查核；Docker 每季都有變動，請以官方文件為主。
 
 ## 🎯 前言
 
@@ -75,7 +77,7 @@ stateDiagram-v2
     Removed --> [*]
 ```
 
-### 1. docker run - 創建並運行容器
+### 1. docker run - 建立並執行容器
 
 **基本語法：**
 ```bash
@@ -86,7 +88,7 @@ docker run [OPTIONS] IMAGE [COMMAND] [ARG...]
 
 | 選項 | 簡寫 | 說明 | 範例 |
 |------|------|------|------|
-| `--detach` | `-d` | 背景運行 | `docker run -d nginx` |
+| `--detach` | `-d` | 背景執行 | `docker run -d nginx` |
 | `--interactive` | `-i` | 保持 STDIN 開啟 | `docker run -i ubuntu` |
 | `--tty` | `-t` | 分配終端機 | `docker run -it ubuntu bash` |
 | `--name` | | 指定容器名稱 | `docker run --name web nginx` |
@@ -102,13 +104,13 @@ docker run [OPTIONS] IMAGE [COMMAND] [ARG...]
 **實用範例：**
 
 ```bash
-# 1. 運行簡單的 web 伺服器
+# 1. 執行簡單的 web 伺服器
 docker run -d -p 80:80 --name my-nginx nginx:latest
 
-# 2. 運行互動式容器
-docker run -it --rm ubuntu:20.04 bash
+# 2. 執行互動式容器
+docker run -it --rm ubuntu:24.04 bash
 
-# 3. 運行帶環境變數的容器
+# 3. 執行帶環境變數的容器
 docker run -d \
   --name my-app \
   -e DATABASE_URL=postgres://db:5432 \
@@ -116,12 +118,12 @@ docker run -d \
   -p 3000:3000 \
   my-app:latest
 
-# 4. 掛載資料卷運行容器
+# 4. 掛載資料卷執行容器（密碼先放在 shell 環境變數；只綁本機，避免資料庫對外開放）
 docker run -d \
   --name mysql-db \
-  -e MYSQL_ROOT_PASSWORD=secret \
+  -e MYSQL_ROOT_PASSWORD="$MYSQL_ROOT_PASSWORD" \
   -v mysql-data:/var/lib/mysql \
-  -p 3306:3306 \
+  -p 127.0.0.1:3306:3306 \
   mysql:8.0
 
 # 5. 設定資源限制
@@ -132,18 +134,18 @@ docker run -d \
   --restart=unless-stopped \
   nginx:alpine
 
-# 6. 運行臨時測試容器
+# 6. 執行臨時測試容器
 docker run --rm -it \
   -v $(pwd):/workspace \
   -w /workspace \
-  node:18 \
+  node:22 \
   npm test
 ```
 
 ### 2. docker ps - 列出容器
 
 ```bash
-# 列出運行中的容器
+# 列出執行中的容器
 docker ps
 
 # 列出所有容器（包含已停止）
@@ -159,7 +161,7 @@ docker ps --format "table {{.ID}}\t{{.Names}}\t{{.Status}}\t{{.Ports}}"
 docker ps --filter "status=running"
 docker ps --filter "status=exited"
 
-# 顯示最近創建的 N 個容器
+# 顯示最近建立的 N 個容器
 docker ps -n 5
 
 # 顯示容器大小
@@ -173,7 +175,7 @@ docker ps -s
 | **CONTAINER ID** | 容器唯一識別碼（短格式） |
 | **IMAGE** | 使用的映像 |
 | **COMMAND** | 容器啟動時執行的指令 |
-| **CREATED** | 創建時間 |
+| **CREATED** | 建立時間 |
 | **STATUS** | 當前狀態（Up, Exited, Paused 等） |
 | **PORTS** | 埠映射資訊 |
 | **NAMES** | 容器名稱 |
@@ -195,7 +197,7 @@ docker restart container-name
 
 # 批次操作多個容器
 docker start container1 container2 container3
-docker stop $(docker ps -q)  # 停止所有運行中的容器
+docker stop $(docker ps -q)  # 停止所有執行中的容器
 
 # 停止所有容器
 docker stop $(docker ps -aq)
@@ -206,13 +208,13 @@ docker stop -t 30 container-name  # 等待 30 秒後強制停止
 
 **停止策略對照：**
 
-| 指令 | 信號 | 等待時間 | 使用時機 |
+| 指令 | 訊號 | 等待時間 | 使用時機 |
 |------|------|----------|----------|
 | **docker stop** | SIGTERM → SIGKILL | 10 秒（可調整） | 正常停止容器 |
 | **docker kill** | SIGKILL | 立即 | 強制終止容器 |
 | **docker pause** | 暫停 | N/A | 臨時暫停容器 |
 
-### 4. docker exec - 在運行中的容器執行指令
+### 4. docker exec - 在執行中的容器執行指令
 
 ```bash
 # 在容器中執行指令
@@ -233,7 +235,8 @@ docker exec container-name sh -c "cd /app && npm install"
 
 # 實用範例
 docker exec my-nginx nginx -t  # 測試 Nginx 配置
-docker exec my-mysql mysqldump -u root -p database > backup.sql
+docker exec my-mysql sh -c \
+  'exec mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" database' > backup.sql
 docker exec my-redis redis-cli INFO
 ```
 
@@ -241,10 +244,10 @@ docker exec my-redis redis-cli INFO
 
 | 特性 | docker exec | docker attach |
 |------|-------------|---------------|
-| **用途** | 執行新進程 | 連接到主進程 |
+| **用途** | 執行新行程 | 連接到主行程 |
 | **退出影響** | 不影響容器 | 可能停止容器 |
-| **互動性** | 可設定 | 繼承原進程 |
-| **使用場景** | 調試、維護 | 查看輸出 |
+| **互動性** | 可設定 | 繼承原行程 |
+| **使用場景** | 除錯、維護 | 查看輸出 |
 
 ### 5. docker logs - 查看容器日誌
 
@@ -252,7 +255,7 @@ docker exec my-redis redis-cli INFO
 # 查看容器日誌
 docker logs container-name
 
-# 實時跟蹤日誌（類似 tail -f）
+# 即時追蹤日誌（類似 tail -f）
 docker logs -f container-name
 
 # 顯示最後 N 行日誌
@@ -287,9 +290,8 @@ docker logs -f --tail 50 --since 10m container-name
 # 查看容器完整資訊
 docker inspect container-name
 
-# 使用 Go 模板格式化輸出
+# 使用 Go 範本格式化輸出
 docker inspect --format='{{.State.Status}}' container-name
-docker inspect --format='{{.NetworkSettings.IPAddress}}' container-name
 docker inspect --format='{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' container-name
 
 # 查看特定欄位
@@ -298,16 +300,16 @@ docker inspect --format='{{.Mounts}}' container-name
 docker inspect --format='{{.HostConfig.RestartPolicy}}' container-name
 
 # 實用查詢範例
-# 獲取容器 IP 位址
-docker inspect -f '{{.NetworkSettings.IPAddress}}' container-name
+# 取得容器 IP 位址（頂層的 .NetworkSettings.IPAddress 在 Engine 29 已移除）
+docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' container-name
 
-# 獲取掛載點
+# 取得掛載點
 docker inspect -f '{{json .Mounts}}' container-name | jq
 
-# 獲取環境變數
+# 取得環境變數
 docker inspect -f '{{json .Config.Env}}' container-name | jq
 
-# 獲取埠映射
+# 取得埠映射
 docker inspect -f '{{json .NetworkSettings.Ports}}' container-name | jq
 ```
 
@@ -317,7 +319,7 @@ docker inspect -f '{{json .NetworkSettings.Ports}}' container-name | jq
 # 刪除已停止的容器
 docker rm container-name
 
-# 強制刪除運行中的容器
+# 強制刪除執行中的容器
 docker rm -f container-name
 
 # 刪除多個容器
@@ -332,7 +334,7 @@ docker container prune
 # 刪除所有容器（危險操作！）
 docker rm -f $(docker ps -aq)
 
-# 刪除容器並移除關聯的資料卷
+# 刪除容器並移除關聯的匿名資料卷（具名資料卷會保留）
 docker rm -v container-name
 ```
 
@@ -348,7 +350,7 @@ docker stats container-name
 # 不持續更新，只顯示一次
 docker stats --no-stream
 
-# 查看容器內運行的進程
+# 查看容器內執行的行程
 docker top container-name
 
 # 複製檔案（容器 ↔ 主機）
@@ -394,7 +396,7 @@ graph LR
 # 列出所有映像
 docker images
 
-# 列出特定倉庫的映像
+# 列出特定儲存庫的映像
 docker images nginx
 
 # 只顯示映像 ID
@@ -417,10 +419,10 @@ docker images -a
 
 | 欄位 | 說明 |
 |------|------|
-| **REPOSITORY** | 映像倉庫名稱 |
+| **REPOSITORY** | 映像儲存庫名稱 |
 | **TAG** | 映像標籤（版本） |
 | **IMAGE ID** | 映像唯一識別碼 |
-| **CREATED** | 創建時間 |
+| **CREATED** | 建立時間 |
 | **SIZE** | 映像大小 |
 
 ### 2. docker pull - 下載映像
@@ -430,7 +432,7 @@ docker images -a
 docker pull nginx
 
 # 下載特定版本
-docker pull nginx:1.21.0
+docker pull nginx:1.28
 
 # 下載特定平台的映像
 docker pull --platform linux/amd64 nginx
@@ -454,9 +456,9 @@ docker pull nginx@sha256:abc123...
 範例：
 - nginx                           # Docker Hub 官方映像
 - nginx:latest                    # 指定標籤
-- ubuntu:20.04                    # Ubuntu 20.04 版本
-- mycompany/myapp:v1.0           # 私有倉庫
-- gcr.io/google-samples/hello-app:1.0  # Google Container Registry
+- ubuntu:24.04                    # Ubuntu 24.04 版本
+- mycompany/myapp:v1.0           # Docker Hub 上的組織映像
+- ghcr.io/owner/app:1.0           # GitHub Container Registry
 - nginx@sha256:abc123...         # 使用摘要
 ```
 
@@ -475,8 +477,9 @@ docker build --no-cache -t myimage:tag .
 # 設定建立參數
 docker build --build-arg VERSION=1.0 -t myimage:tag .
 
-# 多平台建立
-docker buildx build --platform linux/amd64,linux/arm64 -t myimage:tag .
+# 多平台建立，完成後直接推送到 Registry
+docker buildx build --platform linux/amd64,linux/arm64 \
+  -t myregistry.com/myimage:tag --push .
 
 # 設定目標階段（多階段建立）
 docker build --target production -t myimage:tag .
@@ -485,7 +488,7 @@ docker build --target production -t myimage:tag .
 docker build -t myimage:latest -t myimage:v1.0 -t myimage:stable .
 
 # 實用範例
-# 建立並添加多個標籤
+# 建立並新增多個標籤
 docker build \
   -t myapp:latest \
   -t myapp:v1.0.0 \
@@ -506,12 +509,12 @@ docker build \
 | `--no-cache` | 不使用快取 | `--no-cache` |
 | `--target` | 多階段建立目標 | `--target production` |
 | `--platform` | 目標平台 | `--platform linux/amd64` |
-| `--label` | 添加元資料標籤 | `--label version=1.0` |
+| `--label` | 新增元資料標籤 | `--label version=1.0` |
 
 ### 4. docker tag - 標記映像
 
 ```bash
-# 為映像添加新標籤
+# 為映像新增新標籤
 docker tag source-image:tag target-image:tag
 
 # 標記為 latest
@@ -562,7 +565,8 @@ docker logout
 # 刪除映像
 docker rmi image-name:tag
 
-# 強制刪除（即使有容器使用）
+# 強制刪除（可刪除已停止容器使用的映像；
+# 若容器仍在執行，只會移除標籤，映像本體不會刪除）
 docker rmi -f image-name:tag
 
 # 刪除多個映像
@@ -593,11 +597,11 @@ docker history --no-trunc image-name:tag
 # 以人類可讀格式顯示大小
 docker history --human image-name:tag
 
-# 輸出範例分析
+# 輸出格式示意
 # IMAGE          CREATED        CREATED BY                                      SIZE
 # abc123         2 days ago     /bin/sh -c apt-get update && apt-get install   150MB
 # def456         2 days ago     /bin/sh -c #(nop) COPY file:xyz /app           50MB
-# ghi789         3 days ago     /bin/sh -c #(nop) FROM ubuntu:20.04            80MB
+# ghi789         3 days ago     /bin/sh -c #(nop) ADD file:abc in /            80MB
 ```
 
 ### 映像管理實用技巧
@@ -623,13 +627,13 @@ docker load < myimage.tar.gz
 docker run --rm -it myimage:tag sh
 docker run --rm -it --entrypoint sh myimage:tag
 
-# 掃描映像漏洞
-docker scan myimage:tag
+# 掃描映像漏洞（docker scan 已於 Docker Desktop 4.17 移除，改用 Docker Scout）
+docker scout cves myimage:tag
 
 # 查看映像詳細資訊
 docker inspect myimage:tag
 
-# 獲取映像配置
+# 取得映像配置
 docker inspect --format='{{json .Config}}' myimage:tag | jq
 ```
 
@@ -645,7 +649,7 @@ graph TB
     A --> E[container<br/>容器網路]
     A --> F[custom<br/>自訂網路]
 
-    B --> B1[預設模式<br/>NAT 轉發<br/>容器互聯]
+    B --> B1[預設模式<br/>NAT 轉發<br/>不提供名稱解析]
     C --> C1[共享主機網路<br/>效能最佳<br/>埠衝突風險]
     D --> D1[完全隔離<br/>無網路存取]
     E --> E1[共享其他容器網路<br/>Kubernetes Pod 模式]
@@ -662,7 +666,7 @@ graph TB
 | **bridge** | 預設網路，NAT 模式 | 一般應用 | `--network bridge` |
 | **host** | 共享主機網路棧 | 高效能需求 | `--network host` |
 | **none** | 無網路 | 安全隔離 | `--network none` |
-| **container** | 共享其他容器網路 | 微服務 | `--network container:name` |
+| **container** | 共享其他容器網路 | Sidecar、除錯 | `--network container:name` |
 | **自訂** | 使用者定義網路 | 生產環境 | `--network my-network` |
 
 ### 1. docker network ls - 列出網路
@@ -678,10 +682,10 @@ docker network ls --filter driver=bridge
 docker network ls --format "table {{.Name}}\t{{.Driver}}\t{{.Scope}}"
 ```
 
-### 2. docker network create - 創建網路
+### 2. docker network create - 建立網路
 
 ```bash
-# 創建預設 bridge 網路
+# 建立預設 bridge 網路
 docker network create my-network
 
 # 指定子網路和閘道
@@ -691,7 +695,7 @@ docker network create \
   --gateway 172.18.0.1 \
   my-network
 
-# 創建 overlay 網路（Swarm 模式）
+# 建立 overlay 網路（Swarm 模式）
 docker network create \
   --driver overlay \
   --attachable \
@@ -756,7 +760,8 @@ docker network rm my-network
 # 刪除所有未使用的網路
 docker network prune
 
-# 強制刪除（斷開所有連接的容器）
+# -f 只是在網路不存在時不報錯，不會斷開容器；
+# 仍有容器連接時要先 disconnect
 docker network rm -f my-network
 ```
 
@@ -764,7 +769,7 @@ docker network rm -f my-network
 
 ```bash
 # 微服務網路配置範例
-# 1. 創建專用網路
+# 1. 建立專用網路
 docker network create \
   --driver bridge \
   --subnet 172.25.0.0/16 \
@@ -781,7 +786,8 @@ docker run -d \
   --name database \
   --network microservices-network \
   --network-alias db \
-  postgres:13
+  -e POSTGRES_PASSWORD="$POSTGRES_PASSWORD" \
+  postgres:17
 
 docker run -d \
   --name cache \
@@ -789,24 +795,24 @@ docker run -d \
   --network-alias redis \
   redis:alpine
 
-# 3. 容器間可以通過別名互相訪問
+# 3. 容器間可以通過別名互相存取
 # api-service 可以使用 db 和 redis 作為主機名
 
 # 多網路配置範例
 # 前端網路（公開）
 docker network create frontend-network
 
-# 後端網路（私有）
-docker network create backend-network
+# 後端網路（私有：--internal 讓網路內的容器無法對外連線）
+docker network create --internal backend-network
 
-# Web 服務器（連接到前端網路）
+# Web 伺服器（連接到前端網路）
 docker run -d \
   --name nginx \
   --network frontend-network \
   -p 80:80 \
   nginx:alpine
 
-# 應用服務器（連接到兩個網路）
+# 應用伺服器（連接到兩個網路）
 docker run -d \
   --name app \
   --network frontend-network \
@@ -818,7 +824,8 @@ docker network connect backend-network app
 docker run -d \
   --name postgres \
   --network backend-network \
-  postgres:13
+  -e POSTGRES_PASSWORD="$POSTGRES_PASSWORD" \
+  postgres:17
 ```
 
 ## 💾 資料卷管理指令
@@ -853,10 +860,10 @@ docker volume ls --filter dangling=true
 docker volume ls --format "table {{.Name}}\t{{.Driver}}\t{{.Mountpoint}}"
 ```
 
-### 2. docker volume create - 創建資料卷
+### 2. docker volume create - 建立資料卷
 
 ```bash
-# 創建預設資料卷
+# 建立預設資料卷
 docker volume create my-volume
 
 # 指定驅動
@@ -868,7 +875,7 @@ docker volume create \
   --label environment=prod \
   my-volume
 
-# 創建 NFS 資料卷
+# 建立 NFS 資料卷
 docker volume create \
   --driver local \
   --opt type=nfs \
@@ -883,7 +890,7 @@ docker volume create \
 # 查看資料卷詳細資訊
 docker volume inspect my-volume
 
-# 獲取掛載點
+# 取得掛載點
 docker volume inspect --format='{{.Mountpoint}}' my-volume
 
 # 查看資料卷選項
@@ -899,11 +906,11 @@ docker volume rm my-volume
 # 刪除多個資料卷
 docker volume rm volume1 volume2 volume3
 
-# 刪除所有未使用的資料卷
+# 刪除未使用的匿名資料卷（Engine 23 起預設不含具名資料卷）
 docker volume prune
 
-# 強制刪除（不提示確認）
-docker volume prune -f
+# 連未使用的具名資料卷一起刪除（危險！資料無法復原）
+docker volume prune -a
 ```
 
 ### 資料卷使用範例
@@ -912,17 +919,17 @@ docker volume prune -f
 # 1. 資料庫資料持久化
 docker run -d \
   --name postgres \
-  -e POSTGRES_PASSWORD=secret \
+  -e POSTGRES_PASSWORD="$POSTGRES_PASSWORD" \
   -v postgres-data:/var/lib/postgresql/data \
-  postgres:13
+  postgres:17
 
-# 2. Bind Mount 開發環境
+# 2. Bind Mount 開發環境（my-app:dev 為自行建立的開發映像，需包含相依套件與啟動指令）
 docker run -d \
   --name dev-app \
   -v $(pwd)/src:/app/src \
   -v $(pwd)/config:/app/config:ro \
-  -p 3000:3000 \
-  node:18
+  -p 127.0.0.1:3000:3000 \
+  my-app:dev
 
 # 3. 多個資料卷
 docker run -d \
@@ -987,13 +994,13 @@ docker system df -v
 ### 3. docker system prune - 清理系統
 
 ```bash
-# 清理所有未使用的資源
+# 清理已停止的容器、未使用的網路、懸掛映像與建立快取
 docker system prune
 
-# 包含停止的容器
+# 再加上所有沒有容器使用的映像
 docker system prune -a
 
-# 同時清理資料卷
+# 同時清理未使用的匿名資料卷
 docker system prune --volumes
 
 # 不提示確認
@@ -1007,25 +1014,26 @@ docker system prune --filter "until=2023-01-01"
 docker container prune  # 清理容器
 docker image prune      # 清理映像
 docker network prune    # 清理網路
-docker volume prune     # 清理資料卷
+docker volume prune     # 清理匿名資料卷
 ```
 
 **清理策略對照表：**
 
 | 指令 | 清理內容 | 安全性 |
 |------|----------|--------|
-| `docker container prune` | 已停止的容器 | 安全 |
+| `docker container prune` | 已停止的容器 | 需謹慎（容器內未存到 Volume 的資料會消失） |
 | `docker image prune` | 懸掛映像 | 安全 |
 | `docker image prune -a` | 未使用的映像 | 需謹慎 |
 | `docker network prune` | 未使用的網路 | 安全 |
-| `docker volume prune` | 未使用的資料卷 | **危險** |
-| `docker system prune` | 所有未使用資源（不含 volume） | 需謹慎 |
-| `docker system prune -a --volumes` | 所有未使用資源 | **危險** |
+| `docker volume prune` | 未使用的匿名資料卷 | 需謹慎 |
+| `docker volume prune -a` | 所有未使用的資料卷（含具名） | **危險** |
+| `docker system prune` | 已停止的容器、未使用的網路、懸掛映像、建立快取 | 需謹慎 |
+| `docker system prune -a --volumes` | 上述全部 + 所有未使用的映像 + 匿名資料卷 | **危險** |
 
 ### 4. docker events - 監控事件
 
 ```bash
-# 實時監控 Docker 事件
+# 即時監控 Docker 事件
 docker events
 
 # 過濾特定類型的事件
@@ -1051,7 +1059,7 @@ docker events --format '{{json .}}'
 ### 5. docker stats - 資源使用統計
 
 ```bash
-# 實時顯示容器資源使用
+# 即時顯示容器資源使用
 docker stats
 
 # 顯示特定容器
@@ -1078,11 +1086,11 @@ docker stats --format "table {{.Container}}\t{{.CPUPerc}}\t{{.MemUsage}}"
 | **MEM %** | 記憶體使用百分比 |
 | **NET I/O** | 網路輸入/輸出 |
 | **BLOCK I/O** | 磁碟輸入/輸出 |
-| **PIDS** | 進程數量 |
+| **PIDS** | 行程數量 |
 
 ## 🎯 Docker Compose 基礎指令
 
-Docker Compose 是定義和運行多容器應用的工具。
+Docker Compose 是定義和執行多容器應用的工具。
 
 > 本節使用 Compose V2 的 `docker compose`（Docker CLI 外掛，第一篇安裝的 `docker-compose-plugin`）。舊版獨立執行檔 `docker-compose`（V1）已於 2023 年停止支援。
 
@@ -1104,7 +1112,7 @@ Docker Compose 是定義和運行多容器應用的工具。
 ### 常用 Compose 操作
 
 ```bash
-# 啟動所有服務（背景運行）
+# 啟動所有服務（背景執行）
 docker compose up -d
 
 # 啟動特定服務
@@ -1113,7 +1121,7 @@ docker compose up -d web database
 # 重新建立並啟動
 docker compose up -d --build
 
-# 擴展服務（運行多個實例）
+# 擴展服務（執行多個實例；該服務不可設定 container_name 或固定的主機埠）
 docker compose up -d --scale web=3
 
 # 查看服務狀態
@@ -1163,16 +1171,16 @@ docker rmi $(docker images -q)
 docker rmi $(docker images -f "dangling=true" -q)
 
 # 刪除特定名稱模式的容器
-docker rm $(docker ps -a | grep "test-" | awk '{print $1}')
+docker rm $(docker ps -aq --filter "name=test-")
 
-# 停止並刪除所有以 "dev-" 開頭的容器
-docker ps -a --filter "name=dev-" --format "{{.ID}}" | xargs docker rm -f
+# 停止並刪除所有以 "dev-" 開頭的容器（name 過濾是部分比對，要用 ^ 限定開頭）
+docker ps -a --filter "name=^dev-" --format "{{.ID}}" | xargs docker rm -f
 ```
 
-### 2. 容器調試技巧
+### 2. 容器除錯技巧
 
 ```bash
-# 查看容器進程
+# 查看容器行程
 docker top container-name
 
 # 查看容器詳細資訊
@@ -1184,7 +1192,7 @@ docker exec -it container-name bash
 # 查看容器檔案變更
 docker diff container-name
 
-# 實時查看日誌
+# 即時查看日誌
 docker logs -f --tail 100 container-name
 
 # 複製檔案出來分析
@@ -1204,8 +1212,8 @@ docker history --no-trunc image-name:tag
 docker images --format "table {{.Repository}}\t{{.Tag}}\t{{.Size}}" | \
   sort -k3 -h
 
-# 掃描安全漏洞
-docker scan image-name:tag
+# 掃描安全漏洞（docker scan 已移除，改用 Docker Scout）
+docker scout cves image-name:tag
 
 # 導出映像結構
 docker save image-name:tag -o image.tar
@@ -1228,13 +1236,13 @@ docker events --filter type=container
 docker system df -v
 
 # 詳細的容器資訊
-docker inspect container-name | jq '.State, .HostConfig.Resources'
+docker inspect container-name | jq '.[0] | .State, .HostConfig.Memory, .HostConfig.NanoCpus'
 ```
 
 ### 5. 實用別名設定
 
 ```bash
-# 添加到 ~/.bashrc 或 ~/.zshrc
+# 新增到 ~/.bashrc 或 ~/.zshrc
 
 # Docker 快捷指令
 alias d='docker'
@@ -1244,10 +1252,8 @@ alias dpsa='docker ps -a'
 alias di='docker images'
 alias dex='docker exec -it'
 alias dlog='docker logs -f'
-alias dstop='docker stop $(docker ps -aq)'
-alias drm='docker rm $(docker ps -aq)'
-alias drmi='docker rmi $(docker images -q)'
-alias dprune='docker system prune -af --volumes'
+alias dstop='docker stop $(docker ps -q)'
+alias dprune='docker system prune'  # 保留確認提示；不建議把 -af --volumes 做成別名
 
 # Docker Compose 快捷指令
 alias dcup='docker compose up -d'
@@ -1263,7 +1269,7 @@ alias dcbuild='docker compose up -d --build'
 
 | 操作 | 指令 |
 |------|------|
-| 運行容器 | `docker run -d --name NAME IMAGE` |
+| 執行容器 | `docker run -d --name NAME IMAGE` |
 | 列出容器 | `docker ps` / `docker ps -a` |
 | 停止容器 | `docker stop NAME` |
 | 啟動容器 | `docker start NAME` |
@@ -1294,7 +1300,7 @@ alias dcbuild='docker compose up -d --build'
 | 操作 | 指令 |
 |------|------|
 | 列出網路 | `docker network ls` |
-| 創建網路 | `docker network create NAME` |
+| 建立網路 | `docker network create NAME` |
 | 連接網路 | `docker network connect NET CONTAINER` |
 | 斷開網路 | `docker network disconnect NET CONTAINER` |
 | 查看詳情 | `docker network inspect NAME` |
@@ -1305,10 +1311,10 @@ alias dcbuild='docker compose up -d --build'
 | 操作 | 指令 |
 |------|------|
 | 列出資料卷 | `docker volume ls` |
-| 創建資料卷 | `docker volume create NAME` |
+| 建立資料卷 | `docker volume create NAME` |
 | 查看詳情 | `docker volume inspect NAME` |
 | 刪除資料卷 | `docker volume rm NAME` |
-| 清理資料卷 | `docker volume prune` |
+| 清理匿名資料卷 | `docker volume prune` |
 
 ## 🎓 總結
 
@@ -1317,8 +1323,8 @@ alias dcbuild='docker compose up -d --build'
 ### 核心內容回顧
 
 1. **容器管理**
-   - 運行、停止、刪除容器
-   - 日誌查看與調試
+   - 執行、停止、刪除容器
+   - 日誌查看與除錯
    - 資源監控與限制
 
 2. **映像管理**
@@ -1328,7 +1334,7 @@ alias dcbuild='docker compose up -d --build'
 
 3. **網路管理**
    - 網路模式選擇
-   - 自訂網路創建
+   - 自訂網路建立
    - 容器網路連接
 
 4. **資料卷管理**
@@ -1360,4 +1366,3 @@ alias dcbuild='docker compose up -d --build'
 - 生產環境部署策略
 - CI/CD 整合實踐
 
-掌握這些 Docker 指令，您將能夠高效地管理容器化應用，為進階學習打下堅實的基礎！

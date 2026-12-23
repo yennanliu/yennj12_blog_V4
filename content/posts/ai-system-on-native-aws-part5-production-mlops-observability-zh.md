@@ -2,9 +2,9 @@
 title: "AI System on Native AWS - Part 5 - 生產化 MLOps 與可觀測性"
 date: 2026-07-22T09:00:00+08:00
 draft: false
-description: "前四篇蓋好了四個 AI 系統,但『能跑』跟『敢上線』之間隔著一整套 MLOps。本篇收束整個系列,講清楚 AWS 原生 AI 系統的生產化:SageMaker 的三種部署策略與藍綠/金絲雀更新、Bedrock 模型呼叫日誌與 CloudWatch/X-Ray 可觀測性、模型漂移偵測、成本治理與 tag 分帳、以及用 CDK Pipelines 做基礎設施 CI/CD。全部用 CDK(CloudFormation)描述,並附一張跨五篇的系統對照總表。"
+description: "把「能跑」的 AI 系統變成「敢上線」:SageMaker 藍綠/金絲雀部署、Bedrock 呼叫日誌與 CloudWatch/X-Ray 可觀測性、模型漂移偵測、Cost Allocation Tag 分帳,以及用 CDK Pipelines 做基礎設施 CI/CD。"
 categories: ["all", "ai", "engineering"]
-tags: ["AWS", "CDK", "CloudFormation", "MLOps", "SageMaker", "CloudWatch", "Observability", "Bedrock", "CI/CD", "AI Engineering"]
+tags: ["AWS", "CDK", "CloudFormation", "MLOps", "SageMaker", "Observability", "Bedrock", "AI Engineering"]
 authors: ["yen"]
 readTime: "12 min"
 ---
@@ -60,10 +60,11 @@ Bedrock 可以把**每一次模型呼叫的完整輸入輸出**記到 CloudWatch
 
 ```typescript
 // lib/observability.ts 片段:開啟 Bedrock 呼叫日誌
-import * as bedrock from 'aws-cdk-lib/aws-bedrock';
+import * as cr from 'aws-cdk-lib/custom-resources';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as iam from 'aws-cdk-lib/aws-iam';
+import { Stack } from 'aws-cdk-lib';
 
 const invocationLogGroup = new logs.LogGroup(this, 'BedrockInvocationLogs', {
   retention: logs.RetentionDays.THREE_MONTHS,
@@ -74,13 +75,49 @@ const loggingRole = new iam.Role(this, 'BedrockLoggingRole', {
   assumedBy: new iam.ServicePrincipal('bedrock.amazonaws.com'),
 });
 invocationLogGroup.grantWrite(loggingRole);
-invocationLogBucket.grantWrite(loggingRole);
+// S3 這條路徑不走 role,要用 bucket policy 直接授權 Bedrock 服務
+invocationLogBucket.addToResourcePolicy(new iam.PolicyStatement({
+  principals: [new iam.ServicePrincipal('bedrock.amazonaws.com')],
+  actions: ['s3:PutObject'],
+  resources: [invocationLogBucket.arnForObjects('AWSLogs/*')],
+  conditions: { StringEquals: { 'aws:SourceAccount': Stack.of(this).account } },
+}));
 
-// 帳號層級的 Bedrock logging 設定(每個帳號一份)
-new bedrock.CfnApplicationInferenceProfile; // (示意:實務上用 CfnModelInvocationLoggingConfiguration 或 API)
+// CloudFormation 沒有對應的資源型別,用 custom resource 直接呼叫 API(每個帳號、每個 region 一份)
+const enableLogging: cr.AwsSdkCall = {
+  service: 'Bedrock',
+  action: 'putModelInvocationLoggingConfiguration',
+  parameters: {
+    loggingConfig: {
+      cloudWatchConfig: {
+        logGroupName: invocationLogGroup.logGroupName,
+        roleArn: loggingRole.roleArn,
+      },
+      s3Config: { bucketName: invocationLogBucket.bucketName },
+      textDataDeliveryEnabled: true,
+    },
+  },
+  physicalResourceId: cr.PhysicalResourceId.of('bedrock-invocation-logging'),
+};
+const logging = new cr.AwsCustomResource(this, 'EnableBedrockLogging', {
+  onCreate: enableLogging,
+  onUpdate: enableLogging,
+  onDelete: { service: 'Bedrock', action: 'deleteModelInvocationLoggingConfiguration' },
+  policy: cr.AwsCustomResourcePolicy.fromStatements([
+    new iam.PolicyStatement({
+      actions: [
+        'bedrock:PutModelInvocationLoggingConfiguration',
+        'bedrock:DeleteModelInvocationLoggingConfiguration',
+      ],
+      resources: ['*'],
+    }),
+    new iam.PolicyStatement({ actions: ['iam:PassRole'], resources: [loggingRole.roleArn] }),
+  ]),
+});
+logging.node.addDependency(loggingRole);
 ```
 
-> Bedrock 的呼叫日誌是**帳號層級**設定(`PutModelInvocationLoggingConfiguration`),開一次全帳號生效。務必啟用——它同時滿足「除錯」「成本歸因」「合規審計」三個需求。注意 prompt/completion 可能含 PII,S3 桶要加密並限制存取。
+> Bedrock 的呼叫日誌是**帳號 + region 層級**設定(`PutModelInvocationLoggingConfiguration`),有用到的每個 region 都要各開一次。務必啟用——它同時滿足「除錯」「成本歸因」「合規審計」三個需求。注意 prompt/completion 可能含 PII,S3 桶要加密並限制存取。
 
 ### 2.3 自訂指標與儀表板
 
@@ -119,7 +156,7 @@ new cw.Metric({ namespace: 'AISystems/RAG', metricName: 'AnsweredWithoutCitation
   .addAlarmAction(new actions.SnsAction(alarmTopic));
 
 // 例:Bedrock 限流(429)升高告警
-new cw.Metric({ namespace: 'AWS/Bedrock', metricName: 'InvocationClientErrors', statistic: 'Sum' })
+new cw.Metric({ namespace: 'AWS/Bedrock', metricName: 'InvocationThrottles', statistic: 'Sum' })
   .createAlarm(this, 'ThrottleAlarm', {
     threshold: 50, evaluationPeriods: 1,
     comparisonOperator: cw.ComparisonOperator.GREATER_THAN_THRESHOLD,
@@ -316,7 +353,7 @@ CDK 專案用 CDK Pipelines 最順;但如果團隊的 CI 標準已是 GitHub Act
 
 ---
 
-## 七、系列總結:五個系統,一套心法
+## 七、基礎篇總結:五個系統,一套心法
 
 走完五篇,我們蓋了五個 AWS 原生 AI 系統。最後用一張總表把它們放在一起看:
 
@@ -347,9 +384,9 @@ P5 MLOps 生產化            CloudWatch + X-Ray +           可觀測+部署+  
 
 3. **MLOps 不是上線後才補的,是從第一天就 code 進 stack 的。** 可觀測性、部署策略、成本標籤、CI/CD,全部用 CDK 描述、全部版本控制。「能跑」跟「敢上線」的距離,就是這一整套非功能設計。
 
-而 CDK(CloudFormation)是貫穿這一切的線:五個系統、每一個資源、每一條權限、每一個告警、每一個成本標籤,都是同一種語言寫出來的、可版本控制、可 review、可一鍵重建的程式碼。這,就是「AI System on Native AWS」的全貌。
+而 CDK(CloudFormation)是貫穿這一切的線:五個系統、每一個資源、每一條權限、每一個告警、每一個成本標籤,都是同一種語言寫出來的、可版本控制、可 review、可一鍵重建的程式碼。這,就是「AI System on Native AWS」基礎篇的全貌。
 
-感謝一路讀到這裡。願你的下一個 AI 系統,從 demo 到上線,都走得穩。
+基礎篇到這裡告一段落。進階篇從 [Part 6:企業級多租戶 RAG 平台](/posts/ai-system-on-native-aws-part6-enterprise-multi-tenant-rag-zh/) 開始,把這五個系統推向多租戶、模型治理、即時風控、資安合規與平台工程。
 
 ---
 

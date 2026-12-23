@@ -1,27 +1,26 @@
 ---
-title: "Database Performance Optimization: From Slow Queries to Sub-millisecond Response Times"
+title: "Database Performance Optimization: From Slow Queries to Predictable Latency"
 date: 2025-08-10T15:28:17+08:00
 draft: false
 authors: ["yen"]
 categories: ["all", "engineering"]
 tags: ["Database", "Performance", "Optimization", "postgresql", "Redis"]
-summary: "A comprehensive guide to database performance optimization techniques that helped us reduce query response times from seconds to milliseconds."
-description: "A comprehensive guide to database performance optimization techniques that helped us reduce query response times from seconds to milliseconds."
+description: "Find and fix slow PostgreSQL queries: pg_stat_statements, composite and partial indexes, N+1 removal, caching, pool sizing, read replicas and alerts."
 readTime: "15 min"
 ---
 
-Database performance is often the bottleneck in web applications. Over the past year, we've transformed our database layer from a source of constant performance issues to a highly optimized system that consistently delivers sub-millisecond response times.
+Database performance is often the bottleneck in web applications. This post works through the usual fixes for a PostgreSQL-backed service in the order they tend to pay off: find the expensive queries, index them, remove the queries you do not need, cache, then tune connections and replicas.
 
 ## The Performance Crisis
 
-Our journey began with a crisis. Our main application database was experiencing:
+The symptoms usually arrive together:
 
-- **Query timeouts**: 15% of queries taking over 30 seconds
-- **Connection pool exhaustion**: Regular 503 errors during peak traffic  
-- **Cascading failures**: Slow queries blocking other operations
-- **Poor user experience**: Page load times exceeding 5 seconds
+- **Query timeouts**: some queries run for seconds instead of milliseconds
+- **Connection pool exhaustion**: 503 errors during peak traffic
+- **Cascading failures**: slow queries hold connections and block unrelated operations
+- **Poor user experience**: pages wait on the slowest query they need
 
-The root cause analysis revealed multiple issues across our database architecture.
+They share a cause: a slow query holds its connection for longer, so the pool runs dry sooner. That is why the order below starts with the queries and not with the pool size.
 
 ## Systematic Performance Analysis
 
@@ -30,12 +29,15 @@ The root cause analysis revealed multiple issues across our database architectur
 The first step was understanding where time was being spent:
 
 ```sql
--- Enable query logging for analysis
-ALTER SYSTEM SET log_statement = 'all';
-ALTER SYSTEM SET log_duration = on;
-ALTER SYSTEM SET log_min_duration_statement = 1000; -- Log queries > 1s
+-- Log only the statements slower than 1s. (log_statement = 'all' would log
+-- every statement, which is expensive on a busy server.)
+ALTER SYSTEM SET log_min_duration_statement = 1000;
+SELECT pg_reload_conf();
 
--- Analyze slow queries (PostgreSQL 13+ column names;
+-- Needs shared_preload_libraries = 'pg_stat_statements' and a restart first
+CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+
+-- Where does the time go? (PostgreSQL 13+ column names;
 -- before 13 they were total_time / mean_time)
 SELECT 
     query,
@@ -44,26 +46,28 @@ SELECT
     mean_exec_time,
     rows
 FROM pg_stat_statements
-ORDER BY mean_exec_time DESC
+ORDER BY total_exec_time DESC
 LIMIT 10;
 ```
 
-This revealed our top performance killers:
+Sort by total time, not mean time: a fast query that runs thousands of times never appears in a "slowest queries" list, yet it can cost more than the slowest one. The two typical offenders are:
 
 ```sql
 -- Problematic query #1: N+1 query pattern
-SELECT * FROM users WHERE id = $1; -- Called 1000+ times per request
+SELECT * FROM users WHERE id = $1; -- Fast, but called once per row of another result
 
 -- Problematic query #2: Missing index
 SELECT * FROM orders 
 WHERE created_at BETWEEN $1 AND $2 
 AND status = 'pending'
-ORDER BY created_at DESC; -- 45 second execution time
+ORDER BY created_at DESC; -- Scans the whole table, then sorts
 ```
+
+Run the second one under `EXPLAIN (ANALYZE, BUFFERS)` before and after each change. The plan tells you whether the index is used; the timing tells you whether it was worth it.
 
 ### 2. Index Strategy Overhaul
 
-Strategic indexing provided immediate improvements:
+Indexes come first because they need no application change:
 
 ```sql
 -- Composite index for filtering and sorting
@@ -71,7 +75,7 @@ CREATE INDEX CONCURRENTLY idx_orders_status_created
 ON orders (status, created_at DESC) 
 WHERE status IN ('pending', 'processing');
 
--- Partial index for active users
+-- Partial index for looking up active users by email
 CREATE INDEX CONCURRENTLY idx_users_active_email 
 ON users (email) 
 WHERE deleted_at IS NULL;
@@ -81,10 +85,10 @@ CREATE INDEX CONCURRENTLY idx_users_lower_email
 ON users (LOWER(email));
 ```
 
-**Results:**
-- Query time reduced from 45s to 12ms (99.97% improvement)
-- Index size kept minimal with partial indexes
-- No impact on write performance
+**What this changes:**
+- The pending-orders query no longer scans and sorts the table. It walks one index range that is already in `created_at DESC` order.
+- The partial indexes stay small, but PostgreSQL uses one only when the query's `WHERE` clause implies the index predicate. `status = 'pending'` as a literal qualifies; a generic prepared plan for `status = $3` does not.
+- Write cost: every index is extra work for each INSERT, and for each UPDATE that cannot be done as a heap-only tuple (HOT) update. A partial index costs nothing for rows outside its predicate.
 
 ### 3. Query Optimization Techniques
 
@@ -141,19 +145,17 @@ func GetUsersWithOrders(userIDs []string) ([]*User, error) {
 #### Query Restructuring
 
 ```sql
--- Before: Inefficient subquery
-SELECT * FROM products p
-WHERE p.category_id IN (
-    SELECT c.id FROM categories c 
-    WHERE c.name LIKE '%electronics%'
-);
+-- Before: the function hides created_at from any index on it
+SELECT id, total FROM orders
+WHERE DATE(created_at) = '2025-08-01';
 
--- After: Efficient join
-SELECT p.* 
-FROM products p
-INNER JOIN categories c ON p.category_id = c.id
-WHERE c.name LIKE '%electronics%';
+-- After: a plain range on the column can use the index
+SELECT id, total FROM orders
+WHERE created_at >= '2025-08-01'
+  AND created_at <  '2025-08-02';
 ```
+
+The same applies to `LIKE '%electronics%'`: a leading wildcard rules out a B-tree index, and a `pg_trgm` GIN index is the usual fix. Rewriting `IN (SELECT …)` as a join, on the other hand, rarely helps in PostgreSQL, because the planner already turns the subquery into a join.
 
 ## Caching Architecture
 
@@ -175,11 +177,11 @@ func (ch *CacheHierarchy) GetUser(id string) (*User, error) {
     // L2: Check Redis
     if userData, err := ch.l2.Get("user:" + id); err == nil {
         user := &User{}
-        json.Unmarshal(userData, user)
-        
-        // Populate L1 cache
-        ch.l1.Set("user:"+id, user, time.Minute*5)
-        return user, nil
+        // An entry that does not parse is treated as a miss
+        if err := json.Unmarshal(userData, user); err == nil {
+            ch.l1.Set("user:"+id, user, time.Minute*5) // Populate L1 cache
+            return user, nil
+        }
     }
     
     // L3: Query database
@@ -189,8 +191,9 @@ func (ch *CacheHierarchy) GetUser(id string) (*User, error) {
     }
     
     // Populate both cache levels
-    userData, _ := json.Marshal(user)
-    ch.l2.Set("user:"+id, userData, time.Hour)
+    if userData, err := json.Marshal(user); err == nil {
+        ch.l2.Set("user:"+id, userData, time.Hour)
+    }
     ch.l1.Set("user:"+id, user, time.Minute*5)
     
     return user, nil
@@ -201,89 +204,63 @@ func (ch *CacheHierarchy) GetUser(id string) (*User, error) {
 
 ```go
 type CacheInvalidator struct {
-    redis   *redis.Client
-    local   cache.Cache
-    patterns map[string][]string
+    redis *redis.Client // github.com/redis/go-redis/v9
+    local *cache.Cache  // github.com/patrickmn/go-cache
 }
 
-func (ci *CacheInvalidator) InvalidateUser(userID string) error {
+// Call this after the database transaction has committed. Invalidating earlier
+// lets a concurrent reader put the old row straight back into the cache.
+func (ci *CacheInvalidator) InvalidateUser(ctx context.Context, userID string) error {
     keys := []string{
         "user:" + userID,
         "user_orders:" + userID,
         "user_preferences:" + userID,
     }
-    
-    // Invalidate Redis cache
-    for _, key := range keys {
-        if err := ci.redis.Del(key).Err(); err != nil {
-            return err
-        }
-    }
-    
-    // Invalidate local cache
+
     for _, key := range keys {
         ci.local.Delete(key)
     }
-    
-    return nil
+    return ci.redis.Del(ctx, keys...).Err()
 }
 ```
+
+This clears Redis and the local cache of the instance that ran the write. Every other instance keeps its own L1 copy until the TTL expires, up to five minutes with the settings above. If that is too stale, shorten the L1 TTL or broadcast the invalidated keys, for example over Redis pub/sub.
 
 ## Connection Pool Optimization
 
 ### Database Connection Management
 
 ```go
-type DBConfig struct {
-    MaxOpenConns    int
-    MaxIdleConns    int
-    ConnMaxLifetime time.Duration
-    ConnMaxIdleTime time.Duration
-}
-
-func optimizeConnectionPool() *sql.DB {
-    config := &DBConfig{
-        MaxOpenConns:    50,  // Based on server capacity
-        MaxIdleConns:    25,  // Half of max open
-        ConnMaxLifetime: 30 * time.Minute,
-        ConnMaxIdleTime: 10 * time.Minute,
-    }
-    
-    db.SetMaxOpenConns(config.MaxOpenConns)
-    db.SetMaxIdleConns(config.MaxIdleConns)
-    db.SetConnMaxLifetime(config.ConnMaxLifetime)
-    db.SetConnMaxIdleTime(config.ConnMaxIdleTime)
-    
-    return db
+func configurePool(db *sql.DB) {
+    db.SetMaxOpenConns(50) // Per process: multiply by the number of instances
+    db.SetMaxIdleConns(25)
+    db.SetConnMaxLifetime(30 * time.Minute)
+    db.SetConnMaxIdleTime(10 * time.Minute)
 }
 ```
+
+The numbers are a starting point, not a recommendation. Two constraints decide them: the sum over all instances must stay below the server's `max_connections`, and past the point where the database's CPUs and disks are busy, more connections only add queueing inside the database.
 
 ### Connection Pool Monitoring
 
+`database/sql` already tracks the pool, and the Prometheus Go client ships a collector that exports it, so there is no polling loop to write:
+
 ```go
+import (
+    "database/sql"
+
+    "github.com/prometheus/client_golang/prometheus"
+    "github.com/prometheus/client_golang/prometheus/collectors"
+)
+
 func monitorConnectionPool(db *sql.DB) {
-    ticker := time.NewTicker(time.Minute)
-    defer ticker.Stop()
-    
-    for {
-        select {
-        case <-ticker.C:
-            stats := db.Stats()
-            
-            metrics.Gauge("db.connections.open").Set(float64(stats.OpenConnections))
-            metrics.Gauge("db.connections.idle").Set(float64(stats.Idle))
-            metrics.Gauge("db.connections.in_use").Set(float64(stats.InUse))
-            metrics.Counter("db.connections.wait_count").Add(float64(stats.WaitCount))
-            
-            if stats.WaitCount > 0 {
-                log.Warn("Database connection pool under pressure", 
-                    "wait_count", stats.WaitCount,
-                    "wait_duration", stats.WaitDuration)
-            }
-        }
-    }
+    // Exports go_sql_in_use_connections, go_sql_max_open_connections,
+    // go_sql_wait_count_total and more, labelled db_name="app"
+    prometheus.MustRegister(collectors.NewDBStatsCollector(db, "app"))
 }
 ```
+
+The one to watch is `go_sql_wait_count_total`. It is a counter that only grows, so look at its rate: a sustained non-zero rate means requests are waiting for a connection.
 
 ## Read Replica Strategy
 
@@ -291,53 +268,32 @@ func monitorConnectionPool(db *sql.DB) {
 
 ```go
 type DatabaseCluster struct {
-    master   *sql.DB
+    primary  *sql.DB
     replicas []*sql.DB
-    selector ReplicaSelector
+    next     atomic.Uint64
 }
 
-type QueryContext struct {
-    Type     QueryType
-    UserID   string
-    Priority Priority
+// Writes always go to the primary
+func (dc *DatabaseCluster) Exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
+    return dc.primary.ExecContext(ctx, query, args...)
 }
 
-func (dc *DatabaseCluster) Query(ctx QueryContext, query string, args ...interface{}) (*sql.Rows, error) {
-    switch ctx.Type {
-    case QueryTypeWrite, QueryTypeTransactional:
-        return dc.master.Query(query, args...)
-        
-    case QueryTypeRead:
-        replica := dc.selector.SelectReplica(ctx)
-        return replica.Query(query, args...)
-        
-    default:
-        return nil, errors.New("unknown query type")
+// Reads go to a replica, unless the caller needs data it has just written
+func (dc *DatabaseCluster) Query(ctx context.Context, needFresh bool, query string, args ...any) (*sql.Rows, error) {
+    if needFresh || len(dc.replicas) == 0 {
+        return dc.primary.QueryContext(ctx, query, args...)
     }
+    return dc.nextReplica().QueryContext(ctx, query, args...)
 }
 
-// Weighted round-robin replica selection
-type WeightedRoundRobin struct {
-    replicas []ReplicaWithWeight
-    current  int
-    mutex    sync.Mutex
-}
-
-func (wrr *WeightedRoundRobin) SelectReplica(ctx QueryContext) *sql.DB {
-    wrr.mutex.Lock()
-    defer wrr.mutex.Unlock()
-    
-    // High priority queries go to least loaded replica
-    if ctx.Priority == PriorityHigh {
-        return wrr.selectLeastLoaded()
-    }
-    
-    // Standard round-robin for normal queries
-    replica := wrr.replicas[wrr.current%len(wrr.replicas)]
-    wrr.current++
-    return replica.DB
+// Round-robin; the atomic counter makes it safe for concurrent requests
+func (dc *DatabaseCluster) nextReplica() *sql.DB {
+    n := dc.next.Add(1) - 1
+    return dc.replicas[n%uint64(len(dc.replicas))]
 }
 ```
+
+`needFresh` exists because replication is asynchronous by default: a user who saves a form and is redirected to a page read from a replica may not see the change yet. Reads inside a transaction must also stay on the primary. What this sketch leaves out is health checking: a dead replica keeps receiving its share of the reads.
 
 ## Query Result Optimization
 
@@ -351,10 +307,15 @@ LIMIT 20 OFFSET 10000;
 
 -- Efficient: Cursor-based pagination
 SELECT * FROM posts 
-WHERE created_at < $1  -- cursor from previous page
-ORDER BY created_at DESC 
+WHERE (created_at, id) < ($1, $2)  -- last row of the previous page
+ORDER BY created_at DESC, id DESC
 LIMIT 20;
+
+-- The index that lets it start reading at the cursor
+CREATE INDEX CONCURRENTLY idx_posts_created_id ON posts (created_at DESC, id DESC);
 ```
+
+The `id` is not decoration. `created_at` is not unique, so a cursor on the timestamp alone skips the rows that share the boundary timestamp. For the same reason the cursor must keep the full precision of the column: PostgreSQL stores microseconds, and `time.RFC3339` would cut them off.
 
 ```go
 type CursorPagination struct {
@@ -362,53 +323,71 @@ type CursorPagination struct {
     Limit  int    `json:"limit"`
 }
 
-func (p *PostService) GetPosts(pagination CursorPagination) (*PostsResponse, error) {
-    var cursor time.Time
-    var err error
-    
-    if pagination.Cursor != "" {
-        cursor, err = time.Parse(time.RFC3339, pagination.Cursor)
+const postColumns = `SELECT id, title, content, created_at FROM posts `
+
+func (p *PostService) GetPosts(ctx context.Context, page CursorPagination) (*PostsResponse, error) {
+    limit := min(max(page.Limit, 1), 100) // Never trust the client's page size
+
+    // Fetch one extra row to learn whether there is a next page
+    query := postColumns + `ORDER BY created_at DESC, id DESC LIMIT $1`
+    args := []any{limit + 1}
+
+    if page.Cursor != "" {
+        createdAt, id, err := decodeCursor(page.Cursor)
         if err != nil {
             return nil, err
         }
-    } else {
-        cursor = time.Now()
+        query = postColumns + `WHERE (created_at, id) < ($2, $3)
+            ORDER BY created_at DESC, id DESC LIMIT $1`
+        args = append(args, createdAt, id)
     }
-    
-    query := `
-        SELECT id, title, content, created_at 
-        FROM posts 
-        WHERE created_at < $1 
-        ORDER BY created_at DESC 
-        LIMIT $2`
-    
-    rows, err := p.db.Query(query, cursor, pagination.Limit+1)
+
+    rows, err := p.db.QueryContext(ctx, query, args...)
     if err != nil {
         return nil, err
     }
     defer rows.Close()
-    
-    posts := make([]*Post, 0, pagination.Limit)
-    var nextCursor string
-    
+
+    posts := make([]*Post, 0, limit+1)
     for rows.Next() {
         post := &Post{}
         if err := rows.Scan(&post.ID, &post.Title, &post.Content, &post.CreatedAt); err != nil {
             return nil, err
         }
-        
-        if len(posts) == pagination.Limit {
-            nextCursor = post.CreatedAt.Format(time.RFC3339)
-            break
-        }
-        
         posts = append(posts, post)
     }
-    
-    return &PostsResponse{
-        Posts:      posts,
-        NextCursor: nextCursor,
-    }, nil
+    if err := rows.Err(); err != nil {
+        return nil, err
+    }
+
+    resp := &PostsResponse{Posts: posts}
+    if len(posts) > limit {
+        resp.Posts = posts[:limit]
+        // The last row we return, not the extra one: that row starts the next page
+        last := resp.Posts[limit-1]
+        resp.NextCursor = encodeCursor(last.CreatedAt, last.ID)
+    }
+    return resp, nil
+}
+
+func encodeCursor(createdAt time.Time, id int64) string {
+    return fmt.Sprintf("%s_%d", createdAt.UTC().Format(time.RFC3339Nano), id)
+}
+
+func decodeCursor(cursor string) (time.Time, int64, error) {
+    ts, idStr, ok := strings.Cut(cursor, "_")
+    if !ok {
+        return time.Time{}, 0, errors.New("invalid cursor")
+    }
+    createdAt, err := time.Parse(time.RFC3339Nano, ts)
+    if err != nil {
+        return time.Time{}, 0, fmt.Errorf("invalid cursor: %w", err)
+    }
+    id, err := strconv.ParseInt(idStr, 10, 64)
+    if err != nil {
+        return time.Time{}, 0, fmt.Errorf("invalid cursor: %w", err)
+    }
+    return createdAt, id, nil
 }
 ```
 
@@ -444,7 +423,7 @@ func (us *UserService) GetUserSummaries(ids []string) ([]*UserSummary, error) {
         summaries = append(summaries, summary)
     }
     
-    return summaries, nil
+    return summaries, rows.Err()
 }
 ```
 
@@ -452,41 +431,37 @@ func (us *UserService) GetUserSummaries(ids []string) ([]*UserSummary, error) {
 
 ### Key Metrics Dashboard
 
+Record the duration of every query in a histogram. An average hides the slow tail, and percentiles cannot be recovered from it later.
+
 ```go
-type DatabaseMetrics struct {
-    QueryLatencyP50   time.Duration
-    QueryLatencyP95   time.Duration
-    QueryLatencyP99   time.Duration
-    QueriesPerSecond  float64
-    ErrorRate         float64
-    CacheHitRate      float64
-    ConnectionUtilization float64
+var (
+    queryDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{
+        Name:    "db_query_duration_seconds",
+        Help:    "Duration of database queries.",
+        Buckets: []float64{.001, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10},
+    }, []string{"query"})
+
+    cacheRequests = promauto.NewCounterVec(prometheus.CounterOpts{
+        Name: "cache_requests_total",
+        Help: "Cache lookups by result.",
+    }, []string{"result"})
+)
+
+// observeQuery takes a short fixed name such as "orders_pending", never the SQL
+// text: every distinct label value creates new time series.
+func observeQuery(name string, run func() error) error {
+    start := time.Now()
+    err := run()
+    queryDuration.WithLabelValues(name).Observe(time.Since(start).Seconds())
+    return err
 }
 
-func collectMetrics(db *sql.DB, cache cache.Cache) {
-    ticker := time.NewTicker(time.Second * 10)
-    defer ticker.Stop()
-    
-    for {
-        select {
-        case <-ticker.C:
-            stats := db.Stats()
-            
-            // Connection metrics
-            metrics.Gauge("db.connections.utilization").Set(
-                float64(stats.InUse) / float64(stats.MaxOpenConns))
-            
-            // Query performance metrics
-            queryStats := getQueryStats()
-            metrics.Histogram("db.query.latency").Observe(queryStats.MeanLatency)
-            metrics.Counter("db.queries.total").Add(queryStats.Count)
-            
-            // Cache metrics
-            cacheStats := cache.Stats()
-            hitRate := float64(cacheStats.Hits) / float64(cacheStats.Hits + cacheStats.Misses)
-            metrics.Gauge("cache.hit_rate").Set(hitRate)
-        }
+func recordCacheLookup(hit bool) {
+    result := "miss"
+    if hit {
+        result = "hit"
     }
+    cacheRequests.WithLabelValues(result).Inc()
 }
 ```
 
@@ -498,41 +473,27 @@ groups:
   - name: database_performance
     rules:
       - alert: HighQueryLatency
-        expr: histogram_quantile(0.95, db_query_duration_seconds) > 1
+        expr: histogram_quantile(0.95, sum(rate(db_query_duration_seconds_bucket[5m])) by (le)) > 1
         for: 2m
         annotations:
-          summary: "Database query latency is high"
+          summary: "p95 database query latency is above 1s"
           
       - alert: LowCacheHitRate
-        expr: cache_hit_rate < 0.8
+        expr: |
+          sum(rate(cache_requests_total{result="hit"}[5m]))
+            / sum(rate(cache_requests_total[5m])) < 0.8
         for: 5m
         annotations:
-          summary: "Cache hit rate is below optimal threshold"
+          summary: "Cache hit rate is below 80%"
           
       - alert: DatabaseConnectionsHigh
-        expr: db_connections_utilization > 0.8
+        expr: go_sql_in_use_connections / go_sql_max_open_connections > 0.8
         for: 1m
         annotations:
-          summary: "Database connection pool utilization is high"
+          summary: "Database connection pool is over 80% in use"
 ```
 
-## Results and Impact
-
-> **Note:** The figures in this section are an illustrative composite of what this kind of optimization typically achieves, not measurements from a specific named system. Measure your own before/after numbers.
-
-The kind of improvements this systematic approach can yield:
-
-### Performance Improvements
-- **Query latency**: 95th percentile reduced from 15s to 50ms
-- **Cache hit rate**: Increased from 60% to 95%
-- **Connection pool efficiency**: Eliminated connection timeouts
-- **Error rate**: Reduced database errors by 99.8%
-
-### Business Impact
-- **Page load times**: Improved from 5s to under 500ms
-- **User satisfaction**: 40% increase in user engagement metrics
-- **Infrastructure costs**: 30% reduction in database server requirements
-- **Developer productivity**: Faster development cycles with reliable performance
+The thresholds are examples. Set them from your own baseline, measured before the first change, so that you can also show what each change achieved.
 
 ## Key Takeaways
 

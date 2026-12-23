@@ -2,1632 +2,708 @@
 title: "Deploying Hugging Face Models to AWS: A Complete Guide with CDK, SageMaker, and Lambda"
 date: 2025-11-30T12:00:00Z
 draft: false
-description: "Learn how to deploy production-ready Hugging Face AI models to AWS using CDK (TypeScript), SageMaker, and Lambda. Comprehensive guide covering system design, infrastructure setup, model deployment, API creation, and best practices for scalable ML applications."
+description: "Serve a slow Hugging Face model with SageMaker Async Inference, Lambda and API Gateway in CDK TypeScript: custom container, queue-based scaling and cost."
 categories: ["all", "ai", "engineering", "infrastructure"]
-tags: ["AWS CDK", "SageMaker", "Lambda", "Hugging Face", "Machine Learning", "MLOps", "TypeScript", "Python", "API Gateway", "AI", "Deep Learning", "AWS"]
+tags: ["SageMaker", "Hugging Face", "ML", "MLOps", "TypeScript", "Python", "AI", "AWS"]
 authors: ["yen"]
-readTime: "28 min"
+readTime: "15 min"
 ---
 
 ## 🎯 Introduction
 
-Deploying machine learning models to production is a complex challenge that goes far beyond training a model. When working with large models from Hugging Face—whether it's image generation, text-to-image synthesis, or other AI tasks—you need robust infrastructure that handles:
+Serving a large Hugging Face model raises one question before any other: does a request finish while the caller waits? For Stable Diffusion XL (SDXL) on an entry-level GPU, it does not. This guide plans for 30-60 seconds per image, and an API Gateway REST integration gives up after 29 seconds by default. A plain "API calls Lambda, Lambda calls the model" design therefore returns errors for work that succeeds.
 
-- **Scalability**: Auto-scaling to handle variable loads from 0 to thousands of concurrent requests
-- **Cost Efficiency**: Paying only for what you use while maintaining performance
-- **Reliability**: 99.9%+ uptime with proper error handling and monitoring
-- **Security**: Protecting models, data, and API endpoints
-- **Observability**: Comprehensive logging, metrics, and tracing
+The design here accepts a job, returns an ID, and lets the client fetch the image later. It uses SageMaker Asynchronous Inference, two small Lambda functions and AWS CDK in TypeScript, with a container you build yourself.
 
-This comprehensive guide demonstrates how to deploy a Hugging Face model to AWS using infrastructure as code (CDK with TypeScript), combining SageMaker for model hosting and Lambda for API orchestration.
+> The 30-60 second figure is a sizing assumption, not a benchmark. Measure your own model, step count and instance type. If a request reliably finishes in a few seconds, use a real-time endpoint and skip the polling.
 
-> 💡 **Core Philosophy**: "Production ML deployment isn't about running inference—it's about building a reliable, scalable, cost-effective system that serves predictions while handling failures gracefully"
+The infrastructure is close to the one in [Building AI Music Generation Platform](/posts/ai-music-generation-aws-cdk-infrastructure/), which compares the SageMaker serving options in more detail. This post adds the part that one leaves out: writing and packaging the inference container.
 
 ### 🎬 What We'll Build
 
-We'll deploy a complete ML inference system with:
-
-- **Hugging Face Model** on SageMaker for scalable inference
-- **Lambda Functions** for API endpoints and orchestration
-- **API Gateway** for RESTful API access
-- **S3** for model artifacts and output storage
-- **CloudWatch** for monitoring and logging
-- **IAM** for fine-grained security controls
-- **VPC** configuration for network isolation
+- **A custom inference container** with the model weights baked in
+- **A SageMaker asynchronous endpoint** that scales on queue depth, down to zero in development
+- **Two Lambda functions**: submit a job and report its status
+- **A REST API** with request validation, API keys and quotas
+- **Alarms** for failed and stuck jobs
 
 ## 🏗️ System Architecture
-
-### 📊 High-Level Architecture
-
-```mermaid
-graph TB
-    Client[Client Application] --> APIG[API Gateway]
-    APIG --> Lambda1[Lambda: API Handler]
-    Lambda1 --> SQS[SQS Queue - Optional]
-    Lambda1 --> SageMaker[SageMaker Endpoint]
-    SageMaker --> Model[Hugging Face Model]
-    Lambda1 --> S3[S3: Results Storage]
-    Lambda1 --> DynamoDB[DynamoDB: Metadata]
-
-    CloudWatch[CloudWatch Logs & Metrics]
-    SageMaker -.-> CloudWatch
-    Lambda1 -.-> CloudWatch
-
-    CDK[CDK Stack TypeScript] -.->|Deploys| APIG
-    CDK -.->|Deploys| Lambda1
-    CDK -.->|Deploys| SageMaker
-    CDK -.->|Deploys| S3
-
-    style Client fill:#ff6b6b
-    style SageMaker fill:#4ecdc4
-    style Lambda1 fill:#feca57
-    style CDK fill:#95e1d3
-    style Model fill:#a29bfe
-```
-
-### 🔄 Request Flow
 
 ```mermaid
 sequenceDiagram
     participant Client
-    participant API Gateway
-    participant Lambda
-    participant SageMaker
+    participant API as API Gateway
+    participant Submit as Submit Lambda
+    participant Status as Status Lambda
+    participant DB as DynamoDB
     participant S3
-    participant DynamoDB
+    participant SM as SageMaker async endpoint
 
-    Client->>API Gateway: POST /predict
-    API Gateway->>Lambda: Invoke with payload
-    Lambda->>DynamoDB: Store request metadata
-    Lambda->>SageMaker: InvokeEndpoint
-    SageMaker->>SageMaker: Run inference
-    SageMaker-->>Lambda: Return prediction
-    Lambda->>S3: Store result (if large)
-    Lambda->>DynamoDB: Update status
-    Lambda-->>API Gateway: Return response
-    API Gateway-->>Client: JSON response
+    Client->>API: POST /predict
+    API->>Submit: validated body
+    Submit->>S3: store input JSON
+    Submit->>SM: InvokeEndpointAsync(input location)
+    SM-->>Submit: queued, output location
+    Submit->>DB: jobId → output location
+    Submit-->>Client: 202 with jobId
+
+    SM->>S3: read input
+    SM->>SM: run the model on the GPU
+    SM->>S3: write PNG
+
+    loop until completed or failed
+        Client->>API: GET /status/{jobId}
+        API->>Status: jobId
+        Status->>S3: does the output exist?
+        Status-->>Client: processing, or completed with a download URL
+    end
 ```
 
-### 🎯 Architecture Decisions
+No Lambda function waits for the GPU, so neither Lambda duration nor the API timeout depends on the model.
 
-| Decision | Choice | Reasoning |
-|----------|--------|-----------|
-| **Model Hosting** | SageMaker | Auto-scaling, managed infrastructure, optimized for ML |
-| **API Layer** | Lambda + API Gateway | Serverless, cost-effective, scales automatically |
-| **Storage** | S3 + DynamoDB | Durable storage for results, fast metadata access |
-| **IaC Tool** | AWS CDK (TypeScript) | Type-safe, familiar language, great AWS integration |
-| **Async Processing** | SQS (Optional) | Handles long-running inference, decouples components |
+| Decision | Choice | Why | When to choose differently |
+|----------|--------|-----|----------------------------|
+| **Serving mode** | Asynchronous Inference | Built-in queue, up to one hour per job, can scale to zero | Real-time endpoint for requests that finish in seconds |
+| **Container** | Custom image | Full control over libraries and the response format | AWS Hugging Face containers for standard text tasks |
+| **Weights** | Baked into the image | Pinned, no download at start, no internet access needed | `ModelDataSource` from S3 when images become unmanageably large |
+| **Result delivery** | Polling | Works for every client | SNS notifications via `notificationConfig` for server-side callers |
 
-## 📦 Prerequisites and Setup
+## 📦 Prerequisites
 
-### 🛠️ Required Tools
+- Node.js 22 or later and the AWS CDK CLI (`npx cdk --version`)
+- Docker with at least 40 GB of free disk space; the image holds a CUDA runtime plus about 7 GB of weights
+- An AWS account with a SageMaker service quota of at least 1 for `ml.g4dn.xlarge` **endpoint usage**. New accounts often have 0; request an increase before deploying
 
 ```bash
-# Node.js and npm
-node --version  # v18+ recommended
-npm --version
-
-# AWS CDK
-npm install -g aws-cdk
-cdk --version
-
-# AWS CLI
-aws --version
-aws configure  # Set up credentials
-
-# Python (for model code)
-python3 --version  # 3.9+ recommended
-pip3 --version
-
-# Docker (for building container images)
-docker --version
+mkdir ml-inference-cdk && cd ml-inference-cdk
+npx cdk init app --language typescript
+npm install @aws-sdk/client-sagemaker-runtime @aws-sdk/client-s3 \
+  @aws-sdk/s3-request-presigner @aws-sdk/client-dynamodb @aws-sdk/lib-dynamodb
+npm install --save-dev @types/aws-lambda esbuild
+npx cdk bootstrap
 ```
-
-### 🔑 AWS Credentials Setup
-
-```bash
-# Configure AWS credentials
-aws configure
-
-# Verify credentials
-aws sts get-caller-identity
-
-# Bootstrap CDK (first time only)
-cdk bootstrap aws://ACCOUNT-ID/REGION
-```
-
-## 🏗️ CDK Project Structure
 
 ```
 ml-inference-cdk/
-├── bin/
-│   └── ml-inference.ts          # CDK app entry point
-├── lib/
-│   ├── stacks/
-│   │   ├── vpc-stack.ts         # VPC configuration
-│   │   ├── sagemaker-stack.ts   # SageMaker endpoint
-│   │   ├── lambda-stack.ts      # Lambda functions
-│   │   └── api-stack.ts         # API Gateway
-│   ├── constructs/
-│   │   ├── sagemaker-model.ts   # Reusable SageMaker construct
-│   │   └── lambda-api.ts        # Lambda + API construct
-│   └── config/
-│       ├── model-config.ts      # Model configuration
-│       └── app-config.ts        # Application config
-├── lambda/
-│   ├── predict/
-│   │   ├── index.ts             # Prediction Lambda
-│   │   └── package.json
-│   └── async-predict/
-│       ├── index.ts             # Async prediction Lambda
-│       └── package.json
-├── model/
-│   ├── inference.py             # SageMaker inference script
-│   ├── requirements.txt         # Python dependencies
-│   └── Dockerfile               # Container image
-├── test/
-│   └── ml-inference.test.ts     # CDK tests
-├── cdk.json                     # CDK configuration
-├── tsconfig.json                # TypeScript config
-└── package.json                 # Node.js dependencies
+├── bin/ml-inference.ts           # dev and prod stacks
+├── lib/ml-inference-stack.ts     # all infrastructure
+├── container/
+│   ├── Dockerfile
+│   ├── requirements.txt
+│   ├── model.py                  # download and load the pipeline
+│   └── serve.py                  # HTTP server: /ping, /invocations
+└── lambda/
+    ├── submit.ts
+    └── status.ts
 ```
 
-## 🚀 Step 1: Initialize CDK Project
+## 🐳 Step 1: The Inference Container
 
-### 📝 Create New CDK Project
+SageMaker's contract with a custom container is small. The container must listen on port 8080, answer `GET /ping` with 200 when it is ready, and handle `POST /invocations`. The response body becomes the output object in S3.
 
-```bash
-# Create project directory
-mkdir ml-inference-cdk
-cd ml-inference-cdk
-
-# Initialize CDK project
-cdk init app --language=typescript
-
-# Install dependencies
-npm install @aws-cdk/aws-sagemaker-alpha
-npm install @aws-cdk/aws-apigatewayv2-alpha @aws-cdk/aws-apigatewayv2-integrations-alpha
-```
-
-### ⚙️ Configuration Files
-
-```typescript
-// lib/config/model-config.ts
-export interface ModelConfig {
-  modelId: string;
-  modelVersion: string;
-  instanceType: string;
-  instanceCount: number;
-  containerImage: string;
-  environment: Record<string, string>;
-}
-
-export const modelConfigs = {
-  development: {
-    modelId: 'stabilityai/stable-diffusion-xl-base-1.0',
-    modelVersion: '1.0',
-    instanceType: 'ml.g4dn.xlarge',
-    instanceCount: 1,
-    containerImage: '', // Will be set after build
-    environment: {
-      MODEL_CACHE_DIR: '/opt/ml/model',
-      TRANSFORMERS_CACHE: '/opt/ml/model',
-      HF_HOME: '/opt/ml/model'
-    }
-  },
-  production: {
-    modelId: 'stabilityai/stable-diffusion-xl-base-1.0',
-    modelVersion: '1.0',
-    instanceType: 'ml.g4dn.2xlarge',
-    instanceCount: 2,
-    containerImage: '',
-    environment: {
-      MODEL_CACHE_DIR: '/opt/ml/model',
-      TRANSFORMERS_CACHE: '/opt/ml/model',
-      HF_HOME: '/opt/ml/model'
-    }
-  }
-} as const;
-
-export type Environment = keyof typeof modelConfigs;
-```
-
-```typescript
-// lib/config/app-config.ts
-import * as cdk from 'aws-cdk-lib';
-
-export interface AppConfig {
-  environment: string;
-  region: string;
-  account: string;
-  vpcCidr: string;
-  enableVpc: boolean;
-  tags: Record<string, string>;
-}
-
-export function getAppConfig(app: cdk.App): AppConfig {
-  const environment = app.node.tryGetContext('environment') || 'development';
-
-  return {
-    environment,
-    region: process.env.CDK_DEFAULT_REGION || 'us-east-1',
-    account: process.env.CDK_DEFAULT_ACCOUNT || '',
-    vpcCidr: '10.0.0.0/16',
-    enableVpc: environment === 'production',
-    tags: {
-      Environment: environment,
-      Project: 'MLInference',
-      ManagedBy: 'CDK'
-    }
-  };
-}
-```
-
-## 🐳 Step 2: Create SageMaker Inference Container
-
-### 🐍 Inference Script
+`model.py` is used twice: at build time to download the weights, and at run time to load them.
 
 ```python
-# model/inference.py
-import json
+# container/model.py
 import os
+
 import torch
 from diffusers import DiffusionPipeline
-import base64
-from io import BytesIO
-from PIL import Image
 
-class ModelHandler:
-    def __init__(self):
-        self.model = None
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        print(f"Using device: {self.device}")
+SOURCE = {
+    'pretrained_model_name': os.environ['MODEL_ID'],
+    'revision': os.environ['MODEL_REVISION'],
+    'variant': 'fp16',
+    'use_safetensors': True,
+}
 
-    def load_model(self):
-        """Load the Hugging Face model"""
-        model_id = os.environ.get('MODEL_ID', 'stabilityai/stable-diffusion-xl-base-1.0')
 
-        print(f"Loading model: {model_id}")
+def load():
+    source = dict(SOURCE)
+    pipe = DiffusionPipeline.from_pretrained(
+        source.pop('pretrained_model_name'), torch_dtype=torch.float16, **source)
+    pipe.vae.enable_tiling()  # lowers peak GPU memory while decoding
+    return pipe.to('cuda')
 
-        self.model = DiffusionPipeline.from_pretrained(
-            model_id,
-            torch_dtype=torch.float16 if self.device == "cuda" else torch.float32,
-            use_safetensors=True,
-            variant="fp16" if self.device == "cuda" else None
-        )
 
-        self.model = self.model.to(self.device)
-
-        # Enable memory efficient attention if available
-        if hasattr(self.model, 'enable_xformers_memory_efficient_attention'):
-            try:
-                self.model.enable_xformers_memory_efficient_attention()
-            except Exception as e:
-                print(f"Could not enable xformers: {e}")
-
-        print("Model loaded successfully")
-
-    def preprocess(self, request_body):
-        """Preprocess the input request"""
-        try:
-            if isinstance(request_body, bytes):
-                request_body = request_body.decode('utf-8')
-
-            data = json.loads(request_body)
-
-            prompt = data.get('prompt', '')
-            negative_prompt = data.get('negative_prompt', '')
-            num_inference_steps = data.get('num_inference_steps', 50)
-            guidance_scale = data.get('guidance_scale', 7.5)
-            width = data.get('width', 1024)
-            height = data.get('height', 1024)
-            seed = data.get('seed', None)
-
-            return {
-                'prompt': prompt,
-                'negative_prompt': negative_prompt,
-                'num_inference_steps': num_inference_steps,
-                'guidance_scale': guidance_scale,
-                'width': width,
-                'height': height,
-                'seed': seed
-            }
-        except Exception as e:
-            raise ValueError(f"Error preprocessing request: {str(e)}")
-
-    def predict(self, data):
-        """Run inference"""
-        if self.model is None:
-            self.load_model()
-
-        # Set seed for reproducibility
-        if data['seed'] is not None:
-            generator = torch.Generator(device=self.device).manual_seed(data['seed'])
-        else:
-            generator = None
-
-        # Generate image
-        with torch.no_grad():
-            image = self.model(
-                prompt=data['prompt'],
-                negative_prompt=data['negative_prompt'],
-                num_inference_steps=data['num_inference_steps'],
-                guidance_scale=data['guidance_scale'],
-                width=data['width'],
-                height=data['height'],
-                generator=generator
-            ).images[0]
-
-        return image
-
-    def postprocess(self, image):
-        """Convert image to base64"""
-        buffered = BytesIO()
-        image.save(buffered, format="PNG")
-        img_str = base64.b64encode(buffered.getvalue()).decode()
-
-        return {
-            'image': img_str,
-            'format': 'png'
-        }
-
-# Global model handler
-model_handler = ModelHandler()
-
-def model_fn(model_dir):
-    """Load model - called once when container starts"""
-    model_handler.load_model()
-    return model_handler
-
-def input_fn(request_body, request_content_type):
-    """Parse input data"""
-    if request_content_type == 'application/json':
-        return model_handler.preprocess(request_body)
-    else:
-        raise ValueError(f"Unsupported content type: {request_content_type}")
-
-def predict_fn(data, model):
-    """Run prediction"""
-    return model.predict(data)
-
-def output_fn(prediction, response_content_type):
-    """Format output"""
-    if response_content_type == 'application/json':
-        return json.dumps(model_handler.postprocess(prediction))
-    else:
-        raise ValueError(f"Unsupported content type: {response_content_type}")
+if __name__ == '__main__':  # docker build: download only the files load() needs
+    DiffusionPipeline.download(**SOURCE)
 ```
 
-### 📦 Requirements and Dockerfile
+```python
+# container/serve.py
+import io
+from contextlib import asynccontextmanager
+
+import torch
+import uvicorn
+from fastapi import FastAPI, Response
+from pydantic import BaseModel, Field
+
+import model
+
+state = {}
+
+
+@asynccontextmanager
+async def lifespan(app):
+    state['pipe'] = model.load()  # /ping answers only after this returns
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+class Job(BaseModel):
+    prompt: str = Field(min_length=1, max_length=1000)
+    negative_prompt: str = ''
+    num_inference_steps: int = Field(30, ge=1, le=50)
+    guidance_scale: float = Field(7.5, ge=0, le=20)
+    width: int = Field(1024, ge=512, le=1024, multiple_of=8)
+    height: int = Field(1024, ge=512, le=1024, multiple_of=8)
+    seed: int | None = None
+
+
+@app.get('/ping')
+def ping():
+    return Response(status_code=200)
+
+
+@app.post('/invocations')
+def invocations(job: Job):
+    args = job.model_dump(exclude={'seed'})
+    if job.seed is not None:
+        args['generator'] = torch.Generator('cpu').manual_seed(job.seed)
+    image = state['pipe'](**args).images[0]
+
+    buffer = io.BytesIO()
+    image.save(buffer, format='PNG')
+    return Response(buffer.getvalue(), media_type='image/png')
+
+
+if __name__ == '__main__':
+    uvicorn.run(app, host='0.0.0.0', port=8080)
+```
 
 ```txt
-# model/requirements.txt
-torch==2.1.0
-diffusers==0.24.0
-transformers==4.36.0
-accelerate==0.25.0
-safetensors==0.4.1
-pillow==10.1.0
-xformers==0.0.23  # Optional, for memory efficiency
+# container/requirements.txt (torch comes with the base image)
+diffusers==0.31.0
+transformers==4.46.3
+accelerate==1.1.1
+safetensors==0.4.5
+fastapi==0.115.5
+uvicorn==0.32.1
 ```
 
 ```dockerfile
-# model/Dockerfile
-FROM pytorch/pytorch:2.1.0-cuda11.8-cudnn8-runtime
+# container/Dockerfile
+FROM pytorch/pytorch:2.5.1-cuda12.1-cudnn9-runtime
 
-# Set working directory
-WORKDIR /opt/ml/code
-
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
-    git \
-    wget \
-    && rm -rf /var/lib/apt/lists/*
-
-# Copy requirements and install Python dependencies
+WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy inference script
-COPY inference.py .
+# Bake the weights into the image, pinned to one commit. Do not put them under
+# /opt/ml/model: SageMaker mounts model artifacts there.
+ENV HF_HOME=/app/hf \
+    MODEL_ID=stabilityai/stable-diffusion-xl-base-1.0 \
+    MODEL_REVISION=462165984030d82259a11f4367a4eed129e94a7b
+COPY model.py .
+RUN python model.py
 
-# Set environment variables
-ENV PYTHONUNBUFFERED=1
-ENV MODEL_CACHE_DIR=/opt/ml/model
-ENV TRANSFORMERS_CACHE=/opt/ml/model
-ENV HF_HOME=/opt/ml/model
-
-# SageMaker uses port 8080
-ENV SAGEMAKER_BIND_TO_PORT=8080
-ENV SAGEMAKER_PROGRAM=inference.py
-
-# Health check
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5m --retries=3 \
-    CMD wget --quiet --tries=1 --spider http://localhost:8080/ping || exit 1
-
-# WARNING: this alone does not start an HTTP server; see the note below
-ENTRYPOINT ["python", "inference.py"]
+ENV HF_HUB_OFFLINE=1 PYTHONUNBUFFERED=1
+COPY serve.py .
+# SageMaker runs "docker run <image> serve", so the entry point must
+# tolerate that extra argument.
+ENTRYPOINT ["python", "serve.py"]
 ```
 
-> ⚠️ **As written, this container will fail SageMaker's health check.** `inference.py` only defines SageMaker inference-toolkit handlers (`model_fn` / `input_fn` / `predict_fn` / `output_fn`). Running it with `python inference.py` defines those functions and exits, so nothing listens on port 8080 for `/ping` and `/invocations`. Either build `FROM` an AWS Hugging Face or PyTorch **inference** Deep Learning Container (which ships a model server that loads these handlers), or add a server yourself (for example install `sagemaker-inference` + `multi-model-server` and start it from a `serve` entrypoint). SageMaker also ignores Docker's `HEALTHCHECK`; it polls `/ping` itself.
+Three details decide whether this works:
 
-## 🏗️ Step 3: CDK Stacks Implementation
+- **`/ping` must not answer too early.** The model loads before the server accepts connections, so SageMaker sends no job to an instance that is not ready.
+- **`/invocations` is a normal function, not `async def`.** FastAPI runs it in a thread, so health checks still get answers while an image is being generated.
+- **The limits match the hardware.** `ml.g4dn.xlarge` has one 16 GB GPU. Unbounded width, height or steps would let a single request run out of memory or block the queue.
 
-### 🌐 VPC Stack (Optional but Recommended)
+SDXL 1.0 is published under the CreativeML Open RAIL++-M license, which allows commercial use but restricts certain applications. Check the license of any model you swap in.
+
+On a machine with an NVIDIA GPU, test the image before you deploy it:
+
+```bash
+docker build --platform linux/amd64 -t sdxl-inference container/
+docker run --rm --gpus all -p 8080:8080 sdxl-inference serve
+
+# in a second terminal, once /ping returns 200
+curl -i localhost:8080/ping
+curl -X POST localhost:8080/invocations -H 'Content-Type: application/json' \
+  -d '{"prompt": "A lake at sunset", "seed": 42}' -o test.png
+```
+
+## 🏗️ Step 2: The CDK Stack
 
 ```typescript
-// lib/stacks/vpc-stack.ts
+// lib/ml-inference-stack.ts
+import * as path from 'node:path';
 import * as cdk from 'aws-cdk-lib';
-import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import { Construct } from 'constructs';
-
-export interface VpcStackProps extends cdk.StackProps {
-  vpcCidr: string;
-}
-
-export class VpcStack extends cdk.Stack {
-  public readonly vpc: ec2.Vpc;
-
-  constructor(scope: Construct, id: string, props: VpcStackProps) {
-    super(scope, id, props);
-
-    // Create VPC with public and private subnets
-    this.vpc = new ec2.Vpc(this, 'MLInferenceVpc', {
-      ipAddresses: ec2.IpAddresses.cidr(props.vpcCidr),
-      maxAzs: 2,
-      natGateways: 1, // Cost optimization
-      subnetConfiguration: [
-        {
-          name: 'Public',
-          subnetType: ec2.SubnetType.PUBLIC,
-          cidrMask: 24,
-        },
-        {
-          name: 'Private',
-          subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS,
-          cidrMask: 24,
-        },
-      ],
-      enableDnsHostnames: true,
-      enableDnsSupport: true,
-    });
-
-    // VPC Endpoints for cost optimization (avoid NAT charges)
-    this.vpc.addInterfaceEndpoint('SageMakerRuntimeEndpoint', {
-      service: ec2.InterfaceVpcEndpointAwsService.SAGEMAKER_RUNTIME,
-    });
-
-    this.vpc.addGatewayEndpoint('S3Endpoint', {
-      service: ec2.GatewayVpcEndpointAwsService.S3,
-    });
-
-    // Output VPC ID
-    new cdk.CfnOutput(this, 'VpcId', {
-      value: this.vpc.vpcId,
-      description: 'VPC ID',
-    });
-  }
-}
-```
-
-### 🤖 SageMaker Stack
-
-```typescript
-// lib/stacks/sagemaker-stack.ts
-import * as cdk from 'aws-cdk-lib';
-import * as sagemaker from 'aws-cdk-lib/aws-sagemaker';
+import * as apigateway from 'aws-cdk-lib/aws-apigateway';
+import * as appscaling from 'aws-cdk-lib/aws-applicationautoscaling';
+import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
+import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
+import * as ecrAssets from 'aws-cdk-lib/aws-ecr-assets';
 import * as iam from 'aws-cdk-lib/aws-iam';
-import * as ec2 from 'aws-cdk-lib/aws-ec2';
-import * as ecr from 'aws-cdk-lib/aws-ecr';
-import { Construct } from 'constructs';
-import { ModelConfig } from '../config/model-config';
+import * as lambda from 'aws-cdk-lib/aws-lambda';
+import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
+import * as s3 from 'aws-cdk-lib/aws-s3';
+import * as sagemaker from 'aws-cdk-lib/aws-sagemaker';
 
-export interface SageMakerStackProps extends cdk.StackProps {
-  modelConfig: ModelConfig;
-  vpc?: ec2.Vpc;
-  ecrRepository: ecr.Repository;
+export interface MlInferenceStackProps extends cdk.StackProps {
+  instanceType: string;
+  minInstances: number; // 0 lets the endpoint scale to zero
+  maxInstances: number;
 }
 
-export class SageMakerStack extends cdk.Stack {
-  public readonly endpointName: string;
-  public readonly endpoint: sagemaker.CfnEndpoint;
-
-  constructor(scope: Construct, id: string, props: SageMakerStackProps) {
+export class MlInferenceStack extends cdk.Stack {
+  constructor(scope: Construct, id: string, props: MlInferenceStackProps) {
     super(scope, id, props);
 
-    const { modelConfig, vpc, ecrRepository } = props;
-
-    // IAM Role for SageMaker
-    const sagemakerRole = new iam.Role(this, 'SageMakerExecutionRole', {
-      assumedBy: new iam.ServicePrincipal('sagemaker.amazonaws.com'),
-      managedPolicies: [
-        // Broad managed policy for brevity; scope this down (ECR pull, S3 model/output
-        // buckets, CloudWatch Logs) before calling it production-ready.
-        iam.ManagedPolicy.fromAwsManagedPolicyName('AmazonSageMakerFullAccess'),
-      ],
+    // --- Storage ---
+    const bucket = new s3.Bucket(this, 'JobBucket', {
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      enforceSSL: true,
+      lifecycleRules: [{ expiration: cdk.Duration.days(7) }],
+    });
+    const jobTable = new dynamodb.Table(this, 'JobTable', {
+      partitionKey: { name: 'jobId', type: dynamodb.AttributeType.STRING },
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      timeToLiveAttribute: 'ttl',
     });
 
-    // Grant ECR access
-    ecrRepository.grantPull(sagemakerRole);
+    // --- Model ---
+    const image = new ecrAssets.DockerImageAsset(this, 'ModelImage', {
+      directory: path.join(__dirname, '../container'),
+      platform: ecrAssets.Platform.LINUX_AMD64,
+    });
+    const endpointRole = new iam.Role(this, 'EndpointRole', {
+      assumedBy: new iam.ServicePrincipal('sagemaker.amazonaws.com'),
+    });
+    image.repository.grantPull(endpointRole);
+    bucket.grantReadWrite(endpointRole);
+    endpointRole.addToPolicy(new iam.PolicyStatement({
+      actions: [
+        'logs:CreateLogGroup', 'logs:CreateLogStream', 'logs:DescribeLogStreams',
+        'logs:PutLogEvents', 'cloudwatch:PutMetricData',
+      ],
+      resources: ['*'],
+    }));
 
-    // Model
-    const model = new sagemaker.CfnModel(this, 'HuggingFaceModel', {
-      executionRoleArn: sagemakerRole.roleArn,
-      primaryContainer: {
-        image: `${ecrRepository.repositoryUri}:latest`,
-        mode: 'SingleModel',
-        environment: {
-          ...modelConfig.environment,
-          MODEL_ID: modelConfig.modelId,
+    const model = new sagemaker.CfnModel(this, 'Model', {
+      executionRoleArn: endpointRole.roleArn,
+      primaryContainer: { image: image.imageUri },
+      enableNetworkIsolation: true, // the weights are in the image; no internet needed
+    });
+    model.node.addDependency(endpointRole); // includes its policy
+
+    // --- Asynchronous endpoint ---
+    const endpointConfig = new sagemaker.CfnEndpointConfig(this, 'EndpointConfig', {
+      productionVariants: [{
+        variantName: 'AllTraffic',
+        modelName: model.attrModelName,
+        instanceType: props.instanceType,
+        initialInstanceCount: 1,
+        initialVariantWeight: 1,
+        inferenceAmiVersion: 'al2-ami-sagemaker-inference-gpu-2', // driver for CUDA 12
+        containerStartupHealthCheckTimeoutInSeconds: 900,
+      }],
+      asyncInferenceConfig: {
+        clientConfig: { maxConcurrentInvocationsPerInstance: 1 }, // one image per GPU
+        outputConfig: {
+          s3OutputPath: bucket.s3UrlForObject('async-output/'),
+          s3FailurePath: bucket.s3UrlForObject('async-failures/'),
         },
       },
-      vpcConfig: vpc
-        ? {
-            subnets: vpc.privateSubnets.map((subnet) => subnet.subnetId),
-            securityGroupIds: [
-              new ec2.SecurityGroup(this, 'SageMakerSecurityGroup', {
-                vpc,
-                description: 'Security group for SageMaker endpoint',
-                allowAllOutbound: true,
-              }).securityGroupId,
-            ],
-          }
-        : undefined,
     });
-
-    // Endpoint Configuration
-    const endpointConfig = new sagemaker.CfnEndpointConfig(
-      this,
-      'EndpointConfig',
-      {
-        productionVariants: [
-          {
-            modelName: model.attrModelName,
-            variantName: 'AllTraffic',
-            initialInstanceCount: modelConfig.instanceCount,
-            instanceType: modelConfig.instanceType,
-            initialVariantWeight: 1.0,
-          },
-        ],
-        // Real-time endpoint: no asyncInferenceConfig here. Adding one makes the endpoint
-        // asynchronous, and the Lambda's synchronous InvokeEndpointCommand would be rejected
-        // (async endpoints are called with InvokeEndpointAsyncCommand and need an existing
-        // S3 output bucket). Auto-scaling is configured separately via Application Auto Scaling.
-      }
-    );
-
-    endpointConfig.addDependency(model);
-
-    // Endpoint
-    this.endpointName = `ml-inference-endpoint-${cdk.Aws.STACK_NAME}`;
-    this.endpoint = new sagemaker.CfnEndpoint(this, 'Endpoint', {
-      endpointName: this.endpointName,
+    const endpoint = new sagemaker.CfnEndpoint(this, 'Endpoint', {
       endpointConfigName: endpointConfig.attrEndpointConfigName,
     });
 
-    this.endpoint.addDependency(endpointConfig);
-
-    // Auto-scaling
-    const scalableTarget = new cdk.aws_applicationautoscaling.ScalableTarget(
-      this,
-      'ScalableTarget',
-      {
-        serviceNamespace: cdk.aws_applicationautoscaling.ServiceNamespace.SAGEMAKER,
-        resourceId: `endpoint/${this.endpointName}/variant/AllTraffic`,
-        scalableDimension: 'sagemaker:variant:DesiredInstanceCount',
-        minCapacity: 1,
-        maxCapacity: 5,
-      }
-    );
-
-    scalableTarget.node.addDependency(this.endpoint);
-
-    // Target tracking scaling policy
-    scalableTarget.scaleToTrackMetric('TargetTracking', {
-      targetValue: 70,
-      predefinedMetric: cdk.aws_applicationautoscaling.PredefinedMetric.SAGEMAKER_VARIANT_INVOCATIONS_PER_INSTANCE,
-      scaleInCooldown: cdk.Duration.seconds(300),
-      scaleOutCooldown: cdk.Duration.seconds(60),
+    // --- Auto-scaling on queue depth ---
+    const endpointMetric = (metricName: string) => new cloudwatch.Metric({
+      namespace: 'AWS/SageMaker',
+      metricName,
+      dimensionsMap: { EndpointName: endpoint.attrEndpointName },
+      statistic: 'Average',
+      period: cdk.Duration.minutes(1),
     });
-
-    // Outputs
-    new cdk.CfnOutput(this, 'EndpointName', {
-      value: this.endpointName,
-      description: 'SageMaker Endpoint Name',
+    const scaling = new appscaling.ScalableTarget(this, 'Scaling', {
+      serviceNamespace: appscaling.ServiceNamespace.SAGEMAKER,
+      resourceId: `endpoint/${endpoint.attrEndpointName}/variant/AllTraffic`,
+      scalableDimension: 'sagemaker:variant:DesiredInstanceCount',
+      minCapacity: props.minInstances,
+      maxCapacity: props.maxInstances,
     });
-
-    new cdk.CfnOutput(this, 'EndpointArn', {
-      value: this.endpoint.ref,
-      description: 'SageMaker Endpoint ARN',
+    scaling.scaleToTrackMetric('Backlog', {
+      customMetric: endpointMetric('ApproximateBacklogSizePerInstance'),
+      targetValue: 3, // queued or running jobs per instance
+      scaleOutCooldown: cdk.Duration.minutes(5),
+      scaleInCooldown: cdk.Duration.minutes(10),
     });
-  }
-}
-```
+    if (props.minInstances === 0) {
+      // The per-instance metric is undefined at zero instances, so waking up
+      // needs its own policy.
+      scaling.scaleOnMetric('WakeUp', {
+        metric: endpointMetric('HasBacklogWithoutCapacity'),
+        scalingSteps: [{ upper: 0, change: 0 }, { lower: 1, change: +1 }],
+        adjustmentType: appscaling.AdjustmentType.CHANGE_IN_CAPACITY,
+        cooldown: cdk.Duration.minutes(5),
+      });
+    }
 
-### ⚡ Lambda Stack
-
-```typescript
-// lib/stacks/lambda-stack.ts
-import * as cdk from 'aws-cdk-lib';
-import * as lambda from 'aws-cdk-lib/aws-lambda';
-import * as iam from 'aws-cdk-lib/aws-iam';
-import * as logs from 'aws-cdk-lib/aws-logs';
-import * as s3 from 'aws-cdk-lib/aws-s3';
-import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
-import { Construct } from 'constructs';
-import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
-import * as path from 'path';
-
-export interface LambdaStackProps extends cdk.StackProps {
-  endpointName: string;
-  resultsBucket: s3.Bucket;
-  metadataTable: dynamodb.Table;
-}
-
-export class LambdaStack extends cdk.Stack {
-  public readonly predictFunction: lambda.Function;
-  public readonly statusFunction: lambda.Function;
-
-  constructor(scope: Construct, id: string, props: LambdaStackProps) {
-    super(scope, id, props);
-
-    const { endpointName, resultsBucket, metadataTable } = props;
-
-    // Lambda execution role
-    const lambdaRole = new iam.Role(this, 'LambdaExecutionRole', {
-      assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
-      managedPolicies: [
-        iam.ManagedPolicy.fromAwsManagedPolicyName(
-          'service-role/AWSLambdaBasicExecutionRole'
-        ),
-      ],
-    });
-
-    // Grant SageMaker invoke permissions
-    lambdaRole.addToPolicy(
-      new iam.PolicyStatement({
-        actions: ['sagemaker:InvokeEndpoint'],
-        resources: [
-          `arn:aws:sagemaker:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:endpoint/${endpointName}`,
-        ],
-      })
-    );
-
-    // Grant S3 permissions
-    resultsBucket.grantReadWrite(lambdaRole);
-
-    // Grant DynamoDB permissions
-    metadataTable.grantReadWriteData(lambdaRole);
-
-    // Prediction Lambda Function
-    this.predictFunction = new NodejsFunction(this, 'PredictFunction', {
-      runtime: lambda.Runtime.NODEJS_20_X,
-      handler: 'handler',
-      entry: path.join(__dirname, '../../lambda/predict/index.ts'),
-      timeout: cdk.Duration.minutes(5),
-      memorySize: 512,
-      role: lambdaRole,
-      environment: {
-        ENDPOINT_NAME: endpointName,
-        RESULTS_BUCKET: resultsBucket.bucketName,
-        METADATA_TABLE: metadataTable.tableName,
-        REGION: cdk.Aws.REGION,
-      },
-      logRetention: logs.RetentionDays.ONE_WEEK,
-      bundling: {
-        minify: true,
-        sourceMap: true,
-        target: 'es2020',
-      },
-    });
-
-    // Status Check Lambda Function
-    this.statusFunction = new NodejsFunction(this, 'StatusFunction', {
-      runtime: lambda.Runtime.NODEJS_20_X,
-      handler: 'handler',
-      entry: path.join(__dirname, '../../lambda/status/index.ts'),
-      timeout: cdk.Duration.seconds(30),
+    // --- Lambda functions ---
+    const apiFunction = (name: string, file: string) => new NodejsFunction(this, name, {
+      entry: path.join(__dirname, `../lambda/${file}`),
+      runtime: lambda.Runtime.NODEJS_22_X,
+      timeout: cdk.Duration.seconds(10),
       memorySize: 256,
-      role: lambdaRole,
       environment: {
-        RESULTS_BUCKET: resultsBucket.bucketName,
-        METADATA_TABLE: metadataTable.tableName,
-        REGION: cdk.Aws.REGION,
-      },
-      logRetention: logs.RetentionDays.ONE_WEEK,
-    });
-
-    // Outputs
-    new cdk.CfnOutput(this, 'PredictFunctionArn', {
-      value: this.predictFunction.functionArn,
-      description: 'Predict Lambda Function ARN',
-    });
-  }
-}
-```
-
-### 🌐 API Gateway Stack
-
-```typescript
-// lib/stacks/api-stack.ts
-import * as cdk from 'aws-cdk-lib';
-import * as apigateway from 'aws-cdk-lib/aws-apigateway';
-import * as lambda from 'aws-cdk-lib/aws-lambda';
-import * as logs from 'aws-cdk-lib/aws-logs';
-import { Construct } from 'constructs';
-
-export interface ApiStackProps extends cdk.StackProps {
-  predictFunction: lambda.Function;
-  statusFunction: lambda.Function;
-}
-
-export class ApiStack extends cdk.Stack {
-  public readonly api: apigateway.RestApi;
-
-  constructor(scope: Construct, id: string, props: ApiStackProps) {
-    super(scope, id, props);
-
-    const { predictFunction, statusFunction } = props;
-
-    // CloudWatch Logs for API Gateway
-    const logGroup = new logs.LogGroup(this, 'ApiGatewayLogs', {
-      retention: logs.RetentionDays.ONE_WEEK,
-      removalPolicy: cdk.RemovalPolicy.DESTROY,
-    });
-
-    // REST API
-    this.api = new apigateway.RestApi(this, 'MLInferenceApi', {
-      restApiName: 'ML Inference API',
-      description: 'API for ML model inference',
-      deployOptions: {
-        stageName: 'prod',
-        loggingLevel: apigateway.MethodLoggingLevel.INFO,
-        dataTraceEnabled: true,
-        accessLogDestination: new apigateway.LogGroupLogDestination(logGroup),
-        accessLogFormat: apigateway.AccessLogFormat.jsonWithStandardFields(),
-        throttlingRateLimit: 100,
-        throttlingBurstLimit: 200,
-      },
-      defaultCorsPreflightOptions: {
-        allowOrigins: apigateway.Cors.ALL_ORIGINS,
-        allowMethods: apigateway.Cors.ALL_METHODS,
-        allowHeaders: ['Content-Type', 'Authorization'],
+        BUCKET: bucket.bucketName,
+        ENDPOINT_NAME: endpoint.attrEndpointName,
+        TABLE_NAME: jobTable.tableName,
       },
     });
+    const submitFn = apiFunction('SubmitFunction', 'submit.ts');
+    bucket.grantPut(submitFn, 'async-input/*');
+    jobTable.grantWriteData(submitFn);
+    submitFn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ['sagemaker:InvokeEndpointAsync'],
+      resources: [endpoint.ref], // Ref returns the endpoint ARN
+    }));
 
-    // API Key for authentication
-    const apiKey = this.api.addApiKey('ApiKey', {
-      apiKeyName: 'MLInferenceApiKey',
+    const statusFn = apiFunction('StatusFunction', 'status.ts');
+    bucket.grantRead(statusFn); // includes ListBucket, so a missing key is 404, not 403
+    jobTable.grantReadWriteData(statusFn);
+
+    // --- API ---
+    const api = new apigateway.RestApi(this, 'InferenceApi', {
+      deployOptions: { throttlingRateLimit: 20, throttlingBurstLimit: 40 },
     });
+    const { INTEGER, NUMBER, OBJECT, STRING } = apigateway.JsonSchemaType;
+    const size = { type: INTEGER, minimum: 512, maximum: 1024, multipleOf: 8 };
 
-    const usagePlan = this.api.addUsagePlan('UsagePlan', {
-      name: 'Standard',
-      throttle: {
-        rateLimit: 100,
-        burstLimit: 200,
-      },
-      quota: {
-        limit: 10000,
-        period: apigateway.Period.DAY,
-      },
-    });
-
-    usagePlan.addApiKey(apiKey);
-    usagePlan.addApiStage({
-      stage: this.api.deploymentStage,
-    });
-
-    // Request validator
-    const requestValidator = new apigateway.RequestValidator(
-      this,
-      'RequestValidator',
-      {
-        restApi: this.api,
-        validateRequestBody: true,
-        validateRequestParameters: true,
-      }
-    );
-
-    // Request model
-    const requestModel = this.api.addModel('PredictRequestModel', {
-      contentType: 'application/json',
-      modelName: 'PredictRequest',
-      schema: {
-        type: apigateway.JsonSchemaType.OBJECT,
-        required: ['prompt'],
-        properties: {
-          prompt: { type: apigateway.JsonSchemaType.STRING },
-          negative_prompt: { type: apigateway.JsonSchemaType.STRING },
-          num_inference_steps: { type: apigateway.JsonSchemaType.INTEGER },
-          guidance_scale: { type: apigateway.JsonSchemaType.NUMBER },
-          width: { type: apigateway.JsonSchemaType.INTEGER },
-          height: { type: apigateway.JsonSchemaType.INTEGER },
-          seed: { type: apigateway.JsonSchemaType.INTEGER },
-        },
-      },
-    });
-
-    // /predict endpoint
-    const predictResource = this.api.root.addResource('predict');
-    predictResource.addMethod(
-      'POST',
-      new apigateway.LambdaIntegration(predictFunction, {
-        proxy: true,
-      }),
-      {
+    api.root.addResource('predict').addMethod(
+      'POST', new apigateway.LambdaIntegration(submitFn), {
         apiKeyRequired: true,
-        requestValidator,
+        requestValidatorOptions: { validateRequestBody: true },
         requestModels: {
-          'application/json': requestModel,
+          'application/json': api.addModel('PredictRequest', {
+            schema: {
+              type: OBJECT,
+              required: ['prompt'],
+              additionalProperties: false,
+              properties: {
+                prompt: { type: STRING, minLength: 1, maxLength: 1000 },
+                negative_prompt: { type: STRING, maxLength: 1000 },
+                num_inference_steps: { type: INTEGER, minimum: 1, maximum: 50 },
+                guidance_scale: { type: NUMBER, minimum: 0, maximum: 20 },
+                width: size,
+                height: size,
+                seed: { type: INTEGER, minimum: 0 },
+              },
+            },
+          }),
         },
-      }
-    );
+      });
+    api.root.addResource('status').addResource('{jobId}').addMethod(
+      'GET', new apigateway.LambdaIntegration(statusFn), { apiKeyRequired: true });
 
-    // /status/{jobId} endpoint
-    const statusResource = this.api.root.addResource('status');
-    const statusJobResource = statusResource.addResource('{jobId}');
-    statusJobResource.addMethod(
-      'GET',
-      new apigateway.LambdaIntegration(statusFunction, {
-        proxy: true,
-      }),
-      {
-        apiKeyRequired: true,
-      }
-    );
-
-    // Outputs
-    new cdk.CfnOutput(this, 'ApiUrl', {
-      value: this.api.url,
-      description: 'API Gateway URL',
+    const plan = api.addUsagePlan('Standard', {
+      throttle: { rateLimit: 10, burstLimit: 20 },
+      quota: { limit: 10000, period: apigateway.Period.DAY }, // polling counts too
+      apiStages: [{ stage: api.deploymentStage }],
     });
-
-    new cdk.CfnOutput(this, 'ApiKeyId', {
-      value: apiKey.keyId,
-      description: 'API Key ID',
-    });
-  }
-}
-```
-
-## 🔧 Step 4: Lambda Function Implementation
-
-### 🎯 Prediction Lambda
-
-```typescript
-// lambda/predict/index.ts
-import {
-  SageMakerRuntimeClient,
-  InvokeEndpointCommand,
-} from '@aws-sdk/client-sagemaker-runtime';
-import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
-import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb';
-import { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
-import { v4 as uuidv4 } from 'uuid';
-
-const sagemakerClient = new SageMakerRuntimeClient({
-  region: process.env.REGION,
-});
-
-const s3Client = new S3Client({ region: process.env.REGION });
-
-const dynamoClient = DynamoDBDocumentClient.from(
-  new DynamoDBClient({ region: process.env.REGION })
-);
-
-interface PredictRequest {
-  prompt: string;
-  negative_prompt?: string;
-  num_inference_steps?: number;
-  guidance_scale?: number;
-  width?: number;
-  height?: number;
-  seed?: number;
-}
-
-interface PredictResponse {
-  jobId: string;
-  status: 'processing' | 'completed' | 'failed';
-  message: string;
-  result?: {
-    image: string;
-    s3Url?: string;
-  };
-}
-
-export const handler = async (
-  event: APIGatewayProxyEvent
-): Promise<APIGatewayProxyResult> => {
-  console.log('Event:', JSON.stringify(event, null, 2));
-
-  try {
-    // Parse request body
-    if (!event.body) {
-      return {
-        statusCode: 400,
-        body: JSON.stringify({ error: 'Request body is required' }),
-      };
-    }
-
-    const request: PredictRequest = JSON.parse(event.body);
-
-    // Validate request
-    if (!request.prompt || request.prompt.trim() === '') {
-      return {
-        statusCode: 400,
-        body: JSON.stringify({ error: 'Prompt is required' }),
-      };
-    }
-
-    // Generate job ID
-    const jobId = uuidv4();
-    const timestamp = new Date().toISOString();
-
-    // Store job metadata in DynamoDB
-    await dynamoClient.send(
-      new PutCommand({
-        TableName: process.env.METADATA_TABLE,
-        Item: {
-          jobId,
-          status: 'processing',
-          prompt: request.prompt,
-          timestamp,
-          ttl: Math.floor(Date.now() / 1000) + 86400, // 24 hours
-        },
-      })
-    );
-
-    // Prepare SageMaker request
-    const sagemakerPayload = {
-      prompt: request.prompt,
-      negative_prompt: request.negative_prompt || '',
-      num_inference_steps: request.num_inference_steps || 50,
-      guidance_scale: request.guidance_scale || 7.5,
-      width: request.width || 1024,
-      height: request.height || 1024,
-      seed: request.seed || null,
-    };
-
-    console.log('Invoking SageMaker endpoint:', process.env.ENDPOINT_NAME);
-
-    // Invoke SageMaker endpoint
-    const command = new InvokeEndpointCommand({
-      EndpointName: process.env.ENDPOINT_NAME,
-      ContentType: 'application/json',
-      Body: JSON.stringify(sagemakerPayload),
-    });
-
-    const response = await sagemakerClient.send(command);
-
-    // Parse response
-    const result = JSON.parse(new TextDecoder().decode(response.Body));
-
-    // Store image in S3 if it's large
-    let s3Url: string | undefined;
-
-    if (result.image && result.image.length > 100000) {
-      // Store in S3 if > 100KB
-      const s3Key = `results/${jobId}.png`;
-
-      await s3Client.send(
-        new PutObjectCommand({
-          Bucket: process.env.RESULTS_BUCKET,
-          Key: s3Key,
-          Body: Buffer.from(result.image, 'base64'),
-          ContentType: 'image/png',
-        })
-      );
-
-      s3Url = `s3://${process.env.RESULTS_BUCKET}/${s3Key}`;
-
-      // Update DynamoDB with result
-      await dynamoClient.send(
-        new PutCommand({
-          TableName: process.env.METADATA_TABLE,
-          Item: {
-            jobId,
-            status: 'completed',
-            prompt: request.prompt,
-            timestamp,
-            s3Url,
-            completedAt: new Date().toISOString(),
-            ttl: Math.floor(Date.now() / 1000) + 86400,
-          },
-        })
-      );
-
-      // Return response with S3 URL
-      const responseBody: PredictResponse = {
-        jobId,
-        status: 'completed',
-        message: 'Inference completed successfully',
-        result: {
-          image: result.image.substring(0, 100) + '...', // Truncated
-          s3Url,
-        },
-      };
-
-      return {
-        statusCode: 200,
-        headers: {
-          'Content-Type': 'application/json',
-          'Access-Control-Allow-Origin': '*',
-        },
-        body: JSON.stringify(responseBody),
-      };
-    } else {
-      // Update DynamoDB
-      await dynamoClient.send(
-        new PutCommand({
-          TableName: process.env.METADATA_TABLE,
-          Item: {
-            jobId,
-            status: 'completed',
-            prompt: request.prompt,
-            timestamp,
-            completedAt: new Date().toISOString(),
-            ttl: Math.floor(Date.now() / 1000) + 86400,
-          },
-        })
-      );
-
-      // Return response with inline image
-      const responseBody: PredictResponse = {
-        jobId,
-        status: 'completed',
-        message: 'Inference completed successfully',
-        result: {
-          image: result.image,
-        },
-      };
-
-      return {
-        statusCode: 200,
-        headers: {
-          'Content-Type': 'application/json',
-          'Access-Control-Allow-Origin': '*',
-        },
-        body: JSON.stringify(responseBody),
-      };
-    }
-  } catch (error) {
-    console.error('Error:', error);
-
-    return {
-      statusCode: 500,
-      headers: {
-        'Content-Type': 'application/json',
-        'Access-Control-Allow-Origin': '*',
-      },
-      body: JSON.stringify({
-        error: 'Internal server error',
-        message: error instanceof Error ? error.message : 'Unknown error',
-      }),
-    };
-  }
-};
-```
-
-### 📊 Status Lambda
-
-```typescript
-// lambda/status/index.ts
-import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, GetCommand } from '@aws-sdk/lib-dynamodb';
-import { S3Client, GetObjectCommand } from '@aws-sdk/client-s3';
-import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
-import { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
-
-const dynamoClient = DynamoDBDocumentClient.from(
-  new DynamoDBClient({ region: process.env.REGION })
-);
-
-const s3Client = new S3Client({ region: process.env.REGION });
-
-export const handler = async (
-  event: APIGatewayProxyEvent
-): Promise<APIGatewayProxyResult> => {
-  try {
-    const jobId = event.pathParameters?.jobId;
-
-    if (!jobId) {
-      return {
-        statusCode: 400,
-        body: JSON.stringify({ error: 'Job ID is required' }),
-      };
-    }
-
-    // Get job metadata from DynamoDB
-    const result = await dynamoClient.send(
-      new GetCommand({
-        TableName: process.env.METADATA_TABLE,
-        Key: { jobId },
-      })
-    );
-
-    if (!result.Item) {
-      return {
-        statusCode: 404,
-        body: JSON.stringify({ error: 'Job not found' }),
-      };
-    }
-
-    // Generate presigned URL if result is in S3
-    let presignedUrl: string | undefined;
-
-    if (result.Item.s3Url) {
-      const s3Key = result.Item.s3Url.replace(
-        `s3://${process.env.RESULTS_BUCKET}/`,
-        ''
-      );
-
-      presignedUrl = await getSignedUrl(
-        s3Client,
-        new GetObjectCommand({
-          Bucket: process.env.RESULTS_BUCKET,
-          Key: s3Key,
-        }),
-        { expiresIn: 3600 } // 1 hour
-      );
-    }
-
-    return {
-      statusCode: 200,
-      headers: {
-        'Content-Type': 'application/json',
-        'Access-Control-Allow-Origin': '*',
-      },
-      body: JSON.stringify({
-        jobId: result.Item.jobId,
-        status: result.Item.status,
-        prompt: result.Item.prompt,
-        timestamp: result.Item.timestamp,
-        completedAt: result.Item.completedAt,
-        ...(presignedUrl && { downloadUrl: presignedUrl }),
-      }),
-    };
-  } catch (error) {
-    console.error('Error:', error);
-
-    return {
-      statusCode: 500,
-      headers: {
-        'Content-Type': 'application/json',
-        'Access-Control-Allow-Origin': '*',
-      },
-      body: JSON.stringify({
-        error: 'Internal server error',
-        message: error instanceof Error ? error.message : 'Unknown error',
-      }),
-    };
-  }
-};
-```
-
-## 🏗️ Step 5: Main CDK App
-
-```typescript
-// bin/ml-inference.ts
-#!/usr/bin/env node
-import 'source-map-support/register';
-import * as cdk from 'aws-cdk-lib';
-import * as s3 from 'aws-cdk-lib/aws-s3';
-import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
-import * as ecr from 'aws-cdk-lib/aws-ecr';
-import { VpcStack } from '../lib/stacks/vpc-stack';
-import { SageMakerStack } from '../lib/stacks/sagemaker-stack';
-import { LambdaStack } from '../lib/stacks/lambda-stack';
-import { ApiStack } from '../lib/stacks/api-stack';
-import { getAppConfig } from '../lib/config/app-config';
-import { modelConfigs } from '../lib/config/model-config';
-
-const app = new cdk.App();
-const config = getAppConfig(app);
-
-// Shared resources live in their own stack: resources cannot be created directly under the App
-const sharedStack = new cdk.Stack(app, 'SharedResourcesStack', {
-  env: { account: config.account, region: config.region },
-});
-
-const resultsBucket = new s3.Bucket(sharedStack, 'ResultsBucket', {
-  bucketName: `${config.account}-ml-inference-results`,
-  removalPolicy: cdk.RemovalPolicy.DESTROY,
-  autoDeleteObjects: true,
-  encryption: s3.BucketEncryption.S3_MANAGED,
-  lifecycleRules: [
-    {
-      expiration: cdk.Duration.days(7),
-    },
-  ],
-});
-
-const metadataTable = new dynamodb.Table(sharedStack, 'MetadataTable', {
-  tableName: 'ml-inference-jobs',
-  partitionKey: { name: 'jobId', type: dynamodb.AttributeType.STRING },
-  billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
-  removalPolicy: cdk.RemovalPolicy.DESTROY,
-  timeToLiveAttribute: 'ttl',
-  pointInTimeRecovery: true,
-});
-
-const ecrRepository = new ecr.Repository(sharedStack, 'ModelRepository', {
-  repositoryName: 'ml-inference-model',
-  removalPolicy: cdk.RemovalPolicy.DESTROY,
-  autoDeleteImages: true,
-});
-
-// VPC Stack (optional)
-let vpcStack: VpcStack | undefined;
-if (config.enableVpc) {
-  vpcStack = new VpcStack(app, 'VpcStack', {
-    vpcCidr: config.vpcCidr,
-    env: {
-      account: config.account,
-      region: config.region,
-    },
-  });
-}
-
-// SageMaker Stack
-const sagemakerStack = new SageMakerStack(app, 'SageMakerStack', {
-  modelConfig: modelConfigs[config.environment as keyof typeof modelConfigs],
-  vpc: vpcStack?.vpc,
-  ecrRepository,
-  env: {
-    account: config.account,
-    region: config.region,
-  },
-});
-
-// Lambda Stack
-const lambdaStack = new LambdaStack(app, 'LambdaStack', {
-  endpointName: sagemakerStack.endpointName,
-  resultsBucket,
-  metadataTable,
-  env: {
-    account: config.account,
-    region: config.region,
-  },
-});
-
-lambdaStack.addDependency(sagemakerStack);
-
-// API Stack
-const apiStack = new ApiStack(app, 'ApiStack', {
-  predictFunction: lambdaStack.predictFunction,
-  statusFunction: lambdaStack.statusFunction,
-  env: {
-    account: config.account,
-    region: config.region,
-  },
-});
-
-apiStack.addDependency(lambdaStack);
-
-// Add tags to all resources
-Object.entries(config.tags).forEach(([key, value]) => {
-  cdk.Tags.of(app).add(key, value);
-});
-
-app.synth();
-```
-
-## 🚀 Step 6: Deployment
-
-### 📦 Build and Push Docker Image
-
-```bash
-# Build Docker image
-cd model
-docker build -t ml-inference-model .
-
-# Get ECR login
-aws ecr get-login-password --region us-east-1 | \
-  docker login --username AWS --password-stdin \
-  ACCOUNT_ID.dkr.ecr.us-east-1.amazonaws.com
-
-# Tag image
-docker tag ml-inference-model:latest \
-  ACCOUNT_ID.dkr.ecr.us-east-1.amazonaws.com/ml-inference-model:latest
-
-# Push to ECR
-docker push ACCOUNT_ID.dkr.ecr.us-east-1.amazonaws.com/ml-inference-model:latest
-```
-
-### 🚀 Deploy CDK Stacks
-
-```bash
-# Install dependencies
-npm install
-
-# Synthesize CloudFormation templates
-cdk synth
-
-# Deploy all stacks
-cdk deploy --all --require-approval never
-
-# Or deploy individually
-cdk deploy VpcStack
-cdk deploy SageMakerStack
-cdk deploy LambdaStack
-cdk deploy ApiStack
-```
-
-### 🧪 Test the API
-
-```bash
-# Get API Key
-aws apigateway get-api-keys --include-values
-
-# Make prediction request
-curl -X POST https://YOUR_API_ID.execute-api.us-east-1.amazonaws.com/prod/predict \
-  -H "Content-Type: application/json" \
-  -H "x-api-key: YOUR_API_KEY" \
-  -d '{
-    "prompt": "A serene landscape with mountains and a lake at sunset",
-    "num_inference_steps": 50,
-    "guidance_scale": 7.5,
-    "width": 1024,
-    "height": 1024
-  }'
-
-# Check job status
-curl https://YOUR_API_ID.execute-api.us-east-1.amazonaws.com/prod/status/JOB_ID \
-  -H "x-api-key: YOUR_API_KEY"
-```
-
-## 📊 Monitoring and Observability
-
-### 📈 CloudWatch Dashboard
-
-```typescript
-// Add to lib/stacks/monitoring-stack.ts
-import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
-
-const dashboard = new cloudwatch.Dashboard(this, 'MLInferenceDashboard', {
-  dashboardName: 'ML-Inference-Metrics',
-});
-
-// SageMaker metrics
-dashboard.addWidgets(
-  new cloudwatch.GraphWidget({
-    title: 'SageMaker Invocations',
-    left: [
-      new cloudwatch.Metric({
+    const apiKey = api.addApiKey('ApiKey');
+    plan.addApiKey(apiKey);
+
+    // --- Alarms ---
+    new cloudwatch.Alarm(this, 'FailedJobs', {
+      metric: new cloudwatch.Metric({
         namespace: 'AWS/SageMaker',
-        metricName: 'Invocations',
+        metricName: 'InvocationFailures',
         dimensionsMap: {
-          EndpointName: endpointName,
+          EndpointName: endpoint.attrEndpointName,
           VariantName: 'AllTraffic',
         },
         statistic: 'Sum',
+        period: cdk.Duration.minutes(5),
       }),
-    ],
-  })
-);
+      threshold: 1,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    new cloudwatch.Alarm(this, 'OldestJobWaiting', {
+      metric: endpointMetric('ApproximateAgeOfOldestRequest'), // seconds
+      threshold: 900,
+      evaluationPeriods: 3,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    new cloudwatch.Alarm(this, 'SubmitErrors', {
+      metric: submitFn.metricErrors(),
+      threshold: 5,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
 
-// Lambda metrics
-dashboard.addWidgets(
-  new cloudwatch.GraphWidget({
-    title: 'Lambda Duration',
-    left: [
-      predictFunction.metricDuration(),
-    ],
-  })
-);
+    new cdk.CfnOutput(this, 'ApiUrl', { value: api.url });
+    new cdk.CfnOutput(this, 'ApiKeyId', { value: apiKey.keyId });
+  }
+}
 ```
 
-### 🔔 Alarms
-
 ```typescript
-// SageMaker endpoint alarm
-const endpointAlarm = new cloudwatch.Alarm(this, 'EndpointFailureAlarm', {
-  metric: new cloudwatch.Metric({
-    namespace: 'AWS/SageMaker',
-    metricName: 'ModelInvocation4XXErrors',
-    dimensionsMap: {
-      EndpointName: endpointName,
-      VariantName: 'AllTraffic',
-    },
-    statistic: 'Sum',
-  }),
-  threshold: 10,
-  evaluationPeriods: 2,
-  alarmDescription: 'Alert when SageMaker endpoint has too many 4XX errors',
-});
+// bin/ml-inference.ts
+import * as cdk from 'aws-cdk-lib';
+import { MlInferenceStack } from '../lib/ml-inference-stack';
 
-// Lambda error alarm
-const lambdaAlarm = new cloudwatch.Alarm(this, 'LambdaErrorAlarm', {
-  metric: predictFunction.metricErrors(),
-  threshold: 5,
-  evaluationPeriods: 2,
-  alarmDescription: 'Alert when Lambda function has too many errors',
-});
-```
+const app = new cdk.App();
 
-## 💰 Cost Optimization
-
-### 💡 Cost Breakdown
-
-| Service | Cost Factor | Optimization Strategy |
-|---------|-------------|----------------------|
-| **SageMaker** | Instance hours | Use auto-scaling, smaller instances for dev |
-| **Lambda** | Invocations + Duration | Optimize code, use appropriate memory |
-| **API Gateway** | Requests | Cache responses when possible |
-| **S3** | Storage + Requests | Lifecycle policies, intelligent tiering |
-| **DynamoDB** | Read/Write units | Use on-demand pricing, TTL for cleanup |
-
-### 🎯 Optimization Tips
-
-```typescript
-// 1. Right-size dev endpoints (Spot does NOT apply to real-time endpoints;
-//    managed spot is a training-job feature). For non-production, use a small
-//    instance, delete the endpoint when idle, or use an async endpoint that can
-//    scale to zero instances.
-productionVariants: [{
-  // ... other config
+new MlInferenceStack(app, 'MlInferenceDev', {
   instanceType: 'ml.g4dn.xlarge',
-  initialInstanceCount: 1,
-}]
+  minInstances: 0, // pay nothing for the GPU while idle
+  maxInstances: 1,
+});
 
-// 2. Implement caching in Lambda
-// Note: this Map lives per Lambda execution environment, so each concurrent instance
-// has its own cold cache. For a shared cache use ElastiCache or DynamoDB.
-const cache = new Map<string, any>();
+new MlInferenceStack(app, 'MlInferenceProd', {
+  instanceType: 'ml.g4dn.xlarge',
+  minInstances: 1, // no cold start for the first request
+  maxInstances: 5,
+  terminationProtection: true,
+});
+```
 
-export const handler = async (event: any) => {
-  const cacheKey = JSON.stringify(event.body);
+What to notice:
 
-  if (cache.has(cacheKey)) {
-    return cache.get(cacheKey);
+- **Scaling follows the queue, not invocations per minute.** An instance that finishes one or two images a minute never reaches a target such as 70 invocations, so that policy would never add capacity. `ApproximateBacklogSizePerInstance` rises as soon as jobs wait.
+- **The endpoint role has no `AmazonSageMakerFullAccess`.** It can pull one image, use one bucket and write logs and metrics.
+- **Network isolation replaces a VPC.** The container cannot make outbound calls, and SageMaker itself moves the input and output. You need a VPC only if the model must reach private resources.
+- **`inferenceAmiVersion` is explicit.** It selects the NVIDIA driver on the host, which must support the CUDA version in your image.
+
+## 🔧 Step 3: The Lambda Functions
+
+`NodejsFunction` bundles both files with esbuild during `cdk deploy`.
+
+```typescript
+// lambda/submit.ts
+import { randomUUID } from 'node:crypto';
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb';
+import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import {
+  InvokeEndpointAsyncCommand,
+  SageMakerRuntimeClient,
+} from '@aws-sdk/client-sagemaker-runtime';
+import type { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
+
+const sagemaker = new SageMakerRuntimeClient({});
+const s3 = new S3Client({});
+const dynamo = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+
+const { BUCKET, ENDPOINT_NAME, TABLE_NAME } = process.env;
+
+export const handler = async (
+  event: APIGatewayProxyEvent,
+): Promise<APIGatewayProxyResult> => {
+  // API Gateway has already validated the body against PredictRequest
+  const jobId = randomUUID();
+  const inputKey = `async-input/${jobId}.json`;
+
+  await s3.send(new PutObjectCommand({
+    Bucket: BUCKET,
+    Key: inputKey,
+    Body: event.body!,
+    ContentType: 'application/json',
+  }));
+
+  const job = await sagemaker.send(new InvokeEndpointAsyncCommand({
+    EndpointName: ENDPOINT_NAME,
+    InputLocation: `s3://${BUCKET}/${inputKey}`,
+    ContentType: 'application/json',
+    Accept: 'image/png',
+    InferenceId: jobId,
+  }));
+
+  await dynamo.send(new PutCommand({
+    TableName: TABLE_NAME,
+    Item: {
+      jobId,
+      ownerKeyId: event.requestContext.identity.apiKeyId,
+      status: 'processing',
+      outputLocation: job.OutputLocation,
+      failureLocation: job.FailureLocation,
+      createdAt: new Date().toISOString(),
+      ttl: Math.floor(Date.now() / 1000) + 7 * 24 * 3600,
+    },
+  }));
+
+  return {
+    statusCode: 202,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jobId, status: 'processing' }),
+  };
+};
+```
+
+```typescript
+// lambda/status.ts
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { DynamoDBDocumentClient, GetCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import { GetObjectCommand, HeadObjectCommand, NotFound, S3Client } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import type { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
+
+const s3 = new S3Client({});
+const dynamo = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+const TableName = process.env.TABLE_NAME;
+
+const locate = (uri: string) => {
+  const { hostname, pathname } = new URL(uri);
+  return { Bucket: hostname, Key: pathname.slice(1) };
+};
+
+const exists = async (uri: string): Promise<boolean> => {
+  try {
+    await s3.send(new HeadObjectCommand(locate(uri)));
+    return true;
+  } catch (error) {
+    if (error instanceof NotFound) return false;
+    throw error;
+  }
+};
+
+const respond = (statusCode: number, body: object): APIGatewayProxyResult => ({
+  statusCode,
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body),
+});
+
+export const handler = async (
+  event: APIGatewayProxyEvent,
+): Promise<APIGatewayProxyResult> => {
+  const jobId = event.pathParameters!.jobId!;
+  const { Item: job } = await dynamo.send(new GetCommand({ TableName, Key: { jobId } }));
+  if (!job || job.ownerKeyId !== event.requestContext.identity.apiKeyId) {
+    return respond(404, { error: 'Job not found' });
   }
 
-  const result = await invokeModel(event);
-  cache.set(cacheKey, result);
+  let status: string = job.status;
+  if (status === 'processing') {
+    if (await exists(job.outputLocation)) status = 'completed';
+    else if (await exists(job.failureLocation)) status = 'failed';
 
-  return result;
+    if (status !== 'processing') {
+      await dynamo.send(new UpdateCommand({
+        TableName,
+        Key: { jobId },
+        UpdateExpression: 'SET #s = :s',
+        ExpressionAttributeNames: { '#s': 'status' },
+        ExpressionAttributeValues: { ':s': status },
+      }));
+    }
+  }
+
+  const downloadUrl = status === 'completed'
+    ? await getSignedUrl(s3, new GetObjectCommand({
+      ...locate(job.outputLocation),
+      ResponseContentType: 'image/png',
+    }), { expiresIn: 900 }) // signed with temporary role credentials, so keep it short
+    : undefined;
+
+  return respond(200, { jobId, status, createdAt: job.createdAt, downloadUrl });
 };
-
-// 3. Use Reserved Capacity for predictable workloads
-// Purchase SageMaker Savings Plans for production workloads
 ```
 
-## 🔒 Security Best Practices
+The status function compares the caller's API key with the one that created the job, so one customer cannot fetch another's image by guessing IDs. The download URL is signed on every call and lasts 15 minutes. Links that should last days do not work here, because the Lambda role's temporary credentials expire first.
 
-### 🛡️ Security Checklist
-
-```typescript
-// 1. Enable encryption at rest
-const resultsBucket = new s3.Bucket(this, 'ResultsBucket', {
-  encryption: s3.BucketEncryption.S3_MANAGED,
-  enforceSSL: true,
-});
-
-// 2. Restrict S3 bucket access
-resultsBucket.addToResourcePolicy(
-  new iam.PolicyStatement({
-    effect: iam.Effect.DENY,
-    principals: [new iam.AnyPrincipal()],
-    actions: ['s3:*'],
-    resources: [resultsBucket.arnForObjects('*')],
-    conditions: {
-      Bool: {
-        'aws:SecureTransport': 'false',
-      },
-    },
-  })
-);
-
-// 3. Enable API Gateway authentication
-// Use Cognito, API Keys, or Lambda Authorizers
-
-// 4. Implement rate limiting
-const throttleSettings = {
-  rateLimit: 100,
-  burstLimit: 200,
-};
-
-// 5. Enable VPC for SageMaker (production)
-// Isolate SageMaker endpoints in private subnets
-
-// 6. Use Secrets Manager for sensitive data
-const apiSecret = new secretsmanager.Secret(this, 'ApiSecret', {
-  secretName: 'ml-inference-api-key',
-});
-
-// 7. Enable CloudTrail logging
-// Monitor API calls and access patterns
-```
-
-## 📚 Summary and Best Practices
-
-### 🎯 Key Takeaways
-
-1. **Infrastructure as Code**: Use CDK for reproducible, version-controlled infrastructure
-2. **Separation of Concerns**: Keep model code (Python) separate from infrastructure (TypeScript)
-3. **Auto-scaling**: Configure SageMaker and Lambda to scale based on demand
-4. **Monitoring**: Implement comprehensive logging and alerting
-5. **Cost Management**: Use auto-scaling, lifecycle policies, and appropriate instance types
-6. **Security**: Enable encryption, use IAM roles, implement API authentication
-7. **Testing**: Test locally with Docker before deploying to AWS
-
-### 🛠️ Essential Commands
+## 🚀 Step 4: Deploy and Test
 
 ```bash
-# Development
-npm run build          # Build TypeScript
-cdk synth             # Generate CloudFormation
-cdk diff              # See changes before deploy
-
-# Deployment
-cdk deploy --all      # Deploy all stacks
-cdk deploy VpcStack   # Deploy specific stack
-
-# Docker
-docker build -t model .
-docker push ECR_URI
-
-# Testing
-aws sagemaker-runtime invoke-endpoint \
-  --endpoint-name ENDPOINT_NAME \
-  --body file://request.json \
-  output.json
-
-# Cleanup
-cdk destroy --all     # Delete all resources
+npx cdk deploy MlInferenceDev
 ```
 
-### 📖 Project Checklist
+The first deployment is slow: Docker downloads the weights, the image is pushed to ECR, and SageMaker starts a GPU instance. Later deployments reuse unchanged layers.
 
-- [ ] Set up AWS credentials and CDK bootstrap
-- [ ] Create Hugging Face inference script
-- [ ] Build and test Docker image locally
-- [ ] Push image to ECR
-- [ ] Deploy VPC stack (if needed)
-- [ ] Deploy SageMaker stack
-- [ ] Test SageMaker endpoint directly
-- [ ] Deploy Lambda stack
-- [ ] Test Lambda functions
-- [ ] Deploy API Gateway stack
-- [ ] Test end-to-end API
-- [ ] Set up monitoring and alarms
-- [ ] Configure auto-scaling
-- [ ] Implement security best practices
-- [ ] Document API endpoints
-- [ ] Set up CI/CD pipeline
+```bash
+export API_URL=...   # stack output ApiUrl, ends with /prod/
+export API_KEY=$(aws apigateway get-api-key --api-key <ApiKeyId> \
+  --include-value --query value --output text)
 
-## 🎓 Further Learning
+JOB_ID=$(curl -s -X POST "${API_URL}predict" \
+  -H "x-api-key: $API_KEY" -H "Content-Type: application/json" \
+  -d '{"prompt": "A lake at sunset, oil painting", "seed": 42}' | jq -r .jobId)
 
-- **AWS CDK**: [AWS CDK Documentation](https://docs.aws.amazon.com/cdk/)
-- **SageMaker**: [Amazon SageMaker Developer Guide](https://docs.aws.amazon.com/sagemaker/)
-- **Hugging Face**: [Hugging Face Documentation](https://huggingface.co/docs)
-- **MLOps**: [ML Engineering Best Practices](https://ml-ops.org/)
+while true; do
+  RESULT=$(curl -s "${API_URL}status/$JOB_ID" -H "x-api-key: $API_KEY")
+  STATUS=$(echo "$RESULT" | jq -r .status)
+  echo "$STATUS"
+  [ "$STATUS" = processing ] || break
+  sleep 5
+done
 
-## 🎯 Conclusion
+curl -s "$(echo "$RESULT" | jq -r .downloadUrl)" -o result.png
+```
 
-Deploying machine learning models to production requires careful consideration of architecture, scalability, cost, and security. By using AWS CDK with TypeScript, you can create infrastructure as code that's maintainable, testable, and reproducible.
+If the development endpoint has scaled to zero, the first job waits several minutes for an instance. That is the cost of paying nothing while idle.
 
-This guide provided a complete solution for deploying Hugging Face models using SageMaker and Lambda, with:
-- Type-safe infrastructure code
-- Scalable architecture
-- A security hardening checklist (scope down the SageMaker role before production)
-- Comprehensive monitoring
-- Cost optimization strategies
+## 📊 Monitoring
 
-**Next Steps:**
-- Implement CI/CD pipeline with GitHub Actions or AWS CodePipeline
-- Add A/B testing for model versions
-- Implement caching for frequently requested predictions
-- Set up multi-region deployment for global availability
-- Add custom domain and SSL certificates
+| Metric (`AWS/SageMaker`) | What it tells you |
+|--------------------------|-------------------|
+| `ApproximateBacklogSize` | Jobs queued or running across the endpoint |
+| `ApproximateAgeOfOldestRequest` | How long the oldest job has waited. Alarm on this for user-facing delay |
+| `InvocationFailures` | Jobs that ended in an error; details are under `async-failures/` in S3 |
+| `ModelLatency` | Time spent in your container. Use it to replace the 30-60 second assumption |
+
+GPU and memory use are in the `/aws/sagemaker/Endpoints` namespace. Container output goes to the CloudWatch log group `/aws/sagemaker/Endpoints/<endpoint-name>`.
+
+## 💰 Cost
+
+SageMaker lists `ml.g4dn.xlarge` asynchronous inference at $0.736 per hour in us-east-1 (AWS price list, December 2026). The GPU dominates the bill:
+
+| Mode | Calculation | Monthly GPU cost |
+|------|-------------|------------------|
+| **One instance, 24/7** (prod, minimum capacity) | $0.736 × 730 h | $537.28 |
+| **Scale to zero, 4 active hours per working day** (dev) | $0.736 × 4 h × 22 days | $64.77 |
+
+A fully busy instance at 45 seconds per image makes 80 images an hour, or $0.736 ÷ 80 ≈ $0.0092 each. Active hours include start-up and the scale-in delay, so occasional use costs more per image.
+
+What helps, in order of effect:
+
+1. **Scale to zero** wherever a cold start is acceptable.
+2. **Fewer inference steps.** GPU time grows roughly in line with the step count; compare quality at 20 and 30 steps before paying for 50.
+3. **A SageMaker Savings Plan** for the minimum capacity you keep running all year.
+
+Spot instances are not an option: managed spot applies to SageMaker training jobs, not to endpoints.
+
+## 🔒 Before You Call It Production
+
+The stack already blocks public access to the bucket, enforces TLS, isolates the container and deletes inputs and outputs after seven days. These gaps remain:
+
+- **Authentication**: API keys identify callers for quotas; they are not strong credentials. Put Cognito or a Lambda authorizer in front, and store the user ID as the job owner.
+- **Content safety**: the SDXL pipeline has no safety checker. Filter prompts and outputs if the public can use the API.
+- **Encryption keys**: the bucket uses S3-managed keys. Use a customer-managed KMS key if your policy requires one, and grant the endpoint role access to it.
+- **Cleanup**: `cdk destroy` keeps the bucket and the table, because CDK retains stateful resources by default. Delete them yourself, and check that no endpoint is left running.
+
+## 🎯 Key Takeaways
+
+1. Compare inference time with the API timeout first; it decides the architecture.
+2. A custom container needs a real HTTP server on port 8080. Handler functions alone are not enough.
+3. Scale slow models on queue depth, not on request rate.
+4. Pin the model revision and bake it in, so every instance runs the same weights.
+
+The CDK stack was synthesized with aws-cdk-lib 2.279, the Lambda functions were run against a local AWS mock, and the server was tested on a CPU with a tiny SDXL test model. It has not been deployed to an AWS account, and the full model has not been run on a GPU here.
 
 ---
 
 **Related Posts:**
-- [Building Production Kubernetes Platform with AWS EKS and CDK](/posts/building-production-kubernetes-platform-aws-eks-cdk/)
+- [Building AI Music Generation Platform: AWS CDK Architecture with SageMaker Async Inference](/posts/ai-music-generation-aws-cdk-infrastructure/)
 - [Building Serverless URL Shortener with AWS CDK](/posts/building-serverless-url-shortener-aws-cdk/)
 - [TypeScript Best Practices: A Comprehensive Guide to Type-Safe Development](/posts/typescript-best-practices-comprehensive-guide/)
-- [Express.js Best Practices: Building Production-Ready Node.js Backend Applications](/posts/express-nodejs-backend-framework-best-practices/)
-
-**Tags:** #AWS #CDK #SageMaker #Lambda #HuggingFace #MachineLearning #MLOps #TypeScript #Python #InfrastructureAsCode #Serverless #AI

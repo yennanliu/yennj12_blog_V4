@@ -2,11 +2,11 @@
 title: "Building a Centralized Monitoring System with AWS CloudWatch and Grafana using CDK"
 date: 2025-11-30T14:00:00Z
 draft: false
-description: "Design and implement a production-ready centralized monitoring and observability platform using AWS CloudWatch, Grafana, and CDK (TypeScript). Learn cross-service log aggregation, metric collection, IAM permissions, dashboard creation, and alerting strategies for monitoring distributed systems."
+description: "One monitoring pane for Lambda, ECS and API Gateway: CloudWatch plus Grafana on Fargate via CDK in TypeScript, with metric filters, Log Insights and SNS alerts."
 categories: ["all", "engineering", "infrastructure"]
-tags: ["AWS CloudWatch", "Grafana", "CDK", "TypeScript", "Monitoring", "Observability", "Metrics", "Logging", "Alerting", "SNS", "DevOps", "AWS"]
+tags: ["Grafana", "CDK", "TypeScript", "Monitoring", "Observability", "Metrics", "DevOps", "AWS"]
 authors: ["yen"]
-readTime: "32 min"
+readTime: "22 min"
 ---
 
 ## 🎯 Introduction
@@ -32,14 +32,15 @@ A complete centralized monitoring and observability platform featuring:
 - **CloudWatch Metrics** collection and custom metrics
 - **Grafana on ECS Fargate** for advanced visualization
 - **CloudWatch as Data Source** for Grafana dashboards
-- **Cross-Account Monitoring** capabilities
-- **IAM Roles and Policies** for secure cross-service access
+- **A read-only IAM role** for Grafana
 - **Automated Alerting** via SNS and PagerDuty
-- **Custom Dashboards** for different teams and services
+- **A dashboard per environment**, generated from one service list
 - **Log Insights Queries** for log analysis
 - **Metric Filters** for extracting metrics from logs
 - **Container Insights** for ECS/EKS monitoring
 - **Lambda Insights** for serverless monitoring
+
+Everything here runs in **one account and one region**. To watch several accounts, set up CloudWatch cross-account observability (a monitoring-account sink and a link in each source account), which this post does not cover.
 
 ## 🏗️ Architecture Overview
 
@@ -87,15 +88,13 @@ graph TB
     end
 
     subgraph "IAM & Security"
-        MonitoringRole[Monitoring IAM Role]
-        ServiceRoles[Service Roles]
-        CrossAccount[Cross-Account Access]
+        MonitoringRole[Grafana Task Role, read-only]
     end
 
     Lambda --> CWLogs
     ECS --> CWLogs
     APIGW --> CWLogs
-    ALB --> CWLogs
+    ALB --> CWMetrics
 
     Lambda --> CWMetrics
     ECS --> CWMetrics
@@ -125,11 +124,7 @@ graph TB
     Lambda2 --> Slack
     SNS --> Email
 
-    MonitoringRole --> CWLogs
-    MonitoringRole --> CWMetrics
-    MonitoringRole --> Grafana
-    ServiceRoles --> CWLogs
-    ServiceRoles --> CWMetrics
+    Grafana -.assumes.-> MonitoringRole
 
     style Grafana fill:#ff6b6b
     style CWMetrics fill:#4ecdc4
@@ -177,8 +172,8 @@ sequenceDiagram
 | **Cost** | Pay per metric/log | Infrastructure cost |
 | **Setup Complexity** | ✅ Minimal | ⚠️ Moderate |
 | **Alerting** | ✅ Native | ✅ Advanced |
-| **Log Analysis** | ✅ Log Insights | ⚠️ Via plugins |
-| **Query Language** | Log Insights | PromQL, LogQL |
+| **Log Analysis** | ✅ Logs Insights | ✅ Logs Insights through the CloudWatch data source |
+| **Query Language** | Logs Insights, Metrics Insights | That of each data source |
 | **User Management** | AWS IAM | Built-in |
 | **Customization** | ⚠️ Limited | ✅ Extensive |
 
@@ -189,8 +184,7 @@ Use **both CloudWatch and Grafana** for maximum flexibility:
 - **CloudWatch**: Primary data store and native AWS service monitoring
 - **Grafana**: Advanced visualization and unified dashboard for all data sources
 
-```typescript
-// Hybrid monitoring strategy
+```
 CloudWatch (Data Layer)
 ├── Collect all logs and metrics
 ├── Native AWS service integration
@@ -211,151 +205,84 @@ monitoring-system-cdk/
 ├── bin/
 │   └── monitoring-system.ts        # CDK app entry point
 ├── lib/
-│   ├── stacks/
-│   │   ├── cloudwatch-stack.ts     # CloudWatch setup
-│   │   ├── grafana-stack.ts        # Grafana on ECS
-│   │   ├── alerting-stack.ts       # Alarms and SNS
-│   │   ├── iam-stack.ts            # IAM roles and policies
-│   │   └── dashboards-stack.ts     # Dashboard definitions
-│   ├── constructs/
-│   │   ├── log-aggregation.ts      # Log collection construct
-│   │   ├── metric-collection.ts    # Metrics construct
-│   │   ├── grafana-cluster.ts      # Grafana ECS construct
-│   │   └── alert-manager.ts        # Alerting construct
 │   ├── config/
-│   │   ├── monitoring-config.ts    # Monitoring configuration
-│   │   ├── services-config.ts      # Services to monitor
-│   │   └── dashboard-config.ts     # Dashboard definitions
-│   └── utils/
-│       ├── metric-utils.ts         # Metric helpers
-│       └── log-utils.ts            # Log helpers
+│   │   ├── monitoring-config.ts    # Per-environment settings
+│   │   └── services-config.ts      # Services, metrics and alarms
+│   └── stacks/
+│       ├── cloudwatch-stack.ts     # Log retention, metric filters, dashboard
+│       ├── alerting-stack.ts       # Alarms, SNS, alert processor
+│       └── grafana-stack.ts        # VPC and Grafana on ECS
 ├── lambda/
-│   ├── alert-processor/
-│   │   ├── index.ts                # Alert processing
-│   │   └── formatters.ts           # Alert formatters
-│   └── metric-collector/
-│       └── index.ts                # Custom metrics collector
-├── dashboards/
-│   ├── cloudwatch/
-│   │   └── main-dashboard.json
-│   └── grafana/
-│       ├── service-dashboard.json
-│       └── infrastructure-dashboard.json
-├── test/
-├── cdk.json
-├── tsconfig.json
-└── package.json
+│   └── alert-processor/index.ts    # Slack and PagerDuty
+└── grafana/
+    ├── Dockerfile
+    ├── provisioning/               # Data source, dashboard provider
+    └── dashboards/service-dashboard.json
 ```
 
 ## ⚙️ Configuration Design
 
 ### 🎯 Monitoring Configuration
 
+The Grafana admin password is generated in Secrets Manager, so it does not appear here.
+
 ```typescript
 // lib/config/monitoring-config.ts
 export interface MonitoringConfig {
-  logRetention: number;
-  metricNamespace: string;
-  enableDetailedMonitoring: boolean;
-  enableContainerInsights: boolean;
-  enableLambdaInsights: boolean;
-  alerting: AlertingConfig;
-  grafana?: GrafanaConfig;
-}
-
-export interface AlertingConfig {
-  enabled: boolean;
-  emailEndpoints: string[];
-  slackWebhookUrl?: string;
-  pagerDutyIntegrationKey?: string;
-  criticalAlarmActions: string[];
-  warningAlarmActions: string[];
-}
-
-export interface GrafanaConfig {
-  enabled: boolean;
-  instanceType: string;
-  desiredCount: number;
-  domain?: string;
-  adminPassword: string;
-  oauth?: {
-    enabled: boolean;
-    provider: 'google' | 'github' | 'cognito';
-    clientId: string;
-    clientSecret: string;
+  logRetentionDays: number;
+  dashboardPrefix: string;
+  containerInsights: boolean;
+  alerting: {
+    emailEndpoints: string[];
+    slackWebhookUrl?: string;
+    pagerDutyIntegrationKey?: string;
+  };
+  grafana: {
+    cpu: number;             // Fargate CPU units
+    memoryLimitMiB: number;
+    domain?: string;
+    certificateArn?: string; // ACM certificate for the domain
   };
 }
 
-export const monitoringConfigs = {
+export type Environment = 'development' | 'production';
+
+export const monitoringConfigs: Record<Environment, MonitoringConfig> = {
   development: {
-    logRetention: 7, // days
-    metricNamespace: 'Development',
-    enableDetailedMonitoring: false,
-    enableContainerInsights: false,
-    enableLambdaInsights: false,
-    alerting: {
-      enabled: true,
-      emailEndpoints: ['dev-team@company.com'],
-      criticalAlarmActions: [],
-      warningAlarmActions: [],
-    },
-    grafana: {
-      enabled: true,
-      instanceType: 't3.small',
-      desiredCount: 1,
-      adminPassword: 'change-me-dev',
-    },
+    logRetentionDays: 7,
+    dashboardPrefix: 'Development',
+    containerInsights: false,
+    alerting: { emailEndpoints: ['dev-team@company.com'] },
+    grafana: { cpu: 512, memoryLimitMiB: 1024 },
   },
   production: {
-    logRetention: 90, // days
-    metricNamespace: 'Production',
-    enableDetailedMonitoring: true,
-    enableContainerInsights: true,
-    enableLambdaInsights: true,
+    logRetentionDays: 90,
+    dashboardPrefix: 'Production',
+    containerInsights: true,
     alerting: {
-      enabled: true,
       emailEndpoints: ['oncall@company.com', 'platform-team@company.com'],
       slackWebhookUrl: process.env.SLACK_WEBHOOK_URL,
       pagerDutyIntegrationKey: process.env.PAGERDUTY_KEY,
-      criticalAlarmActions: ['arn:aws:sns:us-east-1:xxx:critical-alerts'],
-      warningAlarmActions: ['arn:aws:sns:us-east-1:xxx:warning-alerts'],
     },
     grafana: {
-      enabled: true,
-      instanceType: 't3.medium',
-      desiredCount: 2,
+      cpu: 512,
+      memoryLimitMiB: 1024,
       domain: 'monitoring.yourdomain.com',
-      adminPassword: process.env.GRAFANA_ADMIN_PASSWORD || '',
-      oauth: {
-        enabled: true,
-        provider: 'cognito',
-        clientId: process.env.COGNITO_CLIENT_ID || '',
-        clientSecret: process.env.COGNITO_CLIENT_SECRET || '',
-      },
+      certificateArn: process.env.GRAFANA_CERTIFICATE_ARN,
     },
   },
-} as const;
+};
 ```
 
 ### 📊 Services to Monitor Configuration
 
+Each service names the CloudWatch **dimensions** that identify it. They are not optional: ECS, for example, publishes `CPUUtilization` per cluster and service, so an alarm without those dimensions points at a metric that does not exist and stays silent.
+
 ```typescript
 // lib/config/services-config.ts
-export interface ServiceMonitoringConfig {
-  serviceName: string;
-  type: 'lambda' | 'ecs' | 'rds' | 'dynamodb' | 'api-gateway' | 'alb' | 'sqs';
-  logGroups: string[];
-  metrics: MetricConfig[];
-  alarms: AlarmConfig[];
-}
-
 export interface MetricConfig {
   name: string;
-  namespace: string;
-  dimensions?: Record<string, string>;
-  statistic: 'Average' | 'Sum' | 'Minimum' | 'Maximum' | 'SampleCount';
-  period: number;
-  unit?: string;
+  statistic: 'Average' | 'Sum' | 'Minimum' | 'Maximum';
 }
 
 export interface AlarmConfig {
@@ -363,108 +290,63 @@ export interface AlarmConfig {
   description: string;
   metric: MetricConfig;
   threshold: number;
-  comparisonOperator: 'GreaterThanThreshold' | 'LessThanThreshold' | 'GreaterThanOrEqualToThreshold' | 'LessThanOrEqualToThreshold';
-  evaluationPeriods: number;
-  datapointsToAlarm?: number;
-  treatMissingData?: 'notBreaching' | 'breaching' | 'ignore' | 'missing';
-  severity: 'critical' | 'warning' | 'info';
+  comparison: 'above' | 'below';
+  evaluationPeriods: number;       // each period is 5 minutes
+  severity: 'critical' | 'warning';
+}
+
+export interface ServiceMonitoringConfig {
+  serviceName: string;
+  namespace: string;
+  dimensions: Record<string, string>;
+  logGroups: string[];
+  jsonLogs: boolean;               // true if the logs are JSON with a "duration" field
+  metrics: MetricConfig[];
+  alarms: AlarmConfig[];
 }
 
 export const servicesConfig: ServiceMonitoringConfig[] = [
   {
     serviceName: 'api-service',
-    type: 'lambda',
-    logGroups: ['/aws/lambda/api-handler', '/aws/lambda/api-authorizer'],
+    namespace: 'AWS/Lambda',
+    dimensions: { FunctionName: 'api-handler' },
+    logGroups: ['/aws/lambda/api-handler'],
+    jsonLogs: true,
     metrics: [
-      {
-        name: 'Invocations',
-        namespace: 'AWS/Lambda',
-        statistic: 'Sum',
-        period: 300,
-      },
-      {
-        name: 'Duration',
-        namespace: 'AWS/Lambda',
-        statistic: 'Average',
-        period: 300,
-        unit: 'Milliseconds',
-      },
-      {
-        name: 'Errors',
-        namespace: 'AWS/Lambda',
-        statistic: 'Sum',
-        period: 300,
-      },
-      {
-        name: 'Throttles',
-        namespace: 'AWS/Lambda',
-        statistic: 'Sum',
-        period: 300,
-      },
+      { name: 'Invocations', statistic: 'Sum' },
+      { name: 'Duration', statistic: 'Average' },
+      { name: 'Errors', statistic: 'Sum' },
+      { name: 'Throttles', statistic: 'Sum' },
     ],
     alarms: [
       {
-        name: 'api-service-high-error-rate',
-        description: 'API service error rate is too high',
-        metric: {
-          name: 'Errors',
-          namespace: 'AWS/Lambda',
-          statistic: 'Sum',
-          period: 300,
-        },
+        name: 'api-service-high-errors',
+        description: 'More than 10 failed invocations in 5 minutes, twice in a row',
+        metric: { name: 'Errors', statistic: 'Sum' },
         threshold: 10,
-        comparisonOperator: 'GreaterThanThreshold',
+        comparison: 'above',
         evaluationPeriods: 2,
-        datapointsToAlarm: 2,
-        treatMissingData: 'notBreaching',
         severity: 'critical',
-      },
-      {
-        name: 'api-service-high-duration',
-        description: 'API service response time is too slow',
-        metric: {
-          name: 'Duration',
-          namespace: 'AWS/Lambda',
-          statistic: 'Average',
-          period: 300,
-        },
-        threshold: 3000, // 3 seconds
-        comparisonOperator: 'GreaterThanThreshold',
-        evaluationPeriods: 3,
-        severity: 'warning',
       },
     ],
   },
   {
     serviceName: 'web-application',
-    type: 'ecs',
+    namespace: 'AWS/ECS',
+    dimensions: { ClusterName: 'web-cluster', ServiceName: 'web-app' },
     logGroups: ['/ecs/web-app'],
+    jsonLogs: false,
     metrics: [
-      {
-        name: 'CPUUtilization',
-        namespace: 'AWS/ECS',
-        statistic: 'Average',
-        period: 300,
-      },
-      {
-        name: 'MemoryUtilization',
-        namespace: 'AWS/ECS',
-        statistic: 'Average',
-        period: 300,
-      },
+      { name: 'CPUUtilization', statistic: 'Average' },
+      { name: 'MemoryUtilization', statistic: 'Average' },
     ],
     alarms: [
       {
         name: 'ecs-high-cpu',
-        description: 'ECS service CPU usage is too high',
-        metric: {
-          name: 'CPUUtilization',
-          namespace: 'AWS/ECS',
-          statistic: 'Average',
-          period: 300,
-        },
+        description: 'ECS service CPU above 80% for 10 minutes',
+        metric: { name: 'CPUUtilization', statistic: 'Average' },
         threshold: 80,
-        comparisonOperator: 'GreaterThanThreshold',
+        comparison: 'above',
         evaluationPeriods: 2,
         severity: 'warning',
       },
@@ -472,47 +354,23 @@ export const servicesConfig: ServiceMonitoringConfig[] = [
   },
   {
     serviceName: 'api-gateway',
-    type: 'api-gateway',
+    namespace: 'AWS/ApiGateway',
+    dimensions: { ApiName: 'public-api' },
     logGroups: ['/aws/apigateway/api-logs'],
+    jsonLogs: false,
     metrics: [
-      {
-        name: 'Count',
-        namespace: 'AWS/ApiGateway',
-        statistic: 'Sum',
-        period: 300,
-      },
-      {
-        name: '4XXError',
-        namespace: 'AWS/ApiGateway',
-        statistic: 'Sum',
-        period: 300,
-      },
-      {
-        name: '5XXError',
-        namespace: 'AWS/ApiGateway',
-        statistic: 'Sum',
-        period: 300,
-      },
-      {
-        name: 'Latency',
-        namespace: 'AWS/ApiGateway',
-        statistic: 'Average',
-        period: 300,
-        unit: 'Milliseconds',
-      },
+      { name: 'Count', statistic: 'Sum' },
+      { name: '4XXError', statistic: 'Sum' },
+      { name: '5XXError', statistic: 'Sum' },
+      { name: 'Latency', statistic: 'Average' },
     ],
     alarms: [
       {
         name: 'api-gateway-5xx-errors',
-        description: 'API Gateway is returning too many 5XX errors',
-        metric: {
-          name: '5XXError',
-          namespace: 'AWS/ApiGateway',
-          statistic: 'Sum',
-          period: 300,
-        },
+        description: 'More than 5 server errors in 5 minutes',
+        metric: { name: '5XXError', statistic: 'Sum' },
         threshold: 5,
-        comparisonOperator: 'GreaterThanThreshold',
+        comparison: 'above',
         evaluationPeriods: 1,
         severity: 'critical',
       },
@@ -520,66 +378,31 @@ export const servicesConfig: ServiceMonitoringConfig[] = [
   },
   {
     serviceName: 'database',
-    type: 'rds',
+    namespace: 'AWS/RDS',
+    dimensions: { DBInstanceIdentifier: 'postgres' },
     logGroups: ['/aws/rds/instance/postgres/postgresql'],
+    jsonLogs: false,
     metrics: [
-      {
-        name: 'CPUUtilization',
-        namespace: 'AWS/RDS',
-        statistic: 'Average',
-        period: 300,
-      },
-      {
-        name: 'DatabaseConnections',
-        namespace: 'AWS/RDS',
-        statistic: 'Average',
-        period: 300,
-      },
-      {
-        name: 'FreeableMemory',
-        namespace: 'AWS/RDS',
-        statistic: 'Average',
-        period: 300,
-      },
-      {
-        name: 'ReadLatency',
-        namespace: 'AWS/RDS',
-        statistic: 'Average',
-        period: 300,
-      },
-      {
-        name: 'WriteLatency',
-        namespace: 'AWS/RDS',
-        statistic: 'Average',
-        period: 300,
-      },
+      { name: 'CPUUtilization', statistic: 'Average' },
+      { name: 'DatabaseConnections', statistic: 'Average' },
+      { name: 'FreeableMemory', statistic: 'Average' },
     ],
     alarms: [
       {
         name: 'rds-high-cpu',
-        description: 'RDS CPU utilization is too high',
-        metric: {
-          name: 'CPUUtilization',
-          namespace: 'AWS/RDS',
-          statistic: 'Average',
-          period: 300,
-        },
+        description: 'RDS CPU above 80% for 15 minutes',
+        metric: { name: 'CPUUtilization', statistic: 'Average' },
         threshold: 80,
-        comparisonOperator: 'GreaterThanThreshold',
+        comparison: 'above',
         evaluationPeriods: 3,
         severity: 'critical',
       },
       {
         name: 'rds-low-memory',
-        description: 'RDS freeable memory is too low',
-        metric: {
-          name: 'FreeableMemory',
-          namespace: 'AWS/RDS',
-          statistic: 'Average',
-          period: 300,
-        },
-        threshold: 1000000000, // 1 GB
-        comparisonOperator: 'LessThanThreshold',
+        description: 'RDS freeable memory below 1 GB for 10 minutes',
+        metric: { name: 'FreeableMemory', statistic: 'Average' },
+        threshold: 1_000_000_000, // the metric is in bytes
+        comparison: 'below',
         evaluationPeriods: 2,
         severity: 'warning',
       },
@@ -590,410 +413,94 @@ export const servicesConfig: ServiceMonitoringConfig[] = [
 
 ## 🏗️ CDK Stack Implementation
 
-### 📊 IAM Stack - Cross-Service Permissions
-
-```typescript
-// lib/stacks/iam-stack.ts
-import * as cdk from 'aws-cdk-lib';
-import * as iam from 'aws-cdk-lib/aws-iam';
-import { Construct } from 'constructs';
-
-export class IAMStack extends cdk.Stack {
-  public readonly monitoringRole: iam.Role;
-  public readonly grafanaRole: iam.Role;
-  public readonly alertProcessorRole: iam.Role;
-
-  constructor(scope: Construct, id: string, props?: cdk.StackProps) {
-    super(scope, id, props);
-
-    // Monitoring Role - for reading logs and metrics from all services
-    this.monitoringRole = new iam.Role(this, 'MonitoringRole', {
-      roleName: 'centralized-monitoring-role',
-      assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
-      description: 'Role for centralized monitoring to access logs and metrics',
-    });
-
-    // Grant CloudWatch Logs read permissions
-    this.monitoringRole.addToPolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.ALLOW,
-        actions: [
-          'logs:DescribeLogGroups',
-          'logs:DescribeLogStreams',
-          'logs:GetLogEvents',
-          'logs:FilterLogEvents',
-          'logs:StartQuery',
-          'logs:StopQuery',
-          'logs:GetQueryResults',
-          'logs:GetLogRecord',
-        ],
-        resources: ['*'],
-      })
-    );
-
-    // Grant CloudWatch Metrics read permissions
-    this.monitoringRole.addToPolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.ALLOW,
-        actions: [
-          'cloudwatch:DescribeAlarms',
-          'cloudwatch:GetMetricData',
-          'cloudwatch:GetMetricStatistics',
-          'cloudwatch:ListMetrics',
-          'cloudwatch:DescribeAlarmsForMetric',
-        ],
-        resources: ['*'],
-      })
-    );
-
-    // Grant permissions to read from specific AWS services
-    this.monitoringRole.addToPolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.ALLOW,
-        actions: [
-          // Lambda
-          'lambda:GetFunction',
-          'lambda:ListFunctions',
-          // ECS
-          'ecs:DescribeClusters',
-          'ecs:DescribeServices',
-          'ecs:DescribeTasks',
-          'ecs:ListClusters',
-          'ecs:ListServices',
-          'ecs:ListTasks',
-          // RDS
-          'rds:DescribeDBInstances',
-          'rds:DescribeDBClusters',
-          // DynamoDB
-          'dynamodb:DescribeTable',
-          'dynamodb:ListTables',
-          // API Gateway
-          'apigateway:GET',
-          // ALB
-          'elasticloadbalancing:DescribeLoadBalancers',
-          'elasticloadbalancing:DescribeTargetGroups',
-          'elasticloadbalancing:DescribeTargetHealth',
-          // SQS
-          'sqs:GetQueueAttributes',
-          'sqs:ListQueues',
-          // S3
-          's3:GetBucketLocation',
-          's3:ListBucket',
-          's3:GetBucketMetricsConfiguration',
-        ],
-        resources: ['*'],
-      })
-    );
-
-    // Grafana Role - for ECS task
-    this.grafanaRole = new iam.Role(this, 'GrafanaRole', {
-      roleName: 'grafana-ecs-task-role',
-      assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
-      description: 'Role for Grafana to access CloudWatch',
-    });
-
-    // Grant Grafana permissions to read CloudWatch data
-    this.grafanaRole.addToPolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.ALLOW,
-        actions: [
-          'cloudwatch:DescribeAlarmsForMetric',
-          'cloudwatch:DescribeAlarmHistory',
-          'cloudwatch:DescribeAlarms',
-          'cloudwatch:ListMetrics',
-          'cloudwatch:GetMetricData',
-          'cloudwatch:GetMetricStatistics',
-        ],
-        resources: ['*'],
-      })
-    );
-
-    this.grafanaRole.addToPolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.ALLOW,
-        actions: [
-          'logs:DescribeLogGroups',
-          'logs:GetLogGroupFields',
-          'logs:StartQuery',
-          'logs:StopQuery',
-          'logs:GetQueryResults',
-          'logs:GetLogEvents',
-        ],
-        resources: ['*'],
-      })
-    );
-
-    this.grafanaRole.addToPolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.ALLOW,
-        actions: [
-          'ec2:DescribeRegions',
-          'ec2:DescribeInstances',
-          'tag:GetResources',
-        ],
-        resources: ['*'],
-      })
-    );
-
-    // Alert Processor Role
-    this.alertProcessorRole = new iam.Role(this, 'AlertProcessorRole', {
-      roleName: 'alert-processor-role',
-      assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
-      managedPolicies: [
-        iam.ManagedPolicy.fromAwsManagedPolicyName(
-          'service-role/AWSLambdaBasicExecutionRole'
-        ),
-      ],
-    });
-
-    // Grant SNS publish permissions
-    this.alertProcessorRole.addToPolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.ALLOW,
-        actions: ['sns:Publish'],
-        resources: ['*'],
-      })
-    );
-
-    // Outputs
-    new cdk.CfnOutput(this, 'MonitoringRoleArn', {
-      value: this.monitoringRole.roleArn,
-      exportName: 'MonitoringRoleArn',
-    });
-
-    new cdk.CfnOutput(this, 'GrafanaRoleArn', {
-      value: this.grafanaRole.roleArn,
-      exportName: 'GrafanaRoleArn',
-    });
-  }
-}
-```
-
 ### 📈 CloudWatch Stack - Log Aggregation and Metrics
 
 ```typescript
 // lib/stacks/cloudwatch-stack.ts
 import * as cdk from 'aws-cdk-lib';
-import * as logs from 'aws-cdk-lib/aws-logs';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
+import * as logs from 'aws-cdk-lib/aws-logs';
 import { Construct } from 'constructs';
+import { Environment, monitoringConfigs } from '../config/monitoring-config';
 import { servicesConfig, ServiceMonitoringConfig } from '../config/services-config';
-import { monitoringConfigs } from '../config/monitoring-config';
 
 export interface CloudWatchStackProps extends cdk.StackProps {
-  environment: 'development' | 'production';
+  environment: Environment;
 }
 
 export class CloudWatchStack extends cdk.Stack {
-  public readonly logGroups: Map<string, logs.LogGroup>;
-  public readonly metricFilters: Map<string, logs.MetricFilter>;
-  public readonly dashboard: cloudwatch.Dashboard;
-
   constructor(scope: Construct, id: string, props: CloudWatchStackProps) {
     super(scope, id, props);
-
     const config = monitoringConfigs[props.environment];
 
-    this.logGroups = new Map();
-    this.metricFilters = new Map();
-
-    // Create centralized log groups and metric filters
-    servicesConfig.forEach((serviceConfig) => {
-      this.setupServiceMonitoring(serviceConfig, config.logRetention);
-    });
-
-    // Create CloudWatch Dashboard
-    this.dashboard = this.createDashboard(config.metricNamespace);
-
-    // Create custom metrics namespace
-    this.createCustomMetricsNamespace(config.metricNamespace);
-  }
-
-  private setupServiceMonitoring(
-    serviceConfig: ServiceMonitoringConfig,
-    retentionDays: number
-  ): void {
-    // Create or reference log groups
-    serviceConfig.logGroups.forEach((logGroupName) => {
-      const logGroup = new logs.LogGroup(
-        this,
-        `LogGroup-${serviceConfig.serviceName}-${logGroupName.replace(/\//g, '-')}`,
-        {
-          logGroupName,
-          retention: this.getRetention(retentionDays),
-          removalPolicy: cdk.RemovalPolicy.DESTROY,
-        }
-      );
-
-      this.logGroups.set(logGroupName, logGroup);
-
-      // Create metric filters for common patterns
-      this.createMetricFiltersForLogGroup(
-        logGroup,
-        serviceConfig.serviceName,
-        serviceConfig.type
-      );
-    });
-  }
-
-  private createMetricFiltersForLogGroup(
-    logGroup: logs.LogGroup,
-    serviceName: string,
-    serviceType: string
-  ): void {
-    // Error count metric filter
-    const errorFilter = new logs.MetricFilter(
-      this,
-      `ErrorFilter-${serviceName}`,
-      {
-        logGroup,
-        filterPattern: logs.FilterPattern.anyTerm('ERROR', 'Error', 'error', 'Exception'),
-        metricNamespace: 'CustomMetrics',
-        metricName: `${serviceName}-Errors`,
-        metricValue: '1',
-        defaultValue: 0,
-      }
-    );
-
-    this.metricFilters.set(`${serviceName}-errors`, errorFilter);
-
-    // Warning count metric filter
-    const warningFilter = new logs.MetricFilter(
-      this,
-      `WarningFilter-${serviceName}`,
-      {
-        logGroup,
-        filterPattern: logs.FilterPattern.anyTerm('WARNING', 'Warning', 'warn'),
-        metricNamespace: 'CustomMetrics',
-        metricName: `${serviceName}-Warnings`,
-        metricValue: '1',
-        defaultValue: 0,
-      }
-    );
-
-    this.metricFilters.set(`${serviceName}-warnings`, warningFilter);
-
-    // Response time metric filter (for APIs)
-    if (serviceType === 'lambda' || serviceType === 'api-gateway') {
-      const responseTimeFilter = new logs.MetricFilter(
-        this,
-        `ResponseTimeFilter-${serviceName}`,
-        {
-          logGroup,
-          filterPattern: logs.FilterPattern.exists('$.duration'),
-          metricNamespace: 'CustomMetrics',
-          metricName: `${serviceName}-ResponseTime`,
-          metricValue: '$.duration',
-        }
-      );
-
-      this.metricFilters.set(`${serviceName}-response-time`, responseTimeFilter);
-    }
-
-    // Business metrics (e.g., successful transactions)
-    const successFilter = new logs.MetricFilter(
-      this,
-      `SuccessFilter-${serviceName}`,
-      {
-        logGroup,
-        filterPattern: logs.FilterPattern.anyTerm('SUCCESS', 'Success', 'success'),
-        metricNamespace: 'CustomMetrics',
-        metricName: `${serviceName}-Success`,
-        metricValue: '1',
-        defaultValue: 0,
-      }
-    );
-
-    this.metricFilters.set(`${serviceName}-success`, successFilter);
-  }
-
-  private createDashboard(namespace: string): cloudwatch.Dashboard {
     const dashboard = new cloudwatch.Dashboard(this, 'CentralMonitoringDashboard', {
-      dashboardName: `${namespace}-Central-Monitoring`,
+      dashboardName: `${config.dashboardPrefix}-Central-Monitoring`,
     });
 
-    // Add widgets for each service
-    servicesConfig.forEach((serviceConfig) => {
-      const widgets = this.createWidgetsForService(serviceConfig);
-      widgets.forEach((widget) => dashboard.addWidgets(widget));
+    servicesConfig.forEach((service) => {
+      service.logGroups.forEach((name) =>
+        this.monitorLogGroup(service, name, config.logRetentionDays));
+      dashboard.addWidgets(...this.createWidgets(service));
     });
-
-    return dashboard;
   }
 
-  private createWidgetsForService(
-    serviceConfig: ServiceMonitoringConfig
-  ): cloudwatch.IWidget[] {
-    const widgets: cloudwatch.IWidget[] = [];
+  private monitorLogGroup(
+    service: ServiceMonitoringConfig,
+    logGroupName: string,
+    retentionDays: number,
+  ): void {
+    const suffix = logGroupName.replace(/\//g, '-');
 
-    // Create a graph widget for each metric
-    serviceConfig.metrics.forEach((metricConfig) => {
-      const widget = new cloudwatch.GraphWidget({
-        title: `${serviceConfig.serviceName} - ${metricConfig.name}`,
-        width: 12,
-        left: [
-          new cloudwatch.Metric({
-            namespace: metricConfig.namespace,
-            metricName: metricConfig.name,
-            dimensionsMap: metricConfig.dimensions,
-            statistic: metricConfig.statistic,
-            period: cdk.Duration.seconds(metricConfig.period),
-            unit: metricConfig.unit as cloudwatch.Unit | undefined,
-          }),
-        ],
-      });
-
-      widgets.push(widget);
+    // Lambda, RDS and ECS create these log groups themselves, so declaring
+    // them with `new LogGroup` would fail with "already exists". LogRetention
+    // is a custom resource that creates the group only if it is missing.
+    const retention = new logs.LogRetention(this, `Retention${suffix}`, {
+      logGroupName,
+      retention: retentionDays, // must be a value CloudWatch accepts: 7, 30, 90, ...
     });
+    const logGroup = logs.LogGroup.fromLogGroupName(this, `LogGroup${suffix}`, logGroupName);
 
-    // Add custom metrics from log filters
-    const errorMetric = new cloudwatch.Metric({
-      namespace: 'CustomMetrics',
-      metricName: `${serviceConfig.serviceName}-Errors`,
-      statistic: 'Sum',
-      period: cdk.Duration.minutes(5),
-    });
+    const addFilter = (metric: string, pattern: logs.IFilterPattern, value: string) =>
+      new logs.MetricFilter(this, `${metric}${suffix}`, {
+        logGroup,
+        filterPattern: pattern,
+        metricNamespace: 'CustomMetrics',
+        metricName: `${service.serviceName}-${metric}`,
+        metricValue: value,
+      }).node.addDependency(retention);
 
-    const warningMetric = new cloudwatch.Metric({
-      namespace: 'CustomMetrics',
-      metricName: `${serviceConfig.serviceName}-Warnings`,
-      statistic: 'Sum',
-      period: cdk.Duration.minutes(5),
-    });
+    addFilter('Errors', logs.FilterPattern.anyTerm('ERROR', 'Error', 'Exception'), '1');
+    addFilter('Warnings', logs.FilterPattern.anyTerm('WARNING', 'Warning', 'WARN'), '1');
+    if (service.jsonLogs) {
+      addFilter('ResponseTime', logs.FilterPattern.exists('$.duration'), '$.duration');
+    }
+  }
 
-    widgets.push(
+  private createWidgets(service: ServiceMonitoringConfig): cloudwatch.IWidget[] {
+    const awsMetrics = service.metrics.map((metric) =>
       new cloudwatch.GraphWidget({
-        title: `${serviceConfig.serviceName} - Errors & Warnings`,
+        title: `${service.serviceName} - ${metric.name}`,
         width: 12,
-        left: [errorMetric],
-        right: [warningMetric],
-      })
-    );
+        left: [new cloudwatch.Metric({
+          namespace: service.namespace,
+          metricName: metric.name,
+          dimensionsMap: service.dimensions,
+          statistic: metric.statistic,
+        })],
+      }));
 
-    return widgets;
-  }
+    const logMetric = (name: string) => new cloudwatch.Metric({
+      namespace: 'CustomMetrics',
+      metricName: `${service.serviceName}-${name}`,
+      statistic: 'Sum',
+    });
 
-  private createCustomMetricsNamespace(namespace: string): void {
-    // Create a Lambda function to publish custom metrics
-    // This is a placeholder - implement as needed
-  }
-
-  private getRetention(days: number): logs.RetentionDays {
-    const retentionMap: Record<number, logs.RetentionDays> = {
-      1: logs.RetentionDays.ONE_DAY,
-      3: logs.RetentionDays.THREE_DAYS,
-      5: logs.RetentionDays.FIVE_DAYS,
-      7: logs.RetentionDays.ONE_WEEK,
-      14: logs.RetentionDays.TWO_WEEKS,
-      30: logs.RetentionDays.ONE_MONTH,
-      60: logs.RetentionDays.TWO_MONTHS,
-      90: logs.RetentionDays.THREE_MONTHS,
-      120: logs.RetentionDays.FOUR_MONTHS,
-      180: logs.RetentionDays.SIX_MONTHS,
-      365: logs.RetentionDays.ONE_YEAR,
-    };
-
-    return retentionMap[days] || logs.RetentionDays.ONE_WEEK;
+    return [...awsMetrics, new cloudwatch.GraphWidget({
+      title: `${service.serviceName} - Errors & Warnings in Logs`,
+      width: 12,
+      left: [logMetric('Errors')],
+      right: [logMetric('Warnings')],
+    })];
   }
 }
 ```
@@ -1002,368 +509,215 @@ export class CloudWatchStack extends cdk.Stack {
 
 ```typescript
 // lib/stacks/alerting-stack.ts
+import * as path from 'path';
 import * as cdk from 'aws-cdk-lib';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
 import * as cloudwatch_actions from 'aws-cdk-lib/aws-cloudwatch-actions';
-import * as sns from 'aws-cdk-lib/aws-sns';
-import * as sns_subscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
+import * as sns from 'aws-cdk-lib/aws-sns';
+import * as subscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
 import { Construct } from 'constructs';
-import * as path from 'path';
+import { Environment, monitoringConfigs } from '../config/monitoring-config';
 import { servicesConfig } from '../config/services-config';
-import { monitoringConfigs } from '../config/monitoring-config';
 
 export interface AlertingStackProps extends cdk.StackProps {
-  environment: 'development' | 'production';
-  alertProcessorRole: cdk.aws_iam.Role;
+  environment: Environment;
 }
 
 export class AlertingStack extends cdk.Stack {
-  public readonly criticalTopic: sns.Topic;
-  public readonly warningTopic: sns.Topic;
-  public readonly alarms: Map<string, cloudwatch.Alarm>;
-
   constructor(scope: Construct, id: string, props: AlertingStackProps) {
     super(scope, id, props);
+    const { alerting } = monitoringConfigs[props.environment];
 
-    const config = monitoringConfigs[props.environment];
-    this.alarms = new Map();
+    const topics = {
+      critical: new sns.Topic(this, 'CriticalAlertsTopic', { displayName: 'Critical Alerts' }),
+      warning: new sns.Topic(this, 'WarningAlertsTopic', { displayName: 'Warning Alerts' }),
+    };
 
-    // Create SNS topics for different severity levels
-    this.criticalTopic = new sns.Topic(this, 'CriticalAlertsTopic', {
-      topicName: 'monitoring-critical-alerts',
-      displayName: 'Critical Alerts',
-    });
-
-    this.warningTopic = new sns.Topic(this, 'WarningAlertsTopic', {
-      topicName: 'monitoring-warning-alerts',
-      displayName: 'Warning Alerts',
-    });
-
-    // Subscribe emails to topics
-    if (config.alerting.enabled) {
-      config.alerting.emailEndpoints.forEach((email) => {
-        this.criticalTopic.addSubscription(
-          new sns_subscriptions.EmailSubscription(email)
-        );
-        this.warningTopic.addSubscription(
-          new sns_subscriptions.EmailSubscription(email)
-        );
-      });
-    }
-
-    // Create alert processor Lambda
-    const alertProcessor = this.createAlertProcessor(props.alertProcessorRole, config);
-
-    // Subscribe Lambda to SNS topics
-    this.criticalTopic.addSubscription(
-      new sns_subscriptions.LambdaSubscription(alertProcessor)
-    );
-    this.warningTopic.addSubscription(
-      new sns_subscriptions.LambdaSubscription(alertProcessor)
-    );
-
-    // Create alarms for all services
-    servicesConfig.forEach((serviceConfig) => {
-      this.createAlarmsForService(serviceConfig);
-    });
-
-    // Create composite alarms
-    this.createCompositeAlarms();
-  }
-
-  private createAlertProcessor(
-    role: cdk.aws_iam.Role,
-    config: any
-  ): lambda.Function {
     const alertProcessor = new NodejsFunction(this, 'AlertProcessor', {
-      runtime: lambda.Runtime.NODEJS_20_X,
-      handler: 'handler',
+      runtime: lambda.Runtime.NODEJS_22_X,
       entry: path.join(__dirname, '../../lambda/alert-processor/index.ts'),
       timeout: cdk.Duration.seconds(30),
-      memorySize: 256,
-      role,
       environment: {
-        SLACK_WEBHOOK_URL: config.alerting.slackWebhookUrl || '',
-        PAGERDUTY_KEY: config.alerting.pagerDutyIntegrationKey || '',
+        SLACK_WEBHOOK_URL: alerting.slackWebhookUrl ?? '',
+        PAGERDUTY_KEY: alerting.pagerDutyIntegrationKey ?? '',
       },
     });
 
-    return alertProcessor;
-  }
-
-  private createAlarmsForService(
-    serviceConfig: any
-  ): void {
-    serviceConfig.alarms.forEach((alarmConfig: any) => {
-      const metric = new cloudwatch.Metric({
-        namespace: alarmConfig.metric.namespace,
-        metricName: alarmConfig.metric.name,
-        dimensionsMap: alarmConfig.metric.dimensions,
-        statistic: alarmConfig.metric.statistic,
-        period: cdk.Duration.seconds(alarmConfig.metric.period),
-      });
-
-      const alarm = new cloudwatch.Alarm(
-        this,
-        `Alarm-${serviceConfig.serviceName}-${alarmConfig.name}`,
-        {
-          alarmName: alarmConfig.name,
-          alarmDescription: alarmConfig.description,
-          metric,
-          threshold: alarmConfig.threshold,
-          comparisonOperator: this.getComparisonOperator(
-            alarmConfig.comparisonOperator
-          ),
-          evaluationPeriods: alarmConfig.evaluationPeriods,
-          datapointsToAlarm: alarmConfig.datapointsToAlarm,
-          treatMissingData: this.getTreatMissingData(alarmConfig.treatMissingData),
-        }
-      );
-
-      // Add alarm actions based on severity
-      if (alarmConfig.severity === 'critical') {
-        alarm.addAlarmAction(new cloudwatch_actions.SnsAction(this.criticalTopic));
-      } else if (alarmConfig.severity === 'warning') {
-        alarm.addAlarmAction(new cloudwatch_actions.SnsAction(this.warningTopic));
-      }
-
-      this.alarms.set(`${serviceConfig.serviceName}-${alarmConfig.name}`, alarm);
+    Object.values(topics).forEach((topic) => {
+      topic.addSubscription(new subscriptions.LambdaSubscription(alertProcessor));
+      alerting.emailEndpoints.forEach((email) =>
+        topic.addSubscription(new subscriptions.EmailSubscription(email)));
     });
-  }
 
-  private createCompositeAlarms(): void {
-    // Create a composite alarm that triggers if multiple services are down
-    const serviceDownAlarms = Array.from(this.alarms.values()).filter((alarm) =>
-      alarm.alarmName.includes('high-error-rate')
-    );
+    servicesConfig.forEach((service) =>
+      service.alarms.forEach((config) => {
+        const alarm = new cloudwatch.Alarm(this, `Alarm-${config.name}`, {
+          alarmName: config.name,
+          alarmDescription: config.description,
+          metric: new cloudwatch.Metric({
+            namespace: service.namespace,
+            metricName: config.metric.name,
+            dimensionsMap: service.dimensions,
+            statistic: config.metric.statistic,
+            period: cdk.Duration.minutes(5),
+          }),
+          threshold: config.threshold,
+          comparisonOperator: config.comparison === 'above'
+            ? cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD
+            : cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+          evaluationPeriods: config.evaluationPeriods,
+          treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        });
 
-    if (serviceDownAlarms.length > 0) {
-      new cloudwatch.CompositeAlarm(this, 'MultipleServicesDown', {
-        compositeAlarmName: 'multiple-services-down',
-        alarmDescription: 'Multiple services are experiencing high error rates',
-        alarmRule: cloudwatch.AlarmRule.anyOf(
-          ...serviceDownAlarms.map((alarm) => cloudwatch.AlarmRule.fromAlarm(alarm, cloudwatch.AlarmState.ALARM))
-        ),
-      });
-    }
-  }
-
-  private getComparisonOperator(
-    operator: string
-  ): cloudwatch.ComparisonOperator {
-    const operatorMap: Record<string, cloudwatch.ComparisonOperator> = {
-      GreaterThanThreshold: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
-      LessThanThreshold: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
-      GreaterThanOrEqualToThreshold:
-        cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
-      LessThanOrEqualToThreshold:
-        cloudwatch.ComparisonOperator.LESS_THAN_OR_EQUAL_TO_THRESHOLD,
-    };
-
-    return operatorMap[operator];
-  }
-
-  private getTreatMissingData(
-    treatment: string | undefined
-  ): cloudwatch.TreatMissingData {
-    if (!treatment) return cloudwatch.TreatMissingData.NOT_BREACHING;
-
-    const treatmentMap: Record<string, cloudwatch.TreatMissingData> = {
-      notBreaching: cloudwatch.TreatMissingData.NOT_BREACHING,
-      breaching: cloudwatch.TreatMissingData.BREACHING,
-      ignore: cloudwatch.TreatMissingData.IGNORE,
-      missing: cloudwatch.TreatMissingData.MISSING,
-    };
-
-    return treatmentMap[treatment];
+        const action = new cloudwatch_actions.SnsAction(topics[config.severity]);
+        alarm.addAlarmAction(action);
+        alarm.addOkAction(action); // lets PagerDuty and Slack show recovery
+      }));
   }
 }
 ```
+
+Two things to know before using this:
+
+- Each email address must confirm its SNS subscription before it receives anything
+- The webhook URL and PagerDuty key end up in the CloudFormation template as plain text. For production, store them in Secrets Manager and read them in the function
 
 ### 📊 Grafana Stack - ECS Deployment
 
 ```typescript
 // lib/stacks/grafana-stack.ts
+import * as path from 'path';
 import * as cdk from 'aws-cdk-lib';
+import * as acm from 'aws-cdk-lib/aws-certificatemanager';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
+import { Platform } from 'aws-cdk-lib/aws-ecr-assets';
 import * as ecs from 'aws-cdk-lib/aws-ecs';
 import * as ecs_patterns from 'aws-cdk-lib/aws-ecs-patterns';
 import * as efs from 'aws-cdk-lib/aws-efs';
-import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as iam from 'aws-cdk-lib/aws-iam';
+import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import { Construct } from 'constructs';
-import { monitoringConfigs } from '../config/monitoring-config';
+import { Environment, monitoringConfigs } from '../config/monitoring-config';
 
 export interface GrafanaStackProps extends cdk.StackProps {
-  environment: 'development' | 'production';
-  vpc: ec2.Vpc;
-  grafanaRole: iam.Role;
+  environment: Environment;
 }
 
 export class GrafanaStack extends cdk.Stack {
-  public readonly service: ecs_patterns.ApplicationLoadBalancedFargateService;
-  public readonly url: string;
-
   constructor(scope: Construct, id: string, props: GrafanaStackProps) {
     super(scope, id, props);
-
     const config = monitoringConfigs[props.environment];
 
-    if (!config.grafana?.enabled) {
-      console.log('Grafana is disabled for this environment');
-      return;
-    }
+    const vpc = new ec2.Vpc(this, 'MonitoringVpc', { maxAzs: 2, natGateways: 1 });
 
-    const { vpc, grafanaRole } = props;
-
-    // Create ECS Cluster
-    const cluster = new ecs.Cluster(this, 'GrafanaCluster', {
-      vpc,
-      clusterName: 'monitoring-grafana-cluster',
-      containerInsights: config.enableContainerInsights,
-    });
-
-    // Create EFS for Grafana data persistence
-    const fileSystem = new efs.FileSystem(this, 'GrafanaEFS', {
+    // EFS holds Grafana's SQLite database (users, preferences, UI-made dashboards)
+    const fileSystem = new efs.FileSystem(this, 'GrafanaEfs', {
       vpc,
       encrypted: true,
-      lifecyclePolicy: efs.LifecyclePolicy.AFTER_14_DAYS,
-      performanceMode: efs.PerformanceMode.GENERAL_PURPOSE,
-      throughputMode: efs.ThroughputMode.BURSTING,
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
+    // The Grafana image runs as uid 472; without this it cannot write to EFS
+    const accessPoint = fileSystem.addAccessPoint('GrafanaAccessPoint', {
+      path: '/grafana',
+      createAcl: { ownerGid: '472', ownerUid: '472', permissions: '755' },
+      posixUser: { gid: '472', uid: '472' },
+    });
 
-    // Create Secrets Manager secret for Grafana admin password
-    const grafanaSecret = new secretsmanager.Secret(this, 'GrafanaAdminPassword', {
-      secretName: 'grafana-admin-password',
+    const adminSecret = new secretsmanager.Secret(this, 'GrafanaAdmin', {
       generateSecretString: {
         secretStringTemplate: JSON.stringify({ username: 'admin' }),
         generateStringKey: 'password',
         excludePunctuation: true,
-        passwordLength: 16,
       },
     });
 
-    // Create Fargate service with ALB
-    this.service = new ecs_patterns.ApplicationLoadBalancedFargateService(
-      this,
-      'GrafanaService',
-      {
-        cluster,
-        serviceName: 'grafana',
-        desiredCount: config.grafana.desiredCount,
-        cpu: this.getCpuFromInstanceType(config.grafana.instanceType),
-        memoryLimitMiB: this.getMemoryFromInstanceType(config.grafana.instanceType),
-        taskImageOptions: {
-          image: ecs.ContainerImage.fromRegistry('grafana/grafana:latest'),
-          containerPort: 3000,
-          taskRole: grafanaRole,
-          environment: {
-            GF_SERVER_ROOT_URL: config.grafana.domain
-              ? `https://${config.grafana.domain}`
-              : '',
-            GF_AUTH_ANONYMOUS_ENABLED: 'false',
-            GF_SECURITY_ADMIN_USER: 'admin',
-            GF_INSTALL_PLUGINS: 'grafana-clock-panel,grafana-simple-json-datasource,grafana-piechart-panel',
-            // CloudWatch data source configuration
-            GF_AWS_DEFAULT_REGION: cdk.Aws.REGION,
-            GF_AWS_cloudwatch_ASSUME_ROLE_ENABLED: 'true',
-          },
-          secrets: {
-            GF_SECURITY_ADMIN_PASSWORD: ecs.Secret.fromSecretsManager(
-              grafanaSecret,
-              'password'
-            ),
-          },
-        },
-        publicLoadBalancer: true,
-      }
-    );
-
-    // Configure volume mount for EFS
-    const volumeName = 'grafana-storage';
-
-    this.service.taskDefinition.addVolume({
-      name: volumeName,
+    const task = new ecs.FargateTaskDefinition(this, 'GrafanaTask', {
+      cpu: config.grafana.cpu,
+      memoryLimitMiB: config.grafana.memoryLimitMiB,
+    });
+    // Read-only access for the CloudWatch data source. These actions either have
+    // no resource-level permissions or need every log group to be selectable.
+    task.addToTaskRolePolicy(new iam.PolicyStatement({
+      actions: [
+        'cloudwatch:DescribeAlarms',
+        'cloudwatch:DescribeAlarmsForMetric',
+        'cloudwatch:DescribeAlarmHistory',
+        'cloudwatch:GetMetricData',
+        'cloudwatch:ListMetrics',
+        'logs:DescribeLogGroups',
+        'logs:GetLogGroupFields',
+        'logs:StartQuery',
+        'logs:StopQuery',
+        'logs:GetQueryResults',
+        'logs:GetLogEvents',
+        'ec2:DescribeRegions',
+        'ec2:DescribeInstances',
+        'tag:GetResources',
+      ],
+      resources: ['*'],
+    }));
+    task.addVolume({
+      name: 'grafana-storage',
       efsVolumeConfiguration: {
         fileSystemId: fileSystem.fileSystemId,
         transitEncryption: 'ENABLED',
+        authorizationConfig: { accessPointId: accessPoint.accessPointId, iam: 'ENABLED' },
       },
     });
+    fileSystem.grantReadWrite(task.taskRole);
 
-    this.service.taskDefinition.defaultContainer?.addMountPoints({
-      sourceVolume: volumeName,
+    const container = task.addContainer('grafana', {
+      image: ecs.ContainerImage.fromAsset(path.join(__dirname, '../../grafana'), {
+        platform: Platform.LINUX_AMD64,
+      }),
+      logging: ecs.LogDrivers.awsLogs({ streamPrefix: 'grafana' }),
+      environment: config.grafana.domain
+        ? { GF_SERVER_ROOT_URL: `https://${config.grafana.domain}` }
+        : {},
+      secrets: {
+        GF_SECURITY_ADMIN_PASSWORD: ecs.Secret.fromSecretsManager(adminSecret, 'password'),
+      },
+      portMappings: [{ containerPort: 3000 }],
+    });
+    container.addMountPoints({
+      sourceVolume: 'grafana-storage',
       containerPath: '/var/lib/grafana',
       readOnly: false,
     });
 
-    // Allow connections from ALB to EFS
-    fileSystem.connections.allowDefaultPortFrom(this.service.service.connections);
-
-    // Configure health check
-    this.service.targetGroup.configureHealthCheck({
-      path: '/api/health',
-      interval: cdk.Duration.seconds(30),
-      timeout: cdk.Duration.seconds(5),
-      healthyThresholdCount: 2,
-      unhealthyThresholdCount: 3,
+    const { certificateArn } = config.grafana;
+    const service = new ecs_patterns.ApplicationLoadBalancedFargateService(this, 'Grafana', {
+      cluster: new ecs.Cluster(this, 'Cluster', {
+        vpc,
+        containerInsightsV2: config.containerInsights
+          ? ecs.ContainerInsights.ENABLED
+          : ecs.ContainerInsights.DISABLED,
+      }),
+      taskDefinition: task,
+      publicLoadBalancer: true,
+      ...(certificateArn && {
+        certificate: acm.Certificate.fromCertificateArn(this, 'Certificate', certificateArn),
+        redirectHTTP: true,
+      }),
+      // One writer at a time: stop the old task before starting the new one,
+      // because SQLite cannot be shared between two Grafana processes
+      desiredCount: 1,
+      minHealthyPercent: 0,
+      maxHealthyPercent: 100,
+      healthCheckGracePeriod: cdk.Duration.minutes(2),
     });
+    service.targetGroup.configureHealthCheck({ path: '/api/health' });
+    fileSystem.connections.allowDefaultPortFrom(service.service);
 
-    // Auto scaling
-    const scaling = this.service.service.autoScaleTaskCount({
-      minCapacity: 1,
-      maxCapacity: config.grafana.desiredCount * 2,
-    });
-
-    scaling.scaleOnCpuUtilization('CpuScaling', {
-      targetUtilizationPercent: 70,
-      scaleInCooldown: cdk.Duration.seconds(300),
-      scaleOutCooldown: cdk.Duration.seconds(60),
-    });
-
-    scaling.scaleOnMemoryUtilization('MemoryScaling', {
-      targetUtilizationPercent: 80,
-      scaleInCooldown: cdk.Duration.seconds(300),
-      scaleOutCooldown: cdk.Duration.seconds(60),
-    });
-
-    this.url = this.service.loadBalancer.loadBalancerDnsName;
-
-    // Outputs
-    new cdk.CfnOutput(this, 'GrafanaURL', {
-      value: `http://${this.url}`,
-      description: 'Grafana Dashboard URL',
-    });
-
-    new cdk.CfnOutput(this, 'GrafanaAdminSecretArn', {
-      value: grafanaSecret.secretArn,
-      description: 'Grafana Admin Password Secret ARN',
-    });
-  }
-
-  private getCpuFromInstanceType(instanceType: string): number {
-    const cpuMap: Record<string, number> = {
-      't3.small': 512,
-      't3.medium': 1024,
-      't3.large': 2048,
-    };
-
-    return cpuMap[instanceType] || 512;
-  }
-
-  private getMemoryFromInstanceType(instanceType: string): number {
-    const memoryMap: Record<string, number> = {
-      't3.small': 2048,
-      't3.medium': 4096,
-      't3.large': 8192,
-    };
-
-    return memoryMap[instanceType] || 2048;
+    new cdk.CfnOutput(this, 'GrafanaAlbDns', { value: service.loadBalancer.loadBalancerDnsName });
+    new cdk.CfnOutput(this, 'GrafanaAdminSecretArn', { value: adminSecret.secretArn });
   }
 }
 ```
+
+Without a certificate the load balancer serves plain HTTP, which is acceptable only for a short-lived dev environment. With one, point a DNS record for `domain` at the load balancer. Running more than one Grafana task requires moving its database to PostgreSQL or MySQL.
 
 ## ⚡ Lambda Functions Implementation
 
@@ -1371,312 +725,226 @@ export class GrafanaStack extends cdk.Stack {
 
 ```typescript
 // lambda/alert-processor/index.ts
-import { SNSEvent, SNSHandler } from 'aws-lambda';
-import axios from 'axios';
+import type { SNSEvent } from 'aws-lambda';
 
 interface CloudWatchAlarm {
   AlarmName: string;
-  AlarmDescription: string;
-  AWSAccountId: string;
-  NewStateValue: string;
+  AlarmDescription: string | null;
+  NewStateValue: 'OK' | 'ALARM' | 'INSUFFICIENT_DATA';
   NewStateReason: string;
+  OldStateValue: string;
   StateChangeTime: string;
   Region: string;
-  OldStateValue: string;
   Trigger: {
     MetricName: string;
     Namespace: string;
-    StatisticType: string;
-    Statistic: string;
-    Unit: string | null;
-    Dimensions: Array<{ name: string; value: string }>;
-    Period: number;
-    EvaluationPeriods: number;
     ComparisonOperator: string;
     Threshold: number;
   };
 }
 
-export const handler: SNSHandler = async (event: SNSEvent) => {
-  console.log('Alert Processor received event:', JSON.stringify(event, null, 2));
-
+export const handler = async (event: SNSEvent): Promise<void> => {
   for (const record of event.Records) {
-    try {
-      const message = JSON.parse(record.Sns.Message) as CloudWatchAlarm;
+    const alarm: CloudWatchAlarm = JSON.parse(record.Sns.Message);
 
-      // Process alarm
-      await processAlarm(message);
-
-      // Send to Slack
-      if (process.env.SLACK_WEBHOOK_URL) {
-        await sendSlackNotification(message);
-      }
-
-      // Send to PagerDuty
-      if (process.env.PAGERDUTY_KEY && message.NewStateValue === 'ALARM') {
-        await sendPagerDutyAlert(message);
-      }
-    } catch (error) {
-      console.error('Error processing alarm:', error);
+    // Try every channel, then fail the invocation if any of them failed, so
+    // Lambda retries instead of silently dropping the alert
+    const results = await Promise.allSettled([notifySlack(alarm), notifyPagerDuty(alarm)]);
+    const failures = results.flatMap((r) => (r.status === 'rejected' ? [r.reason] : []));
+    if (failures.length > 0) {
+      throw new AggregateError(failures, `Notification failed for ${alarm.AlarmName}`);
     }
   }
 };
 
-async function processAlarm(alarm: CloudWatchAlarm): Promise<void> {
-  console.log('Processing alarm:', alarm.AlarmName);
-  console.log('State:', alarm.OldStateValue, '->', alarm.NewStateValue);
-  console.log('Reason:', alarm.NewStateReason);
-
-  // Add custom processing logic here
-  // e.g., Update dashboard, create ticket, trigger auto-remediation
+async function post(url: string, body: unknown): Promise<void> {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(`${new URL(url).host} returned ${response.status}`);
 }
 
-async function sendSlackNotification(alarm: CloudWatchAlarm): Promise<void> {
+async function notifySlack(alarm: CloudWatchAlarm): Promise<void> {
   const webhookUrl = process.env.SLACK_WEBHOOK_URL;
   if (!webhookUrl) return;
 
-  const color = alarm.NewStateValue === 'ALARM' ? '#ff0000' : '#36a64f';
-  const emoji = alarm.NewStateValue === 'ALARM' ? ':rotating_light:' : ':white_check_mark:';
-
-  const message = {
-    text: `${emoji} CloudWatch Alarm ${alarm.NewStateValue}`,
-    attachments: [
-      {
-        color,
-        title: alarm.AlarmName,
-        text: alarm.AlarmDescription,
-        fields: [
-          {
-            title: 'State',
-            value: `${alarm.OldStateValue} → ${alarm.NewStateValue}`,
-            short: true,
-          },
-          {
-            title: 'Region',
-            value: alarm.Region,
-            short: true,
-          },
-          {
-            title: 'Metric',
-            value: `${alarm.Trigger.Namespace}/${alarm.Trigger.MetricName}`,
-            short: true,
-          },
-          {
-            title: 'Threshold',
-            value: `${alarm.Trigger.ComparisonOperator} ${alarm.Trigger.Threshold}`,
-            short: true,
-          },
-          {
-            title: 'Reason',
-            value: alarm.NewStateReason,
-            short: false,
-          },
-        ],
-        footer: 'AWS CloudWatch',
-        ts: Math.floor(new Date(alarm.StateChangeTime).getTime() / 1000),
-      },
-    ],
-  };
-
-  try {
-    await axios.post(webhookUrl, message);
-    console.log('Slack notification sent successfully');
-  } catch (error) {
-    console.error('Error sending Slack notification:', error);
-  }
+  const firing = alarm.NewStateValue === 'ALARM';
+  await post(webhookUrl, {
+    text: `${firing ? ':rotating_light:' : ':white_check_mark:'} CloudWatch Alarm ${alarm.NewStateValue}`,
+    attachments: [{
+      color: firing ? '#ff0000' : '#36a64f',
+      title: alarm.AlarmName,
+      text: alarm.AlarmDescription ?? '',
+      fields: [
+        { title: 'State', value: `${alarm.OldStateValue} → ${alarm.NewStateValue}`, short: true },
+        { title: 'Region', value: alarm.Region, short: true },
+        { title: 'Metric', value: `${alarm.Trigger.Namespace}/${alarm.Trigger.MetricName}`, short: true },
+        {
+          title: 'Threshold',
+          value: `${alarm.Trigger.ComparisonOperator} ${alarm.Trigger.Threshold}`,
+          short: true,
+        },
+        { title: 'Reason', value: alarm.NewStateReason, short: false },
+      ],
+      footer: 'AWS CloudWatch',
+      ts: Math.floor(new Date(alarm.StateChangeTime).getTime() / 1000),
+    }],
+  });
 }
 
-async function sendPagerDutyAlert(alarm: CloudWatchAlarm): Promise<void> {
-  const integrationKey = process.env.PAGERDUTY_KEY;
-  if (!integrationKey) return;
+async function notifyPagerDuty(alarm: CloudWatchAlarm): Promise<void> {
+  const routingKey = process.env.PAGERDUTY_KEY;
+  if (!routingKey || alarm.NewStateValue === 'INSUFFICIENT_DATA') return;
 
-  const event = {
-    routing_key: integrationKey,
-    event_action: 'trigger',
+  await post('https://events.pagerduty.com/v2/enqueue', {
+    routing_key: routingKey,
+    // The shared dedup_key lets the OK event close the incident the ALARM opened
+    event_action: alarm.NewStateValue === 'ALARM' ? 'trigger' : 'resolve',
     dedup_key: alarm.AlarmName,
     payload: {
-      summary: `${alarm.AlarmName}: ${alarm.NewStateReason}`,
+      summary: `${alarm.AlarmName}: ${alarm.NewStateReason}`.slice(0, 1024),
       severity: 'critical',
       source: alarm.Region,
       custom_details: {
-        alarm_name: alarm.AlarmName,
         alarm_description: alarm.AlarmDescription,
         metric: `${alarm.Trigger.Namespace}/${alarm.Trigger.MetricName}`,
         threshold: alarm.Trigger.Threshold,
-        current_state: alarm.NewStateValue,
-        previous_state: alarm.OldStateValue,
       },
     },
-  };
-
-  try {
-    await axios.post('https://events.pagerduty.com/v2/enqueue', event);
-    console.log('PagerDuty alert sent successfully');
-  } catch (error) {
-    console.error('Error sending PagerDuty alert:', error);
-  }
+  });
 }
 ```
+
+If one channel fails, a retry sends to both again. PagerDuty merges the repeat through `dedup_key`; Slack shows a duplicate message, which is better than a lost alert.
 
 ## 📊 Grafana Configuration
 
-### 🔧 CloudWatch Data Source Configuration
+The files below are copied into the Grafana image. A data source or dashboard file that is not in the container has no effect.
 
-```typescript
-// dashboards/grafana/datasource-config.json
-{
-  "name": "CloudWatch",
-  "type": "cloudwatch",
-  "access": "proxy",
-  "jsonData": {
-    "authType": "default",
-    "defaultRegion": "us-east-1"
-  }
-}
+```dockerfile
+# grafana/Dockerfile
+FROM grafana/grafana:13.4.1
+COPY provisioning /etc/grafana/provisioning
+# Not under /var/lib/grafana: the EFS mount would hide anything copied there
+COPY dashboards /etc/grafana/dashboards
 ```
 
-### 📈 Sample Grafana Dashboard
+### 🔧 CloudWatch Data Source
+
+```yaml
+# grafana/provisioning/datasources/cloudwatch.yaml
+apiVersion: 1
+
+datasources:
+  - name: CloudWatch
+    uid: cloudwatch
+    type: cloudwatch
+    access: proxy
+    isDefault: true
+    jsonData:
+      authType: default         # use the ECS task role
+      defaultRegion: us-east-1
+```
+
+### 📈 Sample Dashboard
+
+```yaml
+# grafana/provisioning/dashboards/default.yaml
+apiVersion: 1
+
+providers:
+  - name: 'default'
+    type: file
+    options:
+      path: /etc/grafana/dashboards
+```
 
 ```json
-// dashboards/grafana/service-dashboard.json
 {
-  "dashboard": {
-    "title": "Service Monitoring Dashboard",
-    "tags": ["monitoring", "services"],
-    "timezone": "browser",
-    "panels": [
-      {
-        "id": 1,
-        "title": "Lambda Invocations",
-        "type": "graph",
-        "datasource": "CloudWatch",
-        "targets": [
-          {
-            "namespace": "AWS/Lambda",
-            "metricName": "Invocations",
-            "dimensions": {
-              "FunctionName": "*"
-            },
-            "statistics": ["Sum"],
-            "period": "300"
-          }
-        ],
-        "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 }
-      },
-      {
-        "id": 2,
-        "title": "Lambda Errors",
-        "type": "graph",
-        "datasource": "CloudWatch",
-        "targets": [
-          {
-            "namespace": "AWS/Lambda",
-            "metricName": "Errors",
-            "dimensions": {
-              "FunctionName": "*"
-            },
-            "statistics": ["Sum"],
-            "period": "300"
-          }
-        ],
-        "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 }
-      },
-      {
-        "id": 3,
-        "title": "API Gateway Requests",
-        "type": "graph",
-        "datasource": "CloudWatch",
-        "targets": [
-          {
-            "namespace": "AWS/ApiGateway",
-            "metricName": "Count",
-            "statistics": ["Sum"],
-            "period": "300"
-          }
-        ],
-        "gridPos": { "x": 0, "y": 8, "w": 12, "h": 8 }
-      },
-      {
-        "id": 4,
-        "title": "RDS CPU Utilization",
-        "type": "graph",
-        "datasource": "CloudWatch",
-        "targets": [
-          {
-            "namespace": "AWS/RDS",
-            "metricName": "CPUUtilization",
-            "statistics": ["Average"],
-            "period": "300"
-          }
-        ],
-        "gridPos": { "x": 12, "y": 8, "w": 12, "h": 8 }
-      }
-    ]
-  }
+  "uid": "service-overview",
+  "title": "Service Monitoring Dashboard",
+  "tags": ["monitoring", "services"],
+  "schemaVersion": 39,
+  "time": { "from": "now-6h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Lambda Errors by Function",
+      "type": "timeseries",
+      "datasource": { "type": "cloudwatch", "uid": "cloudwatch" },
+      "targets": [
+        {
+          "refId": "A",
+          "queryMode": "Metrics",
+          "metricQueryType": 0,
+          "metricEditorMode": 0,
+          "region": "default",
+          "namespace": "AWS/Lambda",
+          "metricName": "Errors",
+          "dimensions": { "FunctionName": ["*"] },
+          "matchExact": true,
+          "statistic": "Sum",
+          "period": "300"
+        }
+      ],
+      "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 }
+    },
+    {
+      "id": 2,
+      "title": "API Gateway 5XX Errors by API",
+      "type": "timeseries",
+      "datasource": { "type": "cloudwatch", "uid": "cloudwatch" },
+      "targets": [
+        {
+          "refId": "A",
+          "queryMode": "Metrics",
+          "metricQueryType": 0,
+          "metricEditorMode": 0,
+          "region": "default",
+          "namespace": "AWS/ApiGateway",
+          "metricName": "5XXError",
+          "dimensions": { "ApiName": ["*"] },
+          "matchExact": true,
+          "statistic": "Sum",
+          "period": "300"
+        }
+      ],
+      "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 }
+    }
+  ]
 }
 ```
 
 ## 🚀 Main CDK App
 
 ```typescript
-// bin/monitoring-system.ts
 #!/usr/bin/env node
-import 'source-map-support/register';
+// bin/monitoring-system.ts
 import * as cdk from 'aws-cdk-lib';
-import * as ec2 from 'aws-cdk-lib/aws-ec2';
-import { IAMStack } from '../lib/stacks/iam-stack';
-import { CloudWatchStack } from '../lib/stacks/cloudwatch-stack';
+import { Environment, monitoringConfigs } from '../lib/config/monitoring-config';
 import { AlertingStack } from '../lib/stacks/alerting-stack';
+import { CloudWatchStack } from '../lib/stacks/cloudwatch-stack';
 import { GrafanaStack } from '../lib/stacks/grafana-stack';
 
 const app = new cdk.App();
-const environment = app.node.tryGetContext('environment') || 'development';
+const environment: Environment = app.node.tryGetContext('environment') ?? 'development';
+if (!(environment in monitoringConfigs)) {
+  throw new Error(`Unknown environment: ${environment}`);
+}
 
 const env = {
   account: process.env.CDK_DEFAULT_ACCOUNT,
-  region: process.env.CDK_DEFAULT_REGION || 'us-east-1',
+  region: process.env.CDK_DEFAULT_REGION ?? 'us-east-1',
 };
 
-// IAM Stack - Create roles first
-const iamStack = new IAMStack(app, 'MonitoringIAMStack', { env });
+new CloudWatchStack(app, 'MonitoringCloudWatchStack', { environment, env });
+new AlertingStack(app, 'MonitoringAlertingStack', { environment, env });
+new GrafanaStack(app, 'MonitoringGrafanaStack', { environment, env });
 
-// CloudWatch Stack - Log aggregation and metrics
-const cloudWatchStack = new CloudWatchStack(app, 'MonitoringCloudWatchStack', {
-  environment,
-  env,
-});
-
-// Alerting Stack - Alarms and notifications
-const alertingStack = new AlertingStack(app, 'MonitoringAlertingStack', {
-  environment,
-  alertProcessorRole: iamStack.alertProcessorRole,
-  env,
-});
-
-alertingStack.addDependency(cloudWatchStack);
-
-// VPC for Grafana (optional - can use default VPC)
-const vpc = new ec2.Vpc(app, 'MonitoringVPC', {
-  maxAzs: 2,
-  natGateways: 1,
-});
-
-// Grafana Stack - Advanced visualization
-const grafanaStack = new GrafanaStack(app, 'MonitoringGrafanaStack', {
-  environment,
-  vpc,
-  grafanaRole: iamStack.grafanaRole,
-  env,
-});
-
-grafanaStack.addDependency(iamStack);
-
-// Tags
 cdk.Tags.of(app).add('Project', 'CentralizedMonitoring');
 cdk.Tags.of(app).add('Environment', environment);
-cdk.Tags.of(app).add('ManagedBy', 'CDK');
-
-app.synth();
 ```
 
 ## 🔍 Log Insights Queries
@@ -1693,15 +961,15 @@ fields @timestamp, @message
 | stats count() by bin(5m)
 `;
 
-// 2. Slow queries
-const slowQueryLog = `
-fields @timestamp, @message, @duration
-| filter @duration > 1000
+// 2. Slow Lambda invocations (over 1 second)
+const slowInvocationQuery = `
+fields @timestamp, @requestId, @duration
+| filter @type = "REPORT" and @duration > 1000
 | sort @duration desc
 | limit 100
 `;
 
-// 3. API request analysis
+// 3. API request analysis (needs JSON access logs with these field names)
 const apiAnalysisQuery = `
 fields @timestamp, method, path, statusCode, duration
 | filter statusCode >= 400
@@ -1728,62 +996,47 @@ fields @message
 
 ## 💰 Cost Optimization
 
-### 💡 Cost Breakdown and Strategies
+### 💡 Cost Breakdown
 
-| Component | Cost Factor | Optimization Strategy |
-|-----------|-------------|----------------------|
-| **CloudWatch Logs** | Ingestion + Storage | Adjust retention, use metric filters |
-| **CloudWatch Metrics** | Number of metrics | Use custom metrics wisely, aggregation |
-| **CloudWatch Alarms** | Number of alarms | Composite alarms, reduce evaluation frequency |
-| **Grafana (ECS)** | EC2/Fargate hours | Right-size instances, use Spot for dev |
-| **Data Transfer** | Cross-region/AZ | Keep monitoring in same region |
-| **API Calls** | CloudWatch API calls | Cache dashboard data, batch queries |
+us-east-1 list prices, December 2026, 730 hours, free tiers ignored, assuming 100 GB of logs ingested per month:
 
-### 🎯 Cost Optimization Strategies
+| Item | Calculation | Monthly cost |
+|------|-------------|-------------:|
+| **Log ingestion** | 100 GB × $0.50 | $50.00 |
+| **Metric filter metrics** | 9 × $0.30 | $2.70 |
+| **Alarms** | 5 × $0.10 | $0.50 |
+| **Grafana task** (0.5 vCPU, 1 GB) | (0.5 × $0.04048 + 1 × $0.004445) × 730 h | $18.02 |
+| **Load balancer** | $0.0225 × 730 h | $16.43 |
+| **NAT gateway** | $0.045 × 730 h | $32.85 |
+| **Total** | | **$120.50** |
 
-```typescript
-// 1. Log retention policies
-const logGroup = new logs.LogGroup(this, 'LogGroup', {
-  retention: logs.RetentionDays.ONE_WEEK, // Shorter for dev
-});
+Log storage ($0.03 per GB-month), Container Insights metrics, `GetMetricData` calls from dashboards, EFS and data transfer are extra.
 
-// 2. Metric filters instead of custom metrics
-// Extract metrics from logs instead of publishing custom metrics
-const metricFilter = new logs.MetricFilter(this, 'ErrorMetric', {
-  logGroup,
-  filterPattern: logs.FilterPattern.literal('[ERROR]'),
-  metricNamespace: 'CustomMetrics',
-  metricName: 'Errors',
-  metricValue: '1',
-});
+### 🎯 What Actually Saves Money
 
-// 3. Use sampling for high-volume logs
-// Implement sampling in application code
-
-// 4. Composite alarms
-// Reduce alarm count by combining multiple conditions
-const compositeAlarm = new cloudwatch.CompositeAlarm(this, 'CompositeAlarm', {
-  alarmRule: cloudwatch.AlarmRule.anyOf(alarm1, alarm2, alarm3),
-});
-
-// 5. Use Fargate Spot for non-production Grafana
-// Add capacity provider with Spot instances
-```
+- **Log less.** Ingestion costs far more than storage, so shorter retention helps less than lowering log levels or sampling
+- **Metric filters are not free metrics.** Each one creates a custom metric billed at $0.30 per month. They save you from calling `PutMetricData`, not from paying for the metric
+- **Composite alarms cut noise, not cost.** One costs $0.50 per month on top of the alarms it combines
+- **Slow down dashboards.** Grafana pays for each metric it requests, so a 10-second auto-refresh on a wide dashboard adds up
+- **Compare with Amazon Managed Grafana**, at $9 per editor and $5 per viewer each month. The Grafana part above costs about $67, so the managed service is cheaper for up to about seven editors
 
 ## 📚 Integration Examples
 
 ### 🔗 Enabling CloudWatch Logs for Services
 
 ```typescript
-// Lambda with CloudWatch Logs
-const lambdaFunction = new lambda.Function(this, 'Function', {
-  runtime: lambda.Runtime.NODEJS_20_X,
+// Fragments: vpc and logGroup are assumed to exist
+
+// Lambda with its own log group and Lambda Insights
+const handler = new lambda.Function(this, 'Function', {
+  runtime: lambda.Runtime.NODEJS_22_X,
   handler: 'index.handler',
   code: lambda.Code.fromAsset('lambda'),
-  logRetention: logs.RetentionDays.ONE_WEEK,
+  logGroup: new logs.LogGroup(this, 'FunctionLogs', { retention: logs.RetentionDays.ONE_WEEK }),
+  insightsVersion: lambda.LambdaInsightsVersion.VERSION_1_0_229_0,
 });
 
-// ECS with CloudWatch Logs
+// ECS container logs
 const taskDefinition = new ecs.FargateTaskDefinition(this, 'TaskDef');
 taskDefinition.addContainer('app', {
   image: ecs.ContainerImage.fromRegistry('my-app'),
@@ -1793,34 +1046,29 @@ taskDefinition.addContainer('app', {
   }),
 });
 
-// API Gateway with CloudWatch Logs
+// ECS Container Insights
+const cluster = new ecs.Cluster(this, 'Cluster', {
+  vpc,
+  containerInsightsV2: ecs.ContainerInsights.ENABLED,
+});
+
+// API Gateway access logs and execution logs
 const api = new apigateway.RestApi(this, 'API', {
+  cloudWatchRole: true, // account-wide role that lets API Gateway write logs
   deployOptions: {
-    loggingLevel: apigateway.MethodLoggingLevel.INFO,
-    dataTraceEnabled: true,
+    loggingLevel: apigateway.MethodLoggingLevel.ERROR,
     accessLogDestination: new apigateway.LogGroupLogDestination(logGroup),
+    // Leave dataTraceEnabled off: it writes full request and response bodies
   },
 });
 
-// RDS with CloudWatch Logs
+// RDS PostgreSQL logs
 const database = new rds.DatabaseInstance(this, 'Database', {
+  vpc,
   engine: rds.DatabaseInstanceEngine.postgres({
-    version: rds.PostgresEngineVersion.VER_14,
+    version: rds.PostgresEngineVersion.VER_17,
   }),
   cloudwatchLogsExports: ['postgresql'],
-});
-
-// Enable Container Insights for ECS
-const cluster = new ecs.Cluster(this, 'Cluster', {
-  containerInsights: true,
-});
-
-// Enable Lambda Insights
-const lambdaWithInsights = new lambda.Function(this, 'FunctionWithInsights', {
-  runtime: lambda.Runtime.NODEJS_20_X,
-  handler: 'index.handler',
-  code: lambda.Code.fromAsset('lambda'),
-  insightsVersion: lambda.LambdaInsightsVersion.VERSION_1_0_229_0,
 });
 ```
 
@@ -1836,25 +1084,13 @@ cdk bootstrap
 # Synthesize CloudFormation templates
 cdk synth
 
-# Deploy IAM stack first
-cdk deploy MonitoringIAMStack --context environment=development
+# Deploy everything (Docker must be running: CDK builds the Grafana image)
+cdk deploy --all --context environment=development
 
-# Deploy CloudWatch stack
-cdk deploy MonitoringCloudWatchStack --context environment=development
-
-# Deploy Alerting stack
-cdk deploy MonitoringAlertingStack --context environment=development
-
-# Deploy Grafana stack
-cdk deploy MonitoringGrafanaStack --context environment=development
-
-# Deploy all stacks
-cdk deploy --all --context environment=production --require-approval never
-
-# View Grafana URL
+# View Grafana's load balancer address
 aws cloudformation describe-stacks \
   --stack-name MonitoringGrafanaStack \
-  --query 'Stacks[0].Outputs[?OutputKey==`GrafanaURL`].OutputValue' \
+  --query 'Stacks[0].Outputs[?OutputKey==`GrafanaAlbDns`].OutputValue' \
   --output text
 ```
 
@@ -1863,31 +1099,13 @@ aws cloudformation describe-stacks \
 ### 🎯 Key Takeaways
 
 1. **Hybrid Approach**: Use CloudWatch for data collection, Grafana for visualization
-2. **IAM Permissions**: Properly configure cross-service access with least privilege
+2. **IAM Permissions**: Grafana needs only a read-only role
 3. **Log Aggregation**: Centralize logs from all services in CloudWatch
-4. **Metric Filters**: Extract metrics from logs to reduce custom metric costs
+4. **Metric Filters**: Turn log patterns into metrics without changing application code
 5. **Alerting**: Multi-tier alerting with SNS topics and Lambda processors
 6. **Retention**: Configure appropriate log retention based on environment
-7. **Cost Management**: Monitor costs, use sampling, optimize retention
+7. **Cost Management**: Reduce log ingestion first; it is the largest item
 8. **Dashboard Design**: Create role-specific dashboards for different teams
-
-### ✅ Monitoring Checklist
-
-- [ ] Define monitoring requirements for all services
-- [ ] Set up IAM roles with cross-service permissions
-- [ ] Enable CloudWatch Logs for all services
-- [ ] Create metric filters for log-based metrics
-- [ ] Configure CloudWatch Alarms with appropriate thresholds
-- [ ] Set up SNS topics for different alert severities
-- [ ] Deploy Grafana on ECS with proper security
-- [ ] Create dashboards for different teams/services
-- [ ] Enable Container Insights (ECS/EKS)
-- [ ] Enable Lambda Insights for Lambda functions
-- [ ] Configure log retention policies
-- [ ] Set up alert notifications (Slack, PagerDuty, email)
-- [ ] Test alerting workflows
-- [ ] Document dashboard usage and queries
-- [ ] Implement cost monitoring for the monitoring stack itself
 
 ### 🎨 Dashboard Organization
 
@@ -1924,7 +1142,6 @@ Building a centralized monitoring system is essential for maintaining visibility
 
 The key to successful monitoring is:
 - **Comprehensive Coverage**: Monitor all services and infrastructure
-- **Proper Permissions**: Use IAM to enable cross-service monitoring
 - **Actionable Alerts**: Alert on symptoms, not just metrics
 - **Cost Awareness**: Balance observability needs with cost
 - **Team-Specific Dashboards**: Provide relevant views for different roles
@@ -1932,10 +1149,9 @@ The key to successful monitoring is:
 **Key Benefits:**
 - Single pane of glass for all AWS services
 - Proactive issue detection and alerting
-- Reduced MTTR (Mean Time To Resolution)
 - Better understanding of system behavior
-- Data-driven optimization decisions
-- Compliance and audit readiness
+
+The three stacks were synthesized and the alert processor was run locally against sample events. They have not been deployed as a whole, so test them in a dev account first.
 
 ---
 
@@ -1944,5 +1160,3 @@ The key to successful monitoring is:
 - [Deploying Hugging Face Models to AWS with CDK and SageMaker](/posts/deploying-huggingface-models-aws-cdk-sagemaker/)
 - [Building Production Kubernetes Platform with AWS EKS and CDK](/posts/building-production-kubernetes-platform-aws-eks-cdk/)
 - [Express.js Best Practices: Building Production-Ready Node.js Backend Applications](/posts/express-nodejs-backend-framework-best-practices/)
-
-**Tags:** #AWS #CloudWatch #Grafana #Monitoring #Observability #CDK #TypeScript #Logging #Metrics #Alerting #DevOps #SRE #Infrastructure

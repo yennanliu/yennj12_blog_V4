@@ -2,9 +2,9 @@
 title: "AI System on Native AWS - Part 7 - 基礎模型客製化與模型治理"
 date: 2026-07-24T09:00:00+08:00
 draft: false
-description: "當通用模型不夠好、或你有大量專有資料想讓模型內化時,就得客製基礎模型。但企業真正的難題不是『怎麼 fine-tune』,而是『如何治理』——訓練資料哪來的、評估過了沒、誰核准上線、出問題能不能回溯。本篇用純 AWS 原生服務打造一條可治理的模型客製管線:RAG/Prompt/Fine-tune/蒸餾的決策框架、資料準備、Bedrock 客製模型與 SageMaker 微調、Model Registry、自動評估關卡、Model Cards 與審批工作流,全部用 CDK(CloudFormation)描述。"
+description: "多數「模型不夠好」該用 RAG 而非 fine-tune:先給一個 RAG/Prompt/Fine-tune/蒸餾決策框架,再用 Bedrock 客製模型、SageMaker 微調、Model Registry、自動評估關卡與審批流程,讓每個模型版本可稽核、可回滾。"
 categories: ["all", "ai", "engineering"]
-tags: ["AWS", "CDK", "CloudFormation", "Bedrock", "SageMaker", "Fine-tuning", "Model Governance", "MLOps", "Enterprise", "AI Engineering"]
+tags: ["AWS", "CDK", "CloudFormation", "Bedrock", "SageMaker", "Fine-tuning", "MLOps", "AI Engineering"]
 authors: ["yen"]
 readTime: "13 min"
 ---
@@ -162,6 +162,8 @@ const lineageTable = new dynamodb.Table(this, 'DatasetLineage', {
 // lib/bedrock-customization.ts 片段
 import * as bedrock from 'aws-cdk-lib/aws-bedrock';
 import * as iam from 'aws-cdk-lib/aws-iam';
+import * as sfn from 'aws-cdk-lib/aws-stepfunctions';
+import * as tasks from 'aws-cdk-lib/aws-stepfunctions-tasks';
 
 const customizationRole = new iam.Role(this, 'CustomizationRole', {
   assumedBy: new iam.ServicePrincipal('bedrock.amazonaws.com'),
@@ -169,16 +171,20 @@ const customizationRole = new iam.Role(this, 'CustomizationRole', {
 trainingBucket.grantRead(customizationRole);
 outputBucket.grantWrite(customizationRole);
 
-// Fine-tuning job:產出一個私有的客製模型
-new bedrock.CfnCustomModel /* 或用 CustomModelJob API 觸發 */ (this, 'CustomModel', {
-  modelName: 'support-tone-v3',
-  baseModelIdentifier: 'amazon.nova-lite-v1:0',   // 選一個可 fine-tune 的基礎模型
-  customizationType: 'FINE_TUNING',
-  roleArn: customizationRole.roleArn,
-  trainingDataConfig: { s3Uri: `${trainingBucket.s3UrlForObject('v3/train.jsonl')}` },
-  validationDataConfig: { validators: [{ s3Uri: trainingBucket.s3UrlForObject('v3/val.jsonl') }] },
-  outputDataConfig: { s3Uri: outputBucket.s3UrlForObject('models/support-tone-v3') },
-  hyperParameters: { epochCount: '2', learningRate: '0.00001', batchSize: '8' },
+// 客製化是一次性的 job,不是 CloudFormation 資源,所以放進 Step Functions 管線裡執行
+const fineTune = new tasks.BedrockCreateModelCustomizationJob(this, 'FineTune', {
+  integrationPattern: sfn.IntegrationPattern.RUN_JOB,   // 等 job 跑完才進評估關卡
+  // 可 fine-tune 的模型 ID 常帶 context 後綴,以 Bedrock 文件的清單為準
+  baseModel: bedrock.FoundationModel.fromFoundationModelId(
+    this, 'BaseModel', new bedrock.FoundationModelIdentifier('amazon.nova-lite-v1:0:300k')),
+  customizationType: tasks.CustomizationType.FINE_TUNING,
+  jobName: 'support-tone-v3-job',          // job 與模型名稱不可重複,實務上帶入執行 ID
+  customModelName: 'support-tone-v3',
+  role: customizationRole,
+  trainingData: { bucket: trainingBucket, path: 'v3/train.jsonl' },
+  validationData: [{ bucket: trainingBucket, path: 'v3/val.jsonl' }],
+  outputData: { bucket: outputBucket, path: 'models/support-tone-v3' },
+  hyperParameters: { epochCount: '2', learningRate: '0.00001' },   // 可用參數依基礎模型而異
 });
 ```
 

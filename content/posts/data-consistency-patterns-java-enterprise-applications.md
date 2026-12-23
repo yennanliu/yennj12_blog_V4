@@ -2,9 +2,9 @@
 title: "Data Consistency Patterns in Java Enterprise Applications"
 date: 2025-01-28T00:00:00+08:00
 draft: false
-description: "Comprehensive guide to implementing data consistency patterns in Java applications, including optimistic locking, pessimistic locking, and distributed transactions with real-world case studies and trade-off analysis."
+description: "Stop double bookings and lost updates in Java: optimistic vs pessimistic locking, JPA versioning, two-phase commit and its alternatives, with the cost of each."
 categories: ["all", "engineering", "architecture"]
-tags: ["Java", "Spring Boot", "Data Consistency", "Concurrency", "Distributed Systems", "JPA", "Two-Phase Commit"]
+tags: ["Java", "Spring Boot", "Concurrency", "Distributed Systems", "JPA"]
 authors: ["yen"]
 readTime: "25 min"
 ---
@@ -145,64 +145,75 @@ public class Booking {
 ```
 
 **Service Layer with Optimistic Locking:**
+
+Where you catch the exception matters. JPA runs the `@Version` check at flush, which normally happens at commit, *after* the `@Transactional` method body has returned. A `try/catch` inside `bookRoom` would therefore never see the conflict. The service below only does the work; a separate, non-transactional bean catches `ObjectOptimisticLockingFailureException` (Spring's translation of the JPA exception) and retries. It has to be a separate bean because a call through `this` bypasses the Spring proxy, and with it both `@Transactional` and `@Retryable`.
+
 ```java
 @Service
-@Transactional
 public class HotelBookingService {
 
     private final RoomRepository roomRepository;
     private final BookingRepository bookingRepository;
-    private final BookingMetrics bookingMetrics;
 
+    @Transactional
     public BookingResponse bookRoom(BookingRequest request) {
-        try {
-            // Read room with current version
-            Room room = roomRepository.findById(request.getRoomId())
-                .orElseThrow(() -> new RoomNotFoundException(request.getRoomId()));
+        // Read room with current version
+        Room room = roomRepository.findById(request.getRoomId())
+            .orElseThrow(() -> new RoomNotFoundException(request.getRoomId()));
 
-            // Business logic validation
-            validateBookingRequest(room, request);
+        // Business logic validation
+        validateBookingRequest(room, request);
 
-            // Create booking and update room
-            Booking booking = createBooking(room, request);
-            room.markAsBooked();
+        // Changing the room bumps its version, so two concurrent bookings of the same
+        // room conflict: UPDATE hotel_rooms SET ... WHERE id = ? AND version = ?
+        room.markAsBooked();
+        Booking booking = bookingRepository.save(createBooking(room, request));
 
-            // This will trigger version check
-            roomRepository.save(room);
-            bookingRepository.save(booking);
-
-            bookingMetrics.incrementSuccessfulBookings();
-
-            return BookingResponse.success(booking);
-
-        } catch (OptimisticLockException e) {
-            bookingMetrics.incrementOptimisticLockFailures();
-            throw new ConcurrentBookingException(
-                "Room was modified by another user. Please try again."
-            );
-        }
-    }
-
-    @Retryable(
-        value = {ConcurrentBookingException.class},
-        maxAttempts = 3,
-        backoff = @Backoff(delay = 100, multiplier = 2)
-    )
-    public BookingResponse bookRoomWithRetry(BookingRequest request) {
-        return bookRoom(request);
-    }
+        return BookingResponse.success(booking);
+    } // <- the version check runs here, at commit
 
     private void validateBookingRequest(Room room, BookingRequest request) {
         if (!room.getIsAvailable()) {
             throw new RoomNotAvailableException(room.getId());
         }
+    }
+}
 
-        if (hasDateConflict(room, request.getCheckInDate(), request.getCheckOutDate())) {
-            throw new DateConflictException("Room is already booked for the requested dates");
+@Service
+public class RetryingBookingService { // no @Transactional: every attempt needs a fresh transaction
+
+    private final HotelBookingService bookingService;
+    private final BookingMetrics bookingMetrics;
+
+    @Retryable(
+        retryFor = ObjectOptimisticLockingFailureException.class,
+        // Business failures: rethrow as they are. Without this, a method that has any @Recover
+        // wraps exceptions no @Recover matches in ExhaustedRetryException
+        notRecoverable = {RoomNotAvailableException.class, RoomNotFoundException.class},
+        maxAttempts = 3,
+        backoff = @Backoff(delay = 100, multiplier = 2)
+    )
+    public BookingResponse bookRoom(BookingRequest request) {
+        try {
+            BookingResponse response = bookingService.bookRoom(request);
+            bookingMetrics.incrementSuccessfulBookings();
+            return response;
+        } catch (ObjectOptimisticLockingFailureException e) {
+            bookingMetrics.incrementOptimisticLockFailures();
+            throw e; // rethrow so @Retryable sees it
         }
+    }
+
+    @Recover
+    public BookingResponse recover(ObjectOptimisticLockingFailureException e, BookingRequest request) {
+        throw new ConcurrentBookingException(
+            "Room was modified by another user. Please try again."
+        );
     }
 }
 ```
+
+`@Retryable` comes from the `spring-retry` library and needs `@EnableRetry` on a configuration class. Constructors and the `createBooking` helper are omitted here and below. A retry after a conflict usually ends in `RoomNotAvailableException`, which is the correct answer: the other guest got the room.
 
 **Global Exception Handler:**
 ```java
@@ -220,9 +231,10 @@ public class GlobalExceptionHandler {
             ));
     }
 
-    @ExceptionHandler(OptimisticLockException.class)
+    // Conflicts from services that do not retry; Spring translates the JPA exception to this type
+    @ExceptionHandler(ObjectOptimisticLockingFailureException.class)
     public ResponseEntity<ErrorResponse> handleOptimisticLock(
-            OptimisticLockException e) {
+            ObjectOptimisticLockingFailureException e) {
         return ResponseEntity.status(HttpStatus.CONFLICT)
             .body(new ErrorResponse(
                 "OPTIMISTIC_LOCK_FAILURE",
@@ -253,7 +265,7 @@ public class GlobalExceptionHandler {
 - **Retry Complexity**: Requires sophisticated retry mechanisms
 - **High Contention Issues**: Performance degrades with frequent conflicts
 - **User Experience**: May require multiple submission attempts
-- **Lost Updates**: Risk of losing work in high-contention scenarios
+- **Wasted Work**: A losing transaction is rolled back and its work redone
 
 **Best Use Cases:**
 - Read-heavy applications with occasional updates
@@ -308,14 +320,13 @@ public interface RoomRepository extends JpaRepository<Room, Long> {
 **Service with Pessimistic Locking Strategy:**
 ```java
 @Service
-@Transactional
 public class PessimisticBookingService {
 
     private final RoomRepository roomRepository;
     private final BookingRepository bookingRepository;
     private final BookingMetrics bookingMetrics;
 
-    @Transactional(timeout = 30) // 30-second timeout
+    @Transactional(timeout = 30) // Limits the whole transaction, not just the lock wait
     public BookingResponse bookRoomWithPessimisticLock(BookingRequest request) {
         try {
             // Acquire pessimistic write lock
@@ -328,7 +339,6 @@ public class PessimisticBookingService {
             // Create booking and update room atomically
             Booking booking = createBookingAndUpdateRoom(room, request);
 
-            bookingMetrics.incrementSuccessfulBookings();
             return BookingResponse.success(booking);
 
         } catch (PessimisticLockingFailureException e) {
@@ -347,27 +357,32 @@ public class PessimisticBookingService {
             .status(BookingStatus.CONFIRMED)
             .build();
 
-        room.markAsBooked();
-        room.getBookings().add(booking);
+        room.markAsBooked(); // room is managed, so the change is flushed at commit
 
-        bookingRepository.save(booking);
-        roomRepository.save(room);
-
-        return booking;
+        return bookingRepository.save(booking);
     }
 }
 ```
 
 **Advanced Lock Management:**
+
+When the resource to protect is not a database row, an in-process lock per key can help. `LockManager` hashes keys onto a fixed set of locks, so there is nothing to clean up: evicting per-key locks from a map is easy to get wrong, because a lock can be removed while another thread is about to acquire it. Two limits apply. It only works within one JVM (use the database or a distributed lock across instances), and it must wrap the transaction from outside, otherwise the lock is released before the commit.
+
 ```java
 @Component
 public class LockManager {
 
-    private final ConcurrentHashMap<String, ReentrantLock> lockMap = new ConcurrentHashMap<>();
+    private final ReentrantLock[] stripes = new ReentrantLock[64];
     private final MeterRegistry meterRegistry;
 
+    public LockManager(MeterRegistry meterRegistry) {
+        this.meterRegistry = meterRegistry;
+        Arrays.setAll(stripes, i -> new ReentrantLock());
+    }
+
     public <T> T executeWithLock(String lockKey, Supplier<T> operation, Duration timeout) {
-        ReentrantLock lock = lockMap.computeIfAbsent(lockKey, k -> new ReentrantLock());
+        // Different keys may share a lock (extra waiting); the same key always gets the same one
+        ReentrantLock lock = stripes[Math.floorMod(lockKey.hashCode(), stripes.length)];
 
         Timer.Sample sample = Timer.start(meterRegistry);
         try {
@@ -384,17 +399,8 @@ public class LockManager {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
             }
-            sample.stop(Timer.builder("lock.execution.time")
-                .tag("lock.key", lockKey)
-                .register(meterRegistry));
+            sample.stop(Timer.builder("lock.execution.time").register(meterRegistry));
         }
-    }
-
-    @Scheduled(fixedRate = 300000) // Clean up every 5 minutes
-    public void cleanupUnusedLocks() {
-        lockMap.entrySet().removeIf(entry ->
-            !entry.getValue().isLocked() && !entry.getValue().hasQueuedThreads()
-        );
     }
 }
 ```
@@ -439,7 +445,7 @@ graph TD
 
     G --> J[Success/Retry]
     H --> K[Monitor & Adjust]
-    I --> L[Guaranteed Success]
+    I --> L[Success/Lock Timeout]
 
     style C fill:#feca57
     style E fill:#96ceb4
@@ -458,11 +464,19 @@ public class BookingMetrics {
 
     public void recordBookingAttempt(Long roomId) {
         roomContentionMap.computeIfAbsent(roomId, k -> new AtomicLong(0)).incrementAndGet();
-        meterRegistry.counter("booking.attempts", "room", roomId.toString()).increment();
+        meterRegistry.counter("booking.attempts").increment(); // no room tag: one series per room
     }
 
-    public void recordOptimisticLockFailure(Long roomId) {
-        meterRegistry.counter("booking.optimistic.failures", "room", roomId.toString()).increment();
+    public void incrementSuccessfulBookings() {
+        meterRegistry.counter("booking.success").increment();
+    }
+
+    public void incrementOptimisticLockFailures() {
+        meterRegistry.counter("booking.optimistic.failures").increment();
+    }
+
+    public void incrementLockTimeoutFailures() {
+        meterRegistry.counter("booking.lock.timeouts").increment();
     }
 
     public LockingStrategy recommendStrategy(Long roomId) {
@@ -485,54 +499,46 @@ public class BookingMetrics {
 ```
 
 **Adaptive Booking Service:**
+
+The adaptive service is deliberately *not* `@Transactional`. If it were, both delegates would join its transaction, the failed optimistic attempt would mark that transaction rollback-only, and the pessimistic fallback would be discarded with it (`UnexpectedRollbackException`).
+
 ```java
 @Service
-@Transactional
 public class AdaptiveBookingService {
 
-    private final OptimisticBookingService optimisticService;
+    private final HotelBookingService optimisticService;
+    private final RetryingBookingService retryingService;
     private final PessimisticBookingService pessimisticService;
     private final BookingMetrics bookingMetrics;
 
     public BookingResponse bookRoom(BookingRequest request) {
+        bookingMetrics.recordBookingAttempt(request.getRoomId());
         LockingStrategy strategy = bookingMetrics.recommendStrategy(request.getRoomId());
 
         return switch (strategy) {
-            case OPTIMISTIC -> bookWithOptimisticStrategy(request);
-            case PESSIMISTIC -> bookWithPessimisticStrategy(request);
+            case OPTIMISTIC -> retryingService.bookRoom(request);
+            case PESSIMISTIC -> bookPessimistically(request);
             case HYBRID -> bookWithHybridStrategy(request);
         };
     }
 
+    // One optimistic attempt; on conflict go straight to the lock instead of retrying blindly
     private BookingResponse bookWithHybridStrategy(BookingRequest request) {
-        int maxRetries = 3;
-        int retryCount = 0;
+        try {
+            BookingResponse response = optimisticService.bookRoom(request);
+            bookingMetrics.incrementSuccessfulBookings();
+            return response;
 
-        while (retryCount < maxRetries) {
-            try {
-                // Start with optimistic approach
-                return optimisticService.bookRoom(request);
-
-            } catch (ConcurrentBookingException e) {
-                retryCount++;
-                bookingMetrics.recordOptimisticLockFailure(request.getRoomId());
-
-                // Switch to pessimistic after 2 failures
-                if (retryCount >= 2) {
-                    return pessimisticService.bookRoomWithPessimisticLock(request);
-                }
-
-                // Exponential backoff
-                try {
-                    Thread.sleep(100L * (1L << retryCount));
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    throw new BookingInterruptedException("Booking process interrupted", ie);
-                }
-            }
+        } catch (ObjectOptimisticLockingFailureException e) {
+            bookingMetrics.incrementOptimisticLockFailures();
+            return bookPessimistically(request);
         }
+    }
 
-        throw new BookingFailedException("Failed to book room after maximum retries");
+    private BookingResponse bookPessimistically(BookingRequest request) {
+        BookingResponse response = pessimisticService.bookRoomWithPessimisticLock(request);
+        bookingMetrics.incrementSuccessfulBookings();
+        return response;
     }
 }
 ```
@@ -576,147 +582,144 @@ graph TD
 
 #### 🛠️ Java Implementation
 
-> **Note:** The coordinator below is a teaching sketch of the 2PC protocol flow. It runs under a single local `@Transactional` and does not give real atomicity across databases or services. In production, 2PC across resources is done through XA with a JTA transaction manager (e.g. Atomikos or Narayana), and most teams avoid 2PC entirely in favour of the SAGA pattern with a transactional outbox.
+> **Note:** The code below is a teaching sketch of the protocol. In production, 2PC across resources is done through XA with a JTA transaction manager (e.g. Atomikos or Narayana), and most teams avoid 2PC entirely in favour of the SAGA pattern with a transactional outbox.
 
 **Transaction Coordinator:**
+
+The coordinator is not `@Transactional`. Its log is what makes the protocol recoverable, so every entry must be committed on its own before the next step starts. The decisive entry is `COMMITTING`: before it is durable, a crash means rollback; after it, every participant must eventually commit.
+
 ```java
 @Component
 public class BookingTransactionCoordinator {
 
     private final List<TransactionParticipant> participants;
-    private final TransactionLogRepository transactionLogRepository;
+    private final TransactionLog transactionLog;
 
-    @Transactional
     public BookingResult executeDistributedBooking(DistributedBookingRequest request) {
-        String transactionId = UUID.randomUUID().toString();
-        TransactionContext context = new TransactionContext(transactionId, request);
+        TransactionContext context = new TransactionContext(UUID.randomUUID().toString(), request);
+        String transactionId = context.getTransactionId();
 
-        try {
-            // Phase 1: Prepare
-            logTransactionStart(context);
-            boolean allPrepared = executePhaseOne(context);
-
-            if (!allPrepared) {
-                // Phase 2: Rollback
-                executeRollback(context);
-                return BookingResult.failed("One or more services failed to prepare");
-            }
-
-            // Phase 2: Commit
-            boolean allCommitted = executePhaseTwo(context);
-
-            if (allCommitted) {
-                logTransactionCommit(context);
-                return BookingResult.success(context.getBookingId());
-            } else {
-                // Handle partial commit scenario
-                handlePartialCommit(context);
-                return BookingResult.partialFailure("Partial commit occurred");
-            }
-
-        } catch (Exception e) {
-            executeRollback(context);
-            logTransactionFailure(context, e);
-            return BookingResult.failed("Transaction failed: " + e.getMessage());
+        // Phase 1: Prepare
+        transactionLog.record(transactionId, TransactionState.PREPARING);
+        if (!executePhaseOne(context)) {
+            // Phase 2: Rollback
+            transactionLog.record(transactionId, TransactionState.ROLLING_BACK);
+            participants.forEach(participant -> participant.rollback(context));
+            transactionLog.record(transactionId, TransactionState.ROLLED_BACK);
+            return BookingResult.failed("One or more services failed to prepare");
         }
+
+        // Phase 2: Commit. From here on there is no way back.
+        transactionLog.record(transactionId, TransactionState.COMMITTING);
+        if (executePhaseTwo(context)) {
+            transactionLog.record(transactionId, TransactionState.COMMITTED);
+            return BookingResult.success(transactionId);
+        }
+
+        // Some participant did not confirm. Never roll back now: others have already committed.
+        // The log still says COMMITTING, so a recovery job must repeat commit() until it succeeds.
+        return BookingResult.pending(transactionId);
     }
 
     private boolean executePhaseOne(TransactionContext context) {
         List<CompletableFuture<PrepareResponse>> futures = participants.stream()
-            .map(participant -> CompletableFuture.supplyAsync(() -> {
-                try {
-                    return participant.prepare(context);
-                } catch (Exception e) {
-                    return PrepareResponse.failure(participant.getServiceId(), e.getMessage());
-                }
-            }))
+            .map(participant -> CompletableFuture
+                .supplyAsync(() -> participant.prepare(context))
+                .orTimeout(30, TimeUnit.SECONDS)
+                .exceptionally(e -> PrepareResponse.failure(participant.getServiceId(), e.getMessage())))
             .toList();
 
-        // Wait for all participants with timeout
-        try {
-            List<PrepareResponse> responses = futures.stream()
-                .map(future -> future.orTimeout(30, TimeUnit.SECONDS))
-                .map(CompletableFuture::join)
-                .toList();
-
-            return responses.stream().allMatch(PrepareResponse::isSuccess);
-
-        } catch (CompletionException e) {
-            return false; // Timeout or other failure
-        }
+        // Wait for every vote, even after a "no": rollback must not overtake a running prepare
+        List<PrepareResponse> votes = futures.stream().map(CompletableFuture::join).toList();
+        return votes.stream().allMatch(PrepareResponse::isSuccess);
     }
 
     private boolean executePhaseTwo(TransactionContext context) {
         List<CompletableFuture<CommitResponse>> futures = participants.stream()
-            .map(participant -> CompletableFuture.supplyAsync(() -> {
-                try {
-                    return participant.commit(context);
-                } catch (Exception e) {
-                    return CommitResponse.failure(participant.getServiceId(), e.getMessage());
-                }
-            }))
+            .map(participant -> CompletableFuture
+                .supplyAsync(() -> participant.commit(context))
+                .exceptionally(e -> CommitResponse.failure(participant.getServiceId(), e.getMessage())))
             .toList();
 
-        List<CommitResponse> responses = futures.stream()
-            .map(CompletableFuture::join)
-            .toList();
-
+        List<CommitResponse> responses = futures.stream().map(CompletableFuture::join).toList();
         return responses.stream().allMatch(CommitResponse::isSuccess);
+    }
+}
+
+@Component
+public class TransactionLog {
+
+    private final TransactionLogRepository repository;
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void record(String transactionId, TransactionState state) {
+        repository.save(new TransactionLogEntry(transactionId, state, LocalDateTime.now()));
     }
 }
 ```
 
+A prepare that exceeds the 30-second timeout may still finish later and leave a prepared transaction behind. The same recovery job has to find and roll back those orphans, because they hold their locks until someone decides.
+
 **Transaction Participant (Room Service):**
+
+A participant that votes "yes" must be able to commit later, even after a restart. Keeping the entity in a map does not achieve that. PostgreSQL has the primitive built in: `PREPARE TRANSACTION` stores the transaction on disk together with its locks (it requires `max_prepared_transactions` > 0), and `COMMIT PREPARED` finishes it from any connection.
+
 ```java
 @Service
 public class RoomServiceParticipant implements TransactionParticipant {
 
-    private final RoomRepository roomRepository;
-    private final Map<String, Room> preparedRooms = new ConcurrentHashMap<>();
+    private final DataSource dataSource;
+    private final JdbcTemplate jdbcTemplate;
 
     @Override
     public PrepareResponse prepare(TransactionContext context) {
-        try {
-            Long roomId = context.getRequest().getRoomId();
-            Room room = roomRepository.findByIdWithPessimisticLock(roomId)
-                .orElseThrow(() -> new RoomNotFoundException(roomId));
-
-            if (!room.getIsAvailable()) {
-                return PrepareResponse.failure(getServiceId(), "Room not available");
+        try (Connection connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            try (PreparedStatement update = connection.prepareStatement(
+                    "UPDATE hotel_rooms SET is_available = false, version = version + 1 "
+                        + "WHERE id = ? AND is_available = true")) {
+                update.setLong(1, context.getRequest().getRoomId());
+                if (update.executeUpdate() == 0) {
+                    connection.rollback();
+                    return PrepareResponse.failure(getServiceId(), "Room not available");
+                }
+                try (Statement prepare = connection.createStatement()) {
+                    prepare.execute("PREPARE TRANSACTION '" + gid(context) + "'");
+                }
+                return PrepareResponse.success(getServiceId());
+            } catch (SQLException e) {
+                connection.rollback();
+                throw e;
             }
-
-            // Reserve room but don't commit yet
-            preparedRooms.put(context.getTransactionId(), room);
-
-            return PrepareResponse.success(getServiceId());
-
-        } catch (Exception e) {
+        } catch (SQLException e) {
             return PrepareResponse.failure(getServiceId(), e.getMessage());
         }
     }
 
     @Override
     public CommitResponse commit(TransactionContext context) {
-        try {
-            Room room = preparedRooms.remove(context.getTransactionId());
-            if (room == null) {
-                return CommitResponse.failure(getServiceId(), "No prepared room found");
-            }
-
-            room.markAsBooked();
-            roomRepository.save(room);
-
-            return CommitResponse.success(getServiceId());
-
-        } catch (Exception e) {
-            return CommitResponse.failure(getServiceId(), e.getMessage());
-        }
+        finish("COMMIT PREPARED", context);
+        return CommitResponse.success(getServiceId());
     }
 
     @Override
     public void rollback(TransactionContext context) {
-        // Clean up any prepared state
-        preparedRooms.remove(context.getTransactionId());
+        finish("ROLLBACK PREPARED", context);
+    }
+
+    // Idempotent, so recovery can repeat it: does nothing if this participant never prepared
+    // or has already finished. Both commands fail for an unknown id.
+    private void finish(String command, TransactionContext context) {
+        Integer prepared = jdbcTemplate.queryForObject(
+            "SELECT count(*) FROM pg_prepared_xacts WHERE gid = ?", Integer.class, gid(context));
+        if (prepared != null && prepared > 0) {
+            jdbcTemplate.execute(command + " '" + gid(context) + "'");
+        }
+    }
+
+    // Safe to concatenate: a fixed prefix plus a UUID generated by the coordinator
+    private String gid(TransactionContext context) {
+        return getServiceId() + ":" + context.getTransactionId();
     }
 
     @Override
@@ -731,49 +734,44 @@ public class RoomServiceParticipant implements TransactionParticipant {
 public class TransactionContext {
     private final String transactionId;
     private final DistributedBookingRequest request;
-    private final LocalDateTime startTime;
-    private TransactionState state;
-    private String bookingId;
+}
 
-    public enum TransactionState {
-        ACTIVE, PREPARING, COMMITTING, ROLLING_BACK, COMMITTED, ROLLED_BACK
-    }
+public enum TransactionState {
+    PREPARING, ROLLING_BACK, ROLLED_BACK, COMMITTING, COMMITTED
 }
 
 public class PrepareResponse {
     private final String participantId;
     private final boolean success;
     private final String message;
-    private final Map<String, Object> metadata;
 
     public static PrepareResponse success(String participantId) {
-        return new PrepareResponse(participantId, true, "Prepared successfully", Map.of());
+        return new PrepareResponse(participantId, true, "Prepared successfully");
     }
 
     public static PrepareResponse failure(String participantId, String message) {
-        return new PrepareResponse(participantId, false, message, Map.of());
+        return new PrepareResponse(participantId, false, message);
     }
 }
 
+@Entity
 public class TransactionLogEntry {
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
     private String transactionId;
-    private String participantId;
-    private TransactionPhase phase;
-    private ParticipantState state;
-    private LocalDateTime timestamp;
-    private String details;
 
-    public enum TransactionPhase { PREPARE, COMMIT, ROLLBACK }
-    public enum ParticipantState { WORKING, PREPARED, COMMITTED, ROLLED_BACK, ABORTED }
+    @Enumerated(EnumType.STRING)
+    private TransactionState state;
+    private LocalDateTime timestamp;
 }
 ```
 
 #### ✅ Two-Phase Commit Pros & Cons
 
 **Advantages:**
-- **Strong Consistency**: Guarantees ACID properties across distributed systems
+- **Atomic Outcome**: Every participant ends up with the same commit or rollback decision
 - **Data Integrity**: All-or-nothing transaction semantics
-- **Atomic Operations**: Ensures consistency across multiple services
 - **Recovery Support**: Well-defined recovery procedures
 
 **Disadvantages:**
@@ -799,11 +797,11 @@ graph TD
     B -->|Social/Content| D[Eventual Consistency]
     B -->|Mixed Requirements| E[Hybrid Approach]
 
-    C --> F[2PC/Saga Pattern]
+    C --> F[Two-Phase Commit]
     C --> G[Pessimistic Locking]
 
     D --> H[Async Replication]
-    D --> I[CQRS/Event Sourcing]
+    D --> I[CQRS/Event Sourcing/Saga]
 
     E --> J[Optimistic + Retry]
     E --> K[Dynamic Strategy]
@@ -820,38 +818,16 @@ graph TD
     style E fill:#feca57
 ```
 
-### 📊 Performance Benchmarks
-
-> **Note:** These numbers are illustrative, meant to show relative trends between strategies. They are not measurements from a documented benchmark (no hardware, dataset or load tool behind them). Benchmark your own workload before choosing on throughput alone.
-
-**Throughput Comparison (Requests/Second):**
-
-| Strategy | Low Contention | Medium Contention | High Contention |
-|----------|---------------|-------------------|-----------------|
-| Optimistic | 1,200 | 800 | 300 |
-| Pessimistic | 800 | 700 | 650 |
-| Hybrid | 1,100 | 900 | 600 |
-| 2PC | 400 | 300 | 200 |
-
-**Latency Analysis (95th Percentile):**
-
-| Strategy | Average Latency | P95 Latency | P99 Latency |
-|----------|----------------|-------------|-------------|
-| Optimistic | 50ms | 200ms | 500ms |
-| Pessimistic | 100ms | 300ms | 600ms |
-| Hybrid | 60ms | 250ms | 400ms |
-| 2PC | 300ms | 800ms | 1200ms |
-
 ### 🎯 Strategy Selection Guidelines
 
 **Choose Optimistic Locking When:**
-- Read-to-write ratio is high (>10:1)
-- Conflicts are rare (<5% of operations)
+- Reads far outnumber writes
+- Conflicts are rare
 - User can tolerate retry scenarios
 - Performance is critical
 
 **Choose Pessimistic Locking When:**
-- High contention scenarios (>20% conflicts)
+- Conflicts are frequent enough that retries dominate
 - Data consistency is critical
 - Retry logic is complex to implement
 - Lock duration is short
@@ -868,6 +844,8 @@ graph TD
 - Can tolerate increased latency
 - Have robust failure recovery mechanisms
 
+Where one strategy overtakes another depends on your schema, transaction length and hardware, so load-test your own workload at several contention levels before choosing on throughput alone.
+
 ## 🛠️ Implementation Best Practices
 
 ### 🔧 Configuration and Monitoring
@@ -883,41 +861,24 @@ spring:
       connection-timeout: 30000
       idle-timeout: 600000
       max-lifetime: 1800000
+      # PostgreSQL: fail a lock wait after 5 seconds instead of blocking until the transaction timeout
+      connection-init-sql: SET lock_timeout = '5s'
 
   jpa:
     properties:
       hibernate:
-        dialect: org.hibernate.dialect.PostgreSQLDialect
         format_sql: true
         show_sql: false
-        jdbc:
-          lock:
-            timeout: 30000 # 30 seconds
-        query:
-          timeout: 10000 # 10 seconds
-
-booking:
-  consistency:
-    strategy: HYBRID
-    optimistic:
-      max-retries: 3
-      backoff-multiplier: 2
-    pessimistic:
-      lock-timeout: 30000
-    hybrid:
-      contention-threshold: 5
-    metrics:
-      cleanup-interval: 60000
 
 management:
   endpoints:
     web:
       exposure:
         include: health, metrics, prometheus
-  metrics:
-    export:
-      prometheus:
-        enabled: true
+  prometheus:
+    metrics:
+      export:
+        enabled: true # Spring Boot 3 key; Boot 2 used management.metrics.export.prometheus.enabled
 ```
 
 **Monitoring and Alerting:**
@@ -963,7 +924,7 @@ class ConcurrencyIntegrationTest {
     private RoomRepository roomRepository;
 
     @Test
-    void testConcurrentBookingWithOptimisticLocking() throws InterruptedException {
+    void onlyOneOfTenConcurrentBookingsSucceeds() throws InterruptedException {
         // Setup
         Room room = createTestRoom();
         int threadCount = 10;
@@ -996,20 +957,13 @@ class ConcurrencyIntegrationTest {
         }
 
         // Wait for completion
-        latch.await(30, TimeUnit.SECONDS);
+        assertTrue(latch.await(30, TimeUnit.SECONDS));
         executor.shutdown();
 
         // Assertions
         assertEquals(1, successCount.get(), "Only one booking should succeed");
-        assertEquals(threadCount - 1, failureCount.get(), "Others should fail due to conflicts");
-    }
-
-    @Test
-    void testLockTimeoutBehavior() {
-        // Test pessimistic lock timeout scenarios
-        assertThrows(BookingLockException.class, () -> {
-            // Implementation details for timeout testing
-        });
+        assertEquals(threadCount - 1, failureCount.get(), "Others should fail");
+        assertFalse(roomRepository.findById(room.getId()).orElseThrow().getIsAvailable());
     }
 }
 ```

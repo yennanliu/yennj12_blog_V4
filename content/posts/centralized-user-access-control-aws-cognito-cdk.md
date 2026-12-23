@@ -2,11 +2,11 @@
 title: "Building a Centralized User Access Control System with AWS Cognito and CDK"
 date: 2025-11-30T13:00:00Z
 draft: false
-description: "Design and implement a production-ready centralized authentication and authorization system using AWS Cognito and CDK (TypeScript). Learn multi-tenant strategies, user pool management, RBAC/ABAC patterns, and how to integrate with multiple services and applications."
+description: "Centralise auth for every app with AWS Cognito and CDK in TypeScript: user pools, app clients, group-based RBAC and ABAC, Lambda triggers and multi-tenancy."
 categories: ["all", "engineering", "architecture", "infrastructure"]
-tags: ["AWS Cognito", "CDK", "TypeScript", "Authentication", "Authorization", "IAM", "Security", "Multi-tenant", "RBAC", "ABAC", "API Gateway", "AWS"]
+tags: ["CDK", "TypeScript", "IAM", "Security", "Multi-tenant", "RBAC", "API Gateway", "AWS"]
 authors: ["yen"]
-readTime: "32 min"
+readTime: "22 min"
 ---
 
 ## 🎯 Introduction
@@ -31,13 +31,12 @@ A complete centralized authentication and authorization system featuring:
 - **AWS Cognito User Pools** for user authentication and management
 - **Custom Domain** with hosted UI for seamless user experience
 - **Multiple App Clients** for different applications and services
-- **Group-based RBAC** with custom scopes and permissions
-- **Custom Attributes** for flexible user metadata
-- **Pre/Post Authentication Triggers** for custom business logic
+- **Group-based RBAC**: Cognito groups are the roles
+- **A tenant attribute** that reaches the access token, for multi-tenant checks
+- **Lambda Triggers** for sign-up rules, tenant assignment and token claims
 - **API Integration** patterns for microservices
 - **Multi-tenant Support** with different isolation strategies
-- **Admin Portal** for user management
-- **Audit Logging** for compliance
+- **Sign-in Monitoring** with failure alarms
 
 ## 🏗️ Architecture Overview
 
@@ -65,10 +64,10 @@ graph TB
         end
 
         subgraph "User Groups"
-            AdminGroup[Admin Group]
-            UserGroup[User Group]
-            PremiumGroup[Premium Group]
-            TenantGroups[Tenant Groups]
+            AdminGroup[global-admin]
+            TenantAdminGroup[tenant-admin]
+            UserGroup[tenant-user]
+            SupportGroup[support]
         end
 
         subgraph "Triggers"
@@ -76,6 +75,7 @@ graph TB
             PostAuth[Post-Authentication]
             PreSignUp[Pre-Sign Up]
             PostConfirm[Post-Confirmation]
+            PreToken[Pre-Token Generation]
         end
     end
 
@@ -83,13 +83,10 @@ graph TB
         APIGW[API Gateway]
         Lambda1[Service Lambda]
         Lambda2[Service Lambda]
-        AppSync[AppSync GraphQL]
     end
 
-    subgraph "Monitoring & Security"
-        CloudWatch[CloudWatch Logs]
-        CloudTrail[CloudTrail]
-        WAF[AWS WAF]
+    subgraph "Monitoring"
+        CloudWatch[CloudWatch Metrics and Logs]
     end
 
     WebApp --> CustomDomain
@@ -106,27 +103,25 @@ graph TB
     Cognito --> APIClient
 
     Cognito --> AdminGroup
+    Cognito --> TenantAdminGroup
     Cognito --> UserGroup
-    Cognito --> PremiumGroup
-    Cognito --> TenantGroups
+    Cognito --> SupportGroup
 
     Cognito --> PreAuth
     Cognito --> PostAuth
     Cognito --> PreSignUp
     Cognito --> PostConfirm
+    Cognito --> PreToken
 
     WebClient --> APIGW
     MobileClient --> APIGW
-    AdminClient --> Lambda1
-    APIClient --> AppSync
+    AdminClient --> APIGW
+    APIClient --> APIGW
 
     APIGW --> Lambda1
     APIGW --> Lambda2
-    AppSync --> Lambda2
 
     Cognito -.-> CloudWatch
-    Cognito -.-> CloudTrail
-    APIGW -.-> WAF
 
     style Cognito fill:#ff6b6b
     style APIGW fill:#4ecdc4
@@ -146,21 +141,21 @@ sequenceDiagram
     participant Backend Service
 
     User->>App: Access Application
-    App->>Cognito: Initiate Auth (OAuth2/OIDC)
-    Cognito->>Lambda Trigger: Pre-Authentication
-    Lambda Trigger->>Lambda Trigger: Custom validation
-    Lambda Trigger-->>Cognito: Continue/Deny
+    App->>Cognito: Redirect to sign-in page (OAuth2/OIDC)
     Cognito->>User: Show Login UI
     User->>Cognito: Provide Credentials
+    Cognito->>Lambda Trigger: Pre-Authentication
+    Lambda Trigger-->>Cognito: Continue/Deny
     Cognito->>Cognito: Validate Credentials
-    Cognito->>Lambda Trigger: Post-Authentication
-    Lambda Trigger->>Lambda Trigger: Add custom claims
-    Lambda Trigger-->>Cognito: Enhanced token
+    Cognito->>Lambda Trigger: Post-Authentication (side effects only)
+    Lambda Trigger-->>Cognito: Done
+    Cognito->>Lambda Trigger: Pre-Token Generation (V2)
+    Lambda Trigger-->>Cognito: Add tenantId claim
     Cognito-->>App: Return Tokens (ID, Access, Refresh)
     App->>API Gateway: Request + Access Token
-    API Gateway->>API Gateway: Validate Token
+    API Gateway->>API Gateway: Validate Token, scope and group
     API Gateway->>Backend Service: Forward Request
-    Backend Service->>Backend Service: Check Permissions
+    Backend Service->>Backend Service: Filter data by tenantId
     Backend Service-->>API Gateway: Response
     API Gateway-->>App: Response
     App-->>User: Show Data
@@ -172,10 +167,10 @@ sequenceDiagram
 
 | Aspect | Single User Pool | Multiple User Pools |
 |--------|-----------------|---------------------|
-| **Use Case** | Single tenant, unified user base | Multi-tenant, isolated environments |
+| **Use Case** | One product, tenants share a user directory | Tenants that need separate directories |
 | **Complexity** | Low | High |
-| **Cost** | Lower (one pool) | Higher (multiple pools) |
-| **Isolation** | Group-based | Pool-based (stronger) |
+| **Cost** | Per monthly active user (MAU) | Same MAU price; a person active in two pools is billed twice |
+| **Isolation** | Enforced by your code, from a token claim | Enforced by Cognito (stronger) |
 | **Management** | Centralized | Distributed |
 | **Scalability** | Very high (millions of users) | High per pool |
 | **Customization** | Shared settings | Per-tenant settings |
@@ -185,27 +180,23 @@ sequenceDiagram
 
 For most use cases, a **single user pool with group-based access control** provides the best balance of simplicity, cost, and functionality.
 
-```typescript
-// Single User Pool Strategy
-// ✅ GOOD: One pool, multiple groups
-UserPool
-├── Groups
-│   ├── tenant-acme-admin
-│   ├── tenant-acme-user
-│   ├── tenant-widget-admin
-│   ├── tenant-widget-user
-│   ├── global-admin
-│   └── support
-├── Custom Attributes
-│   ├── tenantId
-│   ├── role
-│   └── permissions
-└── App Clients
-    ├── web-app-client
-    ├── mobile-app-client
-    ├── admin-portal-client
-    └── api-client
 ```
+UserPool
+├── Groups (what the user may do)
+│   ├── global-admin
+│   ├── tenant-admin
+│   ├── tenant-user
+│   └── support
+├── Custom attribute (whose data)
+│   └── tenantId
+└── App Clients
+    ├── webApp
+    ├── mobileApp
+    ├── adminPortal
+    └── apiClient
+```
+
+Keep the role and the tenant separate. Creating groups per tenant (`tenant-acme-admin`, `tenant-widget-admin`, …) also works, but it multiplies the number of groups by the number of tenants, and authorization code then has to parse group names.
 
 ### 🔄 When to Use Multiple User Pools
 
@@ -217,9 +208,7 @@ Use multiple user pools when you need:
 4. **Custom Branding**: Unique hosted UI per tenant
 5. **B2B SaaS**: Enterprise customers requiring dedicated pools
 
-```typescript
-// Multiple User Pools Strategy
-// Use for strong isolation
+```
 ├── UserPool-TenantA (Region: us-east-1)
 ├── UserPool-TenantB (Region: eu-west-1)
 └── UserPool-TenantC (Region: ap-southeast-1)
@@ -230,45 +219,26 @@ Use multiple user pools when you need:
 ```
 auth-system-cdk/
 ├── bin/
-│   └── auth-system.ts              # CDK app entry point
+│   └── auth-system.ts                 # CDK app entry point
 ├── lib/
-│   ├── stacks/
-│   │   ├── cognito-stack.ts        # Main Cognito configuration
-│   │   ├── triggers-stack.ts       # Lambda triggers
-│   │   ├── api-integration-stack.ts # API Gateway authorizers
-│   │   └── monitoring-stack.ts     # CloudWatch dashboards
-│   ├── constructs/
-│   │   ├── user-pool.ts            # Reusable User Pool construct
-│   │   ├── app-client.ts           # App Client construct
-│   │   └── user-groups.ts          # Groups construct
 │   ├── config/
-│   │   ├── auth-config.ts          # Authentication configuration
-│   │   ├── groups-config.ts        # Groups and permissions
-│   │   └── app-clients-config.ts   # App client settings
-│   └── utils/
-│       ├── custom-attributes.ts    # Custom attribute helpers
-│       └── permissions.ts          # Permission definitions
-├── lambda/
-│   ├── triggers/
-│   │   ├── pre-authentication.ts
-│   │   ├── post-authentication.ts
-│   │   ├── pre-sign-up.ts
-│   │   └── post-confirmation.ts
-│   ├── admin/
-│   │   ├── create-user.ts
-│   │   ├── manage-groups.ts
-│   │   └── custom-attributes.ts
-│   └── authorizers/
-│       └── cognito-authorizer.ts
-├── test/
-│   ├── unit/
-│   └── integration/
-├── docs/
-│   ├── integration-guide.md
-│   └── api-reference.md
-├── cdk.json
-├── tsconfig.json
-└── package.json
+│   │   ├── auth-config.ts             # Per-environment settings
+│   │   ├── groups-config.ts           # Roles
+│   │   └── app-clients-config.ts      # App client settings
+│   └── stacks/
+│       ├── cognito-stack.ts           # Pool, triggers, domain, clients
+│       ├── api-integration-stack.ts   # API Gateway authorizers
+│       └── monitoring-stack.ts        # Dashboard and alarms
+└── lambda/
+    ├── shared/tenants.ts              # Email domain to tenant lookup
+    ├── triggers/
+    │   ├── pre-sign-up.ts
+    │   ├── post-confirmation.ts
+    │   ├── pre-authentication.ts
+    │   ├── post-authentication.ts
+    │   └── pre-token-generation.ts
+    └── authorizers/
+        └── cognito-authorizer.ts
 ```
 
 ## ⚙️ Configuration Design
@@ -277,360 +247,91 @@ auth-system-cdk/
 
 ```typescript
 // lib/config/auth-config.ts
+export type Environment = 'development' | 'production';
+
 export interface AuthConfig {
   userPoolName: string;
-  passwordPolicy: PasswordPolicyConfig;
-  mfaConfig: MfaConfig;
-  emailConfig: EmailConfig;
-  customDomain?: string;
-  supportedIdentityProviders: IdentityProvider[];
-  customAttributes: CustomAttribute[];
+  passwordMinLength: number;
+  requireMfa: boolean;
+  threatProtection: boolean;    // needs the Plus feature plan
+  sesFromEmail?: string;        // omit to use Cognito's low-volume default sender
+  customDomain?: { name: string; certificateArn: string }; // certificate in us-east-1
+  googleClientId?: string;
+  samlMetadataUrl?: string;
 }
 
-export interface PasswordPolicyConfig {
-  minLength: number;
-  requireLowercase: boolean;
-  requireUppercase: boolean;
-  requireDigits: boolean;
-  requireSymbols: boolean;
-  tempPasswordValidity: number;
-}
-
-export interface MfaConfig {
-  enabled: boolean;
-  optional: boolean;
-  methods: ('SMS' | 'TOTP' | 'SOFTWARE_TOKEN')[];
-}
-
-export interface CustomAttribute {
-  name: string;
-  type: 'String' | 'Number' | 'DateTime' | 'Boolean';
-  mutable: boolean;
-  required?: boolean;
-  min?: number;
-  max?: number;
-}
-
-export const authConfigs = {
+export const authConfigs: Record<Environment, AuthConfig> = {
   development: {
     userPoolName: 'dev-central-auth-pool',
-    passwordPolicy: {
-      minLength: 8,
-      requireLowercase: true,
-      requireUppercase: true,
-      requireDigits: true,
-      requireSymbols: false,
-      tempPasswordValidity: 7,
-    },
-    mfaConfig: {
-      enabled: false,
-      optional: true,
-      methods: ['SOFTWARE_TOKEN'],
-    },
-    emailConfig: {
-      emailSendingAccount: 'COGNITO_DEFAULT',
-    },
-    supportedIdentityProviders: ['COGNITO'],
-    customAttributes: [
-      {
-        name: 'tenantId',
-        type: 'String',
-        mutable: false,
-        required: true,
-        min: 1,
-        max: 256,
-      },
-      {
-        name: 'role',
-        type: 'String',
-        mutable: true,
-        required: true,
-      },
-      {
-        name: 'permissions',
-        type: 'String',
-        mutable: true,
-      },
-      {
-        name: 'organizationId',
-        type: 'String',
-        mutable: false,
-      },
-    ],
+    passwordMinLength: 8,
+    requireMfa: false,
+    threatProtection: false,
   },
   production: {
     userPoolName: 'prod-central-auth-pool',
-    passwordPolicy: {
-      minLength: 12,
-      requireLowercase: true,
-      requireUppercase: true,
-      requireDigits: true,
-      requireSymbols: true,
-      tempPasswordValidity: 3,
+    passwordMinLength: 12,
+    requireMfa: true,
+    threatProtection: true,
+    sesFromEmail: 'auth@yourdomain.com',
+    customDomain: {
+      name: 'auth.yourdomain.com',
+      certificateArn: 'arn:aws:acm:us-east-1:111111111111:certificate/your-certificate-id',
     },
-    mfaConfig: {
-      enabled: true,
-      optional: false,
-      methods: ['SOFTWARE_TOKEN', 'SMS'],
-    },
-    emailConfig: {
-      emailSendingAccount: 'DEVELOPER',
-      from: 'auth@yourdomain.com',
-      replyTo: 'support@yourdomain.com',
-    },
-    customDomain: 'auth.yourdomain.com',
-    supportedIdentityProviders: ['COGNITO', 'Google', 'SAML'],
-    customAttributes: [
-      {
-        name: 'tenantId',
-        type: 'String',
-        mutable: false,
-        required: true,
-      },
-      {
-        name: 'role',
-        type: 'String',
-        mutable: true,
-        required: true,
-      },
-      {
-        name: 'permissions',
-        type: 'String',
-        mutable: true,
-      },
-      {
-        name: 'organizationId',
-        type: 'String',
-        mutable: false,
-      },
-      {
-        name: 'department',
-        type: 'String',
-        mutable: true,
-      },
-    ],
+    googleClientId: 'your-google-client-id',
+    samlMetadataUrl: 'https://your-idp.com/metadata.xml',
   },
-} as const;
+};
 ```
 
-### 👥 Groups and Permissions Configuration
+### 👥 Groups Configuration
 
 ```typescript
 // lib/config/groups-config.ts
-export interface GroupConfig {
-  name: string;
-  description: string;
-  precedence: number;
-  permissions: Permission[];
-}
-
-export interface Permission {
-  resource: string;
-  actions: string[];
-  effect: 'Allow' | 'Deny';
-  conditions?: Record<string, any>;
-}
-
-export const groupConfigs: GroupConfig[] = [
-  {
-    name: 'global-admin',
-    description: 'Global administrators with full access',
-    precedence: 1,
-    permissions: [
-      {
-        resource: '*',
-        actions: ['*'],
-        effect: 'Allow',
-      },
-    ],
-  },
-  {
-    name: 'tenant-admin',
-    description: 'Tenant administrators',
-    precedence: 10,
-    permissions: [
-      {
-        resource: 'tenant:${tenantId}:*',
-        actions: ['read', 'write', 'delete'],
-        effect: 'Allow',
-      },
-      {
-        resource: 'user:${tenantId}:*',
-        actions: ['read', 'write', 'invite'],
-        effect: 'Allow',
-      },
-    ],
-  },
-  {
-    name: 'tenant-user',
-    description: 'Standard tenant users',
-    precedence: 20,
-    permissions: [
-      {
-        resource: 'tenant:${tenantId}:*',
-        actions: ['read'],
-        effect: 'Allow',
-      },
-      {
-        resource: 'user:${tenantId}:${userId}',
-        actions: ['read', 'write'],
-        effect: 'Allow',
-      },
-    ],
-  },
-  {
-    name: 'support',
-    description: 'Customer support team',
-    precedence: 30,
-    permissions: [
-      {
-        resource: 'user:*',
-        actions: ['read'],
-        effect: 'Allow',
-      },
-      {
-        resource: 'ticket:*',
-        actions: ['read', 'write'],
-        effect: 'Allow',
-      },
-    ],
-  },
+export const groupConfigs = [
+  { name: 'global-admin', description: 'Full access across tenants', precedence: 1 },
+  { name: 'tenant-admin', description: 'Administers one tenant', precedence: 10 },
+  { name: 'tenant-user', description: 'Standard user of one tenant', precedence: 20 },
+  { name: 'support', description: 'Customer support team', precedence: 30 },
 ];
-
-// Dynamic group creation for tenants
-export function createTenantGroups(tenantId: string): GroupConfig[] {
-  return [
-    {
-      name: `tenant-${tenantId}-admin`,
-      description: `Admin group for tenant ${tenantId}`,
-      precedence: 100,
-      permissions: [
-        {
-          resource: `tenant:${tenantId}:*`,
-          actions: ['*'],
-          effect: 'Allow',
-        },
-      ],
-    },
-    {
-      name: `tenant-${tenantId}-user`,
-      description: `User group for tenant ${tenantId}`,
-      precedence: 200,
-      permissions: [
-        {
-          resource: `tenant:${tenantId}:*`,
-          actions: ['read'],
-          effect: 'Allow',
-        },
-      ],
-    },
-  ];
-}
 ```
+
+A group is only a name in the token. What each one may do is decided by the authorizer and your services.
 
 ### 📱 App Clients Configuration
 
 ```typescript
 // lib/config/app-clients-config.ts
-export interface AppClientConfig {
-  name: string;
-  description: string;
-  authFlows: AuthFlow[];
-  oAuth: OAuthConfig;
-  tokenValidity: TokenValidityConfig;
-  scopes: string[];
-  callbackUrls?: string[];
-  logoutUrls?: string[];
+export interface UserClientConfig {
+  callbackUrls: string[];
+  logoutUrls: string[];
+  apiScopes: ('read' | 'write')[];
+  accessTokenMinutes: number;
+  refreshTokenDays: number;
 }
 
-export type AuthFlow =
-  | 'ALLOW_USER_PASSWORD_AUTH'
-  | 'ALLOW_USER_SRP_AUTH'
-  | 'ALLOW_REFRESH_TOKEN_AUTH'
-  | 'ALLOW_CUSTOM_AUTH';
-
-export interface OAuthConfig {
-  enabled: boolean;
-  flows: ('code' | 'implicit' | 'client_credentials')[];
-  scopes: string[];
-}
-
-export interface TokenValidityConfig {
-  accessToken: number; // minutes
-  idToken: number; // minutes
-  refreshToken: number; // days
-}
-
-export const appClientConfigs: Record<string, AppClientConfig> = {
+// Clients that people sign in through. The server-to-server client is
+// different enough that it is defined directly in the stack.
+export const userClientConfigs: Record<string, UserClientConfig> = {
   webApp: {
-    name: 'web-app-client',
-    description: 'Client for web application',
-    authFlows: ['ALLOW_USER_SRP_AUTH', 'ALLOW_REFRESH_TOKEN_AUTH'],
-    oAuth: {
-      enabled: true,
-      flows: ['code'],
-      scopes: ['openid', 'email', 'profile', 'aws.cognito.signin.user.admin'],
-    },
-    tokenValidity: {
-      accessToken: 60, // 1 hour
-      idToken: 60,
-      refreshToken: 30, // 30 days
-    },
-    scopes: ['read', 'write'],
     callbackUrls: ['http://localhost:3000/callback', 'https://app.yourdomain.com/callback'],
     logoutUrls: ['http://localhost:3000', 'https://app.yourdomain.com'],
+    apiScopes: ['read', 'write'],
+    accessTokenMinutes: 60,
+    refreshTokenDays: 30,
   },
   mobileApp: {
-    name: 'mobile-app-client',
-    description: 'Client for mobile applications',
-    authFlows: ['ALLOW_USER_SRP_AUTH', 'ALLOW_REFRESH_TOKEN_AUTH'],
-    oAuth: {
-      enabled: true,
-      flows: ['code'],
-      scopes: ['openid', 'email', 'profile'],
-    },
-    tokenValidity: {
-      accessToken: 60,
-      idToken: 60,
-      refreshToken: 90, // 90 days for mobile
-    },
-    scopes: ['read', 'write'],
     callbackUrls: ['myapp://callback'],
     logoutUrls: ['myapp://logout'],
+    apiScopes: ['read', 'write'],
+    accessTokenMinutes: 60,
+    refreshTokenDays: 90,
   },
   adminPortal: {
-    name: 'admin-portal-client',
-    description: 'Client for admin portal',
-    authFlows: ['ALLOW_USER_SRP_AUTH', 'ALLOW_REFRESH_TOKEN_AUTH'],
-    oAuth: {
-      enabled: true,
-      flows: ['code'],
-      scopes: ['openid', 'email', 'profile', 'aws.cognito.signin.user.admin'],
-    },
-    tokenValidity: {
-      accessToken: 30, // 30 minutes for admin
-      idToken: 30,
-      refreshToken: 1, // 1 day
-    },
-    scopes: ['admin', 'read', 'write', 'delete'],
     callbackUrls: ['http://localhost:3001/callback', 'https://admin.yourdomain.com/callback'],
     logoutUrls: ['http://localhost:3001', 'https://admin.yourdomain.com'],
-  },
-  apiClient: {
-    name: 'api-client',
-    description: 'Client for server-to-server API calls',
-    authFlows: ['ALLOW_CUSTOM_AUTH', 'ALLOW_REFRESH_TOKEN_AUTH'],
-    oAuth: {
-      enabled: true,
-      flows: ['client_credentials'],
-      scopes: ['api/read', 'api/write'],
-    },
-    tokenValidity: {
-      accessToken: 60,
-      idToken: 60,
-      refreshToken: 30,
-    },
-    scopes: ['api.read', 'api.write'],
+    apiScopes: ['read', 'write'],
+    accessTokenMinutes: 30, // shorter sessions for administrators
+    refreshTokenDays: 1,
   },
 };
 ```
@@ -641,647 +342,351 @@ export const appClientConfigs: Record<string, AppClientConfig> = {
 
 ```typescript
 // lib/stacks/cognito-stack.ts
+import * as path from 'path';
 import * as cdk from 'aws-cdk-lib';
+import * as acm from 'aws-cdk-lib/aws-certificatemanager';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
-import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as iam from 'aws-cdk-lib/aws-iam';
+import * as lambda from 'aws-cdk-lib/aws-lambda';
+import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import { Construct } from 'constructs';
-import { authConfigs, AuthConfig } from '../config/auth-config';
+import { userClientConfigs } from '../config/app-clients-config';
+import { AuthConfig, authConfigs, Environment } from '../config/auth-config';
 import { groupConfigs } from '../config/groups-config';
-import { appClientConfigs } from '../config/app-clients-config';
 
 export interface CognitoStackProps extends cdk.StackProps {
-  environment: 'development' | 'production';
+  environment: Environment;
 }
 
 export class CognitoStack extends cdk.Stack {
   public readonly userPool: cognito.UserPool;
-  public readonly userPoolId: string;
-  public readonly userPoolArn: string;
-  public readonly appClients: Map<string, cognito.UserPoolClient>;
-  public readonly groups: Map<string, cognito.CfnUserPoolGroup>;
+  public readonly userClients: Record<string, cognito.UserPoolClient> = {};
 
   constructor(scope: Construct, id: string, props: CognitoStackProps) {
     super(scope, id, props);
-
     const config = authConfigs[props.environment];
+    const isProduction = props.environment === 'production';
 
-    // Create User Pool
-    this.userPool = this.createUserPool(config);
-    this.userPoolId = this.userPool.userPoolId;
-    this.userPoolArn = this.userPool.userPoolArn;
-
-    // Add custom domain
-    if (config.customDomain) {
-      this.addCustomDomain(config.customDomain);
-    }
-
-    // Create groups
-    this.groups = this.createGroups();
-
-    // Create app clients
-    this.appClients = this.createAppClients();
-
-    // Add identity providers (optional)
-    this.addIdentityProviders(config);
-
-    // Output important values
-    this.createOutputs();
-  }
-
-  private createUserPool(config: AuthConfig): cognito.UserPool {
-    // Create custom attributes
-    const customAttributes: Record<string, cognito.ICustomAttribute> = {};
-
-    config.customAttributes.forEach((attr) => {
-      if (attr.type === 'String') {
-        customAttributes[attr.name] = new cognito.StringAttribute({
-          mutable: attr.mutable,
-          minLen: attr.min,
-          maxLen: attr.max,
-        });
-      } else if (attr.type === 'Number') {
-        customAttributes[attr.name] = new cognito.NumberAttribute({
-          mutable: attr.mutable,
-          min: attr.min,
-          max: attr.max,
-        });
-      }
-    });
-
-    const userPool = new cognito.UserPool(this, 'UserPool', {
+    this.userPool = new cognito.UserPool(this, 'UserPool', {
       userPoolName: config.userPoolName,
-
-      // Sign-in configuration
-      signInAliases: {
-        email: true,
-        username: true,
-        phone: false,
-      },
-
-      // Auto-verify
-      autoVerify: {
-        email: true,
-      },
-
-      // Self sign-up
+      signInAliases: { email: true },
+      autoVerify: { email: true }, // sends a code; the address is verified once it is entered
       selfSignUpEnabled: true,
-
-      // User attributes
       standardAttributes: {
-        email: {
-          required: true,
-          mutable: true,
-        },
-        givenName: {
-          required: true,
-          mutable: true,
-        },
-        familyName: {
-          required: true,
-          mutable: true,
-        },
+        email: { required: true, mutable: true },
+        givenName: { required: true, mutable: true },
+        familyName: { required: true, mutable: true },
       },
-
-      customAttributes,
-
-      // Password policy
-      passwordPolicy: {
-        minLength: config.passwordPolicy.minLength,
-        requireLowercase: config.passwordPolicy.requireLowercase,
-        requireUppercase: config.passwordPolicy.requireUppercase,
-        requireDigits: config.passwordPolicy.requireDigits,
-        requireSymbols: config.passwordPolicy.requireSymbols,
-        tempPasswordValidity: cdk.Duration.days(
-          config.passwordPolicy.tempPasswordValidity
-        ),
+      customAttributes: {
+        // Mutable, because the post-confirmation trigger sets it. App clients
+        // get read access only, so users cannot move themselves to another tenant.
+        tenantId: new cognito.StringAttribute({ mutable: true, maxLen: 64 }),
       },
-
-      // MFA
-      mfa: config.mfaConfig.enabled
-        ? config.mfaConfig.optional
-          ? cognito.Mfa.OPTIONAL
-          : cognito.Mfa.REQUIRED
-        : cognito.Mfa.OFF,
-
-      mfaSecondFactor: {
-        sms: config.mfaConfig.methods.includes('SMS'),
-        otp: config.mfaConfig.methods.includes('SOFTWARE_TOKEN'),
-      },
-
-      // Account recovery
+      passwordPolicy: { minLength: config.passwordMinLength },
+      mfa: config.requireMfa ? cognito.Mfa.REQUIRED : cognito.Mfa.OPTIONAL,
+      mfaSecondFactor: { otp: true, sms: false },
       accountRecovery: cognito.AccountRecovery.EMAIL_ONLY,
-
-      // Email configuration
-      email: config.emailConfig.emailSendingAccount === 'DEVELOPER'
-        ? cognito.UserPoolEmail.withSES({
-            fromEmail: config.emailConfig.from!,
-            fromName: 'Your App',
-            replyTo: config.emailConfig.replyTo,
-          })
+      email: config.sesFromEmail
+        ? cognito.UserPoolEmail.withSES({ fromEmail: config.sesFromEmail }) // verified in SES
         : cognito.UserPoolEmail.withCognito(),
-
-      // Threat protection (formerly "advanced security"). advancedSecurityMode is
-      // deprecated since the Nov 2024 Lite / Essentials / Plus feature plans;
-      // full-function threat protection requires the Plus plan (priced per MAU).
-      featurePlan: cognito.FeaturePlan.PLUS,
-      standardThreatProtectionMode: cognito.StandardThreatProtectionMode.FULL_FUNCTION,
-
-      // Deletion protection
-      deletionProtection: props.environment === 'production',
-
-      // Device tracking
-      deviceTracking: {
-        challengeRequiredOnNewDevice: true,
-        deviceOnlyRememberedOnUserPrompt: true,
-      },
-
-      // Lambda triggers (will be added later)
-      lambdaTriggers: {},
-
-      // Removal policy
-      removalPolicy:
-        props.environment === 'production'
-          ? cdk.RemovalPolicy.RETAIN
-          : cdk.RemovalPolicy.DESTROY,
+      // Access-token customization needs Essentials; threat protection needs Plus
+      featurePlan: config.threatProtection
+        ? cognito.FeaturePlan.PLUS
+        : cognito.FeaturePlan.ESSENTIALS,
+      standardThreatProtectionMode: config.threatProtection
+        ? cognito.StandardThreatProtectionMode.FULL_FUNCTION
+        : undefined,
+      deletionProtection: isProduction,
+      removalPolicy: isProduction ? cdk.RemovalPolicy.RETAIN : cdk.RemovalPolicy.DESTROY,
     });
 
-    // Enable user pool analytics
-    new cognito.CfnUserPoolUserToGroupAttachment(this, 'UserPoolAnalytics', {
-      userPoolId: userPool.userPoolId,
-      groupName: 'Analytics',
-      username: 'analytics-user',
-    });
-
-    return userPool;
-  }
-
-  private addCustomDomain(domainName: string): void {
-    const domain = this.userPool.addDomain('CustomDomain', {
-      customDomain: {
-        domainName,
-        certificate: undefined, // Add ACM certificate here
-      },
-    });
-
-    new cdk.CfnOutput(this, 'UserPoolDomain', {
-      value: domain.domainName,
-      description: 'Cognito User Pool Domain',
-    });
-  }
-
-  private createGroups(): Map<string, cognito.CfnUserPoolGroup> {
-    const groups = new Map<string, cognito.CfnUserPoolGroup>();
-
-    groupConfigs.forEach((groupConfig) => {
-      const group = new cognito.CfnUserPoolGroup(this, `Group-${groupConfig.name}`, {
+    this.addTriggers();
+    this.addDomain(config);
+    groupConfigs.forEach((group) =>
+      new cognito.CfnUserPoolGroup(this, `Group-${group.name}`, {
         userPoolId: this.userPool.userPoolId,
-        groupName: groupConfig.name,
-        description: groupConfig.description,
-        precedence: groupConfig.precedence,
-      });
+        groupName: group.name,
+        description: group.description,
+        precedence: group.precedence,
+      }));
+    const providers = this.addIdentityProviders(config);
+    this.addAppClients(providers);
 
-      groups.set(groupConfig.name, group);
-    });
-
-    return groups;
+    new cdk.CfnOutput(this, 'UserPoolId', { value: this.userPool.userPoolId });
   }
 
-  private createAppClients(): Map<string, cognito.UserPoolClient> {
-    const clients = new Map<string, cognito.UserPoolClient>();
+  private addTriggers(): void {
+    const trigger = (name: string) =>
+      new NodejsFunction(this, `${name}-trigger`, {
+        runtime: lambda.Runtime.NODEJS_22_X,
+        entry: path.join(__dirname, `../../lambda/triggers/${name}.ts`),
+        timeout: cdk.Duration.seconds(5), // Cognito stops waiting after 5 seconds
+      });
+    const { UserPoolOperation: Op } = cognito;
 
-    Object.entries(appClientConfigs).forEach(([key, config]) => {
-      const client = this.userPool.addClient(`AppClient-${key}`, {
-        userPoolClientName: config.name,
-        generateSecret: key === 'apiClient', // Only API client needs secret
+    this.userPool.addTrigger(Op.PRE_SIGN_UP, trigger('pre-sign-up'));
+    this.userPool.addTrigger(Op.PRE_AUTHENTICATION, trigger('pre-authentication'));
+    this.userPool.addTrigger(Op.POST_AUTHENTICATION, trigger('post-authentication'));
+    this.userPool.addTrigger(
+      Op.PRE_TOKEN_GENERATION_CONFIG,
+      trigger('pre-token-generation'),
+      cognito.LambdaVersion.V2_0, // V1 can only change the ID token
+    );
 
-        // Auth flows
-        authFlows: {
-          userPassword: config.authFlows.includes('ALLOW_USER_PASSWORD_AUTH'),
-          userSrp: config.authFlows.includes('ALLOW_USER_SRP_AUTH'),
-          custom: config.authFlows.includes('ALLOW_CUSTOM_AUTH'),
-          adminUserPassword: false,
+    const postConfirmation = trigger('post-confirmation');
+    this.userPool.addTrigger(Op.POST_CONFIRMATION, postConfirmation);
+    // A separate policy: adding this to the function's default policy would
+    // make the pool and the function depend on each other
+    new iam.Policy(this, 'PostConfirmationPolicy', {
+      roles: [postConfirmation.role!],
+      statements: [new iam.PolicyStatement({
+        actions: ['cognito-idp:AdminAddUserToGroup', 'cognito-idp:AdminUpdateUserAttributes'],
+        resources: [this.userPool.userPoolArn],
+      })],
+    });
+  }
+
+  private addDomain(config: AuthConfig): void {
+    if (config.customDomain) {
+      this.userPool.addDomain('Domain', {
+        customDomain: {
+          domainName: config.customDomain.name,
+          certificate: acm.Certificate.fromCertificateArn(
+            this, 'DomainCertificate', config.customDomain.certificateArn),
         },
-
-        // OAuth configuration
-        oAuth: config.oAuth.enabled
-          ? {
-              flows: {
-                authorizationCodeGrant: config.oAuth.flows.includes('code'),
-                implicitCodeGrant: config.oAuth.flows.includes('implicit'),
-                clientCredentials: config.oAuth.flows.includes('client_credentials'),
-              },
-              scopes: config.oAuth.scopes.map((scope) =>
-                scope === 'openid'
-                  ? cognito.OAuthScope.OPENID
-                  : scope === 'email'
-                  ? cognito.OAuthScope.EMAIL
-                  : scope === 'profile'
-                  ? cognito.OAuthScope.PROFILE
-                  : cognito.OAuthScope.custom(scope)
-              ),
-              callbackUrls: config.callbackUrls,
-              logoutUrls: config.logoutUrls,
-            }
-          : undefined,
-
-        // Token validity
-        accessTokenValidity: cdk.Duration.minutes(config.tokenValidity.accessToken),
-        idTokenValidity: cdk.Duration.minutes(config.tokenValidity.idToken),
-        refreshTokenValidity: cdk.Duration.days(config.tokenValidity.refreshToken),
-
-        // Prevent user existence errors
-        preventUserExistenceErrors: true,
-
-        // Read/write attributes
-        readAttributes: new cognito.ClientAttributes()
-          .withStandardAttributes({
-            email: true,
-            givenName: true,
-            familyName: true,
-            emailVerified: true,
-          })
-          .withCustomAttributes(...config.customAttributes || []),
-
-        writeAttributes: new cognito.ClientAttributes()
-          .withStandardAttributes({
-            givenName: true,
-            familyName: true,
-          }),
       });
-
-      clients.set(key, client);
-
-      // Output client ID
-      new cdk.CfnOutput(this, `AppClientId-${key}`, {
-        value: client.userPoolClientId,
-        description: `${config.name} Client ID`,
+    } else {
+      this.userPool.addDomain('Domain', {
+        cognitoDomain: { domainPrefix: `${config.userPoolName}-${this.account}` },
       });
-    });
-
-    return clients;
+    }
   }
 
-  private addIdentityProviders(config: AuthConfig): void {
-    // Add Google Identity Provider
-    if (config.supportedIdentityProviders.includes('Google')) {
-      new cognito.UserPoolIdentityProviderGoogle(this, 'GoogleProvider', {
+  private addIdentityProviders(config: AuthConfig): cognito.IUserPoolIdentityProvider[] {
+    const providers: cognito.IUserPoolIdentityProvider[] = [];
+
+    if (config.googleClientId) {
+      providers.push(new cognito.UserPoolIdentityProviderGoogle(this, 'GoogleProvider', {
         userPool: this.userPool,
-        clientId: process.env.GOOGLE_CLIENT_ID || '',
-        clientSecret: process.env.GOOGLE_CLIENT_SECRET || '',
+        clientId: config.googleClientId,
+        clientSecretValue: cdk.SecretValue.secretsManager('auth/google-client-secret'),
         scopes: ['openid', 'email', 'profile'],
         attributeMapping: {
           email: cognito.ProviderAttribute.GOOGLE_EMAIL,
+          emailVerified: cognito.ProviderAttribute.GOOGLE_EMAIL_VERIFIED,
           givenName: cognito.ProviderAttribute.GOOGLE_GIVEN_NAME,
           familyName: cognito.ProviderAttribute.GOOGLE_FAMILY_NAME,
         },
-      });
+      }));
     }
 
-    // Add SAML Identity Provider
-    if (config.supportedIdentityProviders.includes('SAML')) {
-      new cognito.UserPoolIdentityProviderSaml(this, 'SamlProvider', {
+    if (config.samlMetadataUrl) {
+      providers.push(new cognito.UserPoolIdentityProviderSaml(this, 'SamlProvider', {
         userPool: this.userPool,
         name: 'SAML',
-        metadata: cognito.UserPoolIdentityProviderSamlMetadata.url(
-          'https://your-idp.com/metadata.xml'
-        ),
+        metadata: cognito.UserPoolIdentityProviderSamlMetadata.url(config.samlMetadataUrl),
         attributeMapping: {
           email: cognito.ProviderAttribute.other('email'),
           givenName: cognito.ProviderAttribute.other('firstName'),
           familyName: cognito.ProviderAttribute.other('lastName'),
         },
-      });
+      }));
     }
+    return providers;
   }
 
-  private createOutputs(): void {
-    new cdk.CfnOutput(this, 'UserPoolId', {
-      value: this.userPoolId,
-      description: 'Cognito User Pool ID',
-      exportName: 'CentralAuthUserPoolId',
-    });
-
-    new cdk.CfnOutput(this, 'UserPoolArn', {
-      value: this.userPoolArn,
-      description: 'Cognito User Pool ARN',
-      exportName: 'CentralAuthUserPoolArn',
-    });
-  }
-}
-```
-
-### ⚡ Lambda Triggers Stack
-
-```typescript
-// lib/stacks/triggers-stack.ts
-import * as cdk from 'aws-cdk-lib';
-import * as cognito from 'aws-cdk-lib/aws-cognito';
-import * as lambda from 'aws-cdk-lib/aws-lambda';
-import * as logs from 'aws-cdk-lib/aws-logs';
-import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
-import { Construct } from 'constructs';
-import * as path from 'path';
-
-export interface TriggersStackProps extends cdk.StackProps {
-  userPool: cognito.UserPool;
-}
-
-export class TriggersStack extends cdk.Stack {
-  constructor(scope: Construct, id: string, props: TriggersStackProps) {
-    super(scope, id, props);
-
-    const { userPool } = props;
-
-    // Pre-Authentication Trigger
-    const preAuthFunction = new NodejsFunction(this, 'PreAuthFunction', {
-      runtime: lambda.Runtime.NODEJS_20_X,
-      handler: 'handler',
-      entry: path.join(__dirname, '../../lambda/triggers/pre-authentication.ts'),
-      timeout: cdk.Duration.seconds(5),
-      memorySize: 256,
-      logRetention: logs.RetentionDays.ONE_WEEK,
-      environment: {
-        USER_POOL_ID: userPool.userPoolId,
-      },
-    });
-
-    // Post-Authentication Trigger
-    const postAuthFunction = new NodejsFunction(this, 'PostAuthFunction', {
-      runtime: lambda.Runtime.NODEJS_20_X,
-      handler: 'handler',
-      entry: path.join(__dirname, '../../lambda/triggers/post-authentication.ts'),
-      timeout: cdk.Duration.seconds(5),
-      memorySize: 256,
-      logRetention: logs.RetentionDays.ONE_WEEK,
-    });
-
-    // Pre-Sign-Up Trigger
-    const preSignUpFunction = new NodejsFunction(this, 'PreSignUpFunction', {
-      runtime: lambda.Runtime.NODEJS_20_X,
-      handler: 'handler',
-      entry: path.join(__dirname, '../../lambda/triggers/pre-sign-up.ts'),
-      timeout: cdk.Duration.seconds(5),
-      memorySize: 256,
-      logRetention: logs.RetentionDays.ONE_WEEK,
-    });
-
-    // Post-Confirmation Trigger
-    const postConfirmFunction = new NodejsFunction(this, 'PostConfirmFunction', {
-      runtime: lambda.Runtime.NODEJS_20_X,
-      handler: 'handler',
-      entry: path.join(__dirname, '../../lambda/triggers/post-confirmation.ts'),
-      timeout: cdk.Duration.seconds(5),
-      memorySize: 256,
-      logRetention: logs.RetentionDays.ONE_WEEK,
-    });
-
-    // Grant Cognito permission to invoke Lambda functions
-    preAuthFunction.grantInvoke(
-      new cdk.aws_iam.ServicePrincipal('cognito-idp.amazonaws.com')
-    );
-    postAuthFunction.grantInvoke(
-      new cdk.aws_iam.ServicePrincipal('cognito-idp.amazonaws.com')
-    );
-    preSignUpFunction.grantInvoke(
-      new cdk.aws_iam.ServicePrincipal('cognito-idp.amazonaws.com')
-    );
-    postConfirmFunction.grantInvoke(
-      new cdk.aws_iam.ServicePrincipal('cognito-idp.amazonaws.com')
-    );
-
-    // Add triggers to User Pool
-    const cfnUserPool = userPool.node.defaultChild as cognito.CfnUserPool;
-    cfnUserPool.lambdaConfig = {
-      preAuthentication: preAuthFunction.functionArn,
-      postAuthentication: postAuthFunction.functionArn,
-      preSignUp: preSignUpFunction.functionArn,
-      postConfirmation: postConfirmFunction.functionArn,
+  private addAppClients(providers: cognito.IUserPoolIdentityProvider[]): void {
+    // Custom scopes exist only if a resource server defines them
+    const scopes = {
+      read: new cognito.ResourceServerScope({ scopeName: 'read', scopeDescription: 'Read' }),
+      write: new cognito.ResourceServerScope({ scopeName: 'write', scopeDescription: 'Write' }),
     };
+    const api = this.userPool.addResourceServer('Api', {
+      identifier: 'api',
+      scopes: Object.values(scopes),
+    });
+
+    const names = { email: true, givenName: true, familyName: true };
+
+    Object.entries(userClientConfigs).forEach(([key, client]) => {
+      const userClient = this.userPool.addClient(key, {
+        authFlows: { userSrp: true },
+        oAuth: {
+          flows: { authorizationCodeGrant: true },
+          scopes: [
+            cognito.OAuthScope.OPENID,
+            cognito.OAuthScope.EMAIL,
+            cognito.OAuthScope.PROFILE,
+            ...client.apiScopes.map((s) => cognito.OAuthScope.resourceServer(api, scopes[s])),
+          ],
+          callbackUrls: client.callbackUrls,
+          logoutUrls: client.logoutUrls,
+        },
+        accessTokenValidity: cdk.Duration.minutes(client.accessTokenMinutes),
+        idTokenValidity: cdk.Duration.minutes(client.accessTokenMinutes),
+        refreshTokenValidity: cdk.Duration.days(client.refreshTokenDays),
+        preventUserExistenceErrors: true,
+        readAttributes: new cognito.ClientAttributes()
+          .withStandardAttributes({ ...names, emailVerified: true })
+          .withCustomAttributes('tenantId'),
+        // Every required attribute must be writable. tenantId must not be.
+        writeAttributes: new cognito.ClientAttributes().withStandardAttributes(names),
+      });
+      // The client lists the providers by name, so they must exist first
+      providers.forEach((provider) => userClient.node.addDependency(provider));
+      this.userClients[key] = userClient;
+    });
+
+    // Server-to-server: no user, no redirect, and it needs a secret
+    this.userPool.addClient('apiClient', {
+      generateSecret: true,
+      oAuth: {
+        flows: { clientCredentials: true },
+        scopes: [cognito.OAuthScope.resourceServer(api, scopes.read)],
+      },
+      supportedIdentityProviders: [cognito.UserPoolClientIdentityProvider.COGNITO],
+    });
   }
 }
 ```
+
+Before deploying the production configuration:
+
+- The ACM certificate must be in **us-east-1**, whatever region the pool is in, and the parent domain must already resolve in DNS
+- The SES sender address or domain must be verified
+- The Google client secret must exist in Secrets Manager as `auth/google-client-secret`
+
+Threat protection is not free. In us-east-1 (December 2026 list prices) the Plus plan costs $0.02 per MAU and Essentials $0.015. The 10,000 free MAUs apply to Lite and Essentials, not to Plus. For 50,000 MAUs that is $1,000 per month on Plus against $600 on Essentials.
+
+The triggers live in the same stack as the pool. In a separate stack they would create a circular reference: the pool needs the function ARNs, and the functions' permissions need the pool ARN.
 
 ### 🔐 Lambda Trigger Implementations
 
+Each trigger can do only certain things:
+
+| Trigger | Used here for | Can it add token claims? |
+|---------|---------------|--------------------------|
+| Pre-sign-up | Reject unknown organizations | No |
+| Post-confirmation | Set `tenantId`, add the default group | No |
+| Pre-authentication | Block suspended tenants | No |
+| Post-authentication | Record the sign-in | No, the response is ignored |
+| Pre-token generation (V2) | Put `tenantId` in the access token | **Yes, the only one** |
+
+```typescript
+// lambda/shared/tenants.ts
+// Replace with a lookup in your tenant table
+const tenantByDomain: Record<string, string> = {
+  'company.com': 'company',
+  'startup.io': 'startup',
+};
+
+export function tenantForEmail(email: string | undefined): string | undefined {
+  const domain = email?.split('@').pop()?.toLowerCase();
+  return domain ? tenantByDomain[domain] : undefined;
+}
+```
+
+```typescript
+// lambda/triggers/pre-sign-up.ts
+import type { PreSignUpTriggerHandler } from 'aws-lambda';
+import { tenantForEmail } from '../shared/tenants';
+
+export const handler: PreSignUpTriggerHandler = async (event) => {
+  if (!tenantForEmail(event.request.userAttributes.email)) {
+    throw new Error('Sign-up is limited to known organizations');
+  }
+  // Do not set autoConfirmUser or autoVerifyEmail here. The tenant is derived
+  // from the email domain, so an unverified address would let anyone join it.
+  return event;
+};
+```
+
+```typescript
+// lambda/triggers/post-confirmation.ts
+import {
+  AdminAddUserToGroupCommand,
+  AdminUpdateUserAttributesCommand,
+  CognitoIdentityProviderClient,
+} from '@aws-sdk/client-cognito-identity-provider';
+import type { PostConfirmationTriggerHandler } from 'aws-lambda';
+import { tenantForEmail } from '../shared/tenants';
+
+const cognito = new CognitoIdentityProviderClient({});
+
+export const handler: PostConfirmationTriggerHandler = async (event) => {
+  // This trigger also runs after a password reset
+  if (event.triggerSource !== 'PostConfirmation_ConfirmSignUp') return event;
+
+  const { email, email_verified: emailVerified } = event.request.userAttributes;
+  const tenantId = tenantForEmail(email);
+  if (!tenantId || emailVerified !== 'true') return event; // no tenant means no access
+
+  const user = { UserPoolId: event.userPoolId, Username: event.userName };
+  await cognito.send(new AdminUpdateUserAttributesCommand({
+    ...user,
+    UserAttributes: [{ Name: 'custom:tenantId', Value: tenantId }],
+  }));
+  await cognito.send(new AdminAddUserToGroupCommand({ ...user, GroupName: 'tenant-user' }));
+  return event;
+};
+```
+
 ```typescript
 // lambda/triggers/pre-authentication.ts
-import {
-  PreAuthenticationTriggerEvent,
-  PreAuthenticationTriggerHandler,
-} from 'aws-lambda';
+import type { PreAuthenticationTriggerHandler } from 'aws-lambda';
 
 export const handler: PreAuthenticationTriggerHandler = async (event) => {
-  console.log('Pre-Authentication Trigger:', JSON.stringify(event, null, 2));
-
-  // Example: Block users from specific domains
-  const email = event.request.userAttributes.email;
-  const blockedDomains = ['blocked-domain.com', 'spam.com'];
-
-  if (blockedDomains.some((domain) => email.endsWith(`@${domain}`))) {
-    throw new Error('Email domain is not allowed');
-  }
-
-  // Example: Check if user is active in external system
-  const isActive = await checkUserActiveStatus(event.request.userAttributes.sub);
-
-  if (!isActive) {
-    throw new Error('User account is not active');
-  }
-
-  // Example: Add custom validation based on user attributes
   const tenantId = event.request.userAttributes['custom:tenantId'];
-  if (tenantId) {
-    const isTenantActive = await checkTenantStatus(tenantId);
-    if (!isTenantActive) {
-      throw new Error('Tenant account is suspended');
-    }
+  if (tenantId && !(await isTenantActive(tenantId))) {
+    throw new Error('Tenant account is suspended');
   }
-
   return event;
 };
 
-async function checkUserActiveStatus(userId: string): Promise<boolean> {
-  // Implement your logic to check user status
-  // Example: Query DynamoDB, call external API, etc.
-  return true;
-}
-
-async function checkTenantStatus(tenantId: string): Promise<boolean> {
-  // Implement your logic to check tenant status
+async function isTenantActive(tenantId: string): Promise<boolean> {
+  // Placeholder: look the tenant up in your own database
   return true;
 }
 ```
 
 ```typescript
 // lambda/triggers/post-authentication.ts
-import {
-  PostAuthenticationTriggerEvent,
-  PostAuthenticationTriggerHandler,
-} from 'aws-lambda';
+import type { PostAuthenticationTriggerHandler } from 'aws-lambda';
 
+// Side effects only: Cognito ignores anything added to event.response here
 export const handler: PostAuthenticationTriggerHandler = async (event) => {
-  console.log('Post-Authentication Trigger:', JSON.stringify(event, null, 2));
-
-  // Example: Log successful authentication
-  await logAuthentication({
+  console.log(JSON.stringify({
+    type: 'sign-in',
     userId: event.request.userAttributes.sub,
-    email: event.request.userAttributes.email,
-    timestamp: new Date().toISOString(),
-    ipAddress: event.request.userContextData?.sourceIp[0],
-  });
-
-  // Example: Add custom claims to the token
-  event.response.claimsOverrideDetails = {
-    claimsToAddOrOverride: {
-      tenantId: event.request.userAttributes['custom:tenantId'] || '',
-      role: event.request.userAttributes['custom:role'] || 'user',
-      permissions: event.request.userAttributes['custom:permissions'] || '',
-    },
-  };
-
-  // Example: Update last login timestamp
-  await updateLastLogin(event.request.userAttributes.sub);
-
+    clientId: event.callerContext.clientId,
+  }));
   return event;
 };
-
-async function logAuthentication(data: any): Promise<void> {
-  // Log to CloudWatch, DynamoDB, or external system
-  console.log('Authentication logged:', data);
-}
-
-async function updateLastLogin(userId: string): Promise<void> {
-  // Update user's last login timestamp in database
-  console.log('Last login updated for user:', userId);
-}
 ```
 
 ```typescript
-// lambda/triggers/pre-sign-up.ts
-import {
-  PreSignUpTriggerEvent,
-  PreSignUpTriggerHandler,
-} from 'aws-lambda';
+// lambda/triggers/pre-token-generation.ts
+import type { PreTokenGenerationV2TriggerHandler } from 'aws-lambda';
 
-export const handler: PreSignUpTriggerHandler = async (event) => {
-  console.log('Pre-Sign-Up Trigger:', JSON.stringify(event, null, 2));
-
-  // Auto-confirm and auto-verify user
-  event.response.autoConfirmUser = true;
-  event.response.autoVerifyEmail = true;
-
-  // Example: Validate invitation code
-  const invitationCode = event.request.userAttributes['custom:invitationCode'];
-  if (invitationCode) {
-    const isValidInvitation = await validateInvitation(invitationCode);
-    if (!isValidInvitation) {
-      throw new Error('Invalid invitation code');
-    }
-  }
-
-  // Example: Assign default tenant based on email domain
-  const email = event.request.userAttributes.email;
-  const domain = email.split('@')[1];
-  const tenantId = await getTenantIdByDomain(domain);
-
+// The only trigger that can add claims. Custom attributes reach the ID token by
+// themselves, but the access token carries tenantId only because of this.
+export const handler: PreTokenGenerationV2TriggerHandler = async (event) => {
+  const tenantId = event.request.userAttributes['custom:tenantId'];
   if (tenantId) {
-    event.response.claimsOverrideDetails = {
-      claimsToAddOrOverride: {
-        'custom:tenantId': tenantId,
+    event.response = {
+      claimsAndScopeOverrideDetails: {
+        accessTokenGeneration: { claimsToAddOrOverride: { tenantId } },
       },
     };
   }
-
   return event;
 };
-
-async function validateInvitation(code: string): Promise<boolean> {
-  // Validate invitation code against database
-  return true;
-}
-
-async function getTenantIdByDomain(domain: string): Promise<string | null> {
-  // Map email domain to tenant ID
-  const domainToTenant: Record<string, string> = {
-    'company.com': 'tenant-company',
-    'startup.io': 'tenant-startup',
-  };
-
-  return domainToTenant[domain] || null;
-}
 ```
 
-```typescript
-// lambda/triggers/post-confirmation.ts
-import {
-  PostConfirmationTriggerEvent,
-  PostConfirmationTriggerHandler,
-} from 'aws-lambda';
-import {
-  CognitoIdentityProviderClient,
-  AdminAddUserToGroupCommand,
-} from '@aws-sdk/client-cognito-identity-provider';
+Two cases to handle in your own setup:
 
-const cognitoClient = new CognitoIdentityProviderClient({});
-
-export const handler: PostConfirmationTriggerHandler = async (event) => {
-  console.log('Post-Confirmation Trigger:', JSON.stringify(event, null, 2));
-
-  const userId = event.request.userAttributes.sub;
-  const tenantId = event.request.userAttributes['custom:tenantId'];
-
-  // Example: Add user to default group
-  await addUserToGroup(event.userPoolId, event.userName, 'tenant-user');
-
-  // Example: Add user to tenant-specific group
-  if (tenantId) {
-    await addUserToGroup(event.userPoolId, event.userName, `tenant-${tenantId}-user`);
-  }
-
-  // Example: Send welcome email
-  await sendWelcomeEmail(event.request.userAttributes.email);
-
-  // Example: Create user profile in database
-  await createUserProfile({
-    userId,
-    email: event.request.userAttributes.email,
-    name: `${event.request.userAttributes.given_name} ${event.request.userAttributes.family_name}`,
-    tenantId,
-  });
-
-  return event;
-};
-
-async function addUserToGroup(
-  userPoolId: string,
-  username: string,
-  groupName: string
-): Promise<void> {
-  try {
-    await cognitoClient.send(
-      new AdminAddUserToGroupCommand({
-        UserPoolId: userPoolId,
-        Username: username,
-        GroupName: groupName,
-      })
-    );
-    console.log(`Added user ${username} to group ${groupName}`);
-  } catch (error) {
-    console.error('Error adding user to group:', error);
-  }
-}
-
-async function sendWelcomeEmail(email: string): Promise<void> {
-  // Send welcome email via SES, SendGrid, etc.
-  console.log('Welcome email sent to:', email);
-}
-
-async function createUserProfile(profile: any): Promise<void> {
-  // Create user profile in DynamoDB or other database
-  console.log('User profile created:', profile);
-}
-```
+- **Federated and admin-created users.** AWS documents the post-confirmation trigger for people who sign up in the pool; it does not run for users an administrator creates. Set `tenantId` when you create those. For Google and SAML users, check that the trigger ran and that the provider's email arrives verified; until `tenantId` is set, the authorizer denies them
+- **Changed attributes and groups** reach a user's token when it is next issued or refreshed. An access token already in use keeps the old values until it expires
 
 ## 🔗 Integration Patterns
 
@@ -1289,107 +694,69 @@ async function createUserProfile(profile: any): Promise<void> {
 
 ```typescript
 // lib/stacks/api-integration-stack.ts
+import * as path from 'path';
 import * as cdk from 'aws-cdk-lib';
 import * as apigateway from 'aws-cdk-lib/aws-apigateway';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
+import * as lambda from 'aws-cdk-lib/aws-lambda';
+import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import { Construct } from 'constructs';
 
 export interface ApiIntegrationStackProps extends cdk.StackProps {
   userPool: cognito.UserPool;
-  userPoolClient: cognito.UserPoolClient;
+  userClients: Record<string, cognito.UserPoolClient>;
 }
 
 export class ApiIntegrationStack extends cdk.Stack {
-  public readonly api: apigateway.RestApi;
-
   constructor(scope: Construct, id: string, props: ApiIntegrationStackProps) {
     super(scope, id, props);
 
-    const { userPool, userPoolClient } = props;
-
-    // Create Cognito Authorizer
-    const authorizer = new apigateway.CognitoUserPoolsAuthorizer(
-      this,
-      'CognitoAuthorizer',
-      {
-        cognitoUserPools: [userPool],
-        identitySource: 'method.request.header.Authorization',
-        authorizerName: 'CognitoAuthorizer',
-      }
-    );
-
-    // Create API Gateway
-    this.api = new apigateway.RestApi(this, 'ProtectedApi', {
-      restApiName: 'Protected API',
-      description: 'API protected by Cognito',
+    const api = new apigateway.RestApi(this, 'ProtectedApi', {
       defaultCorsPreflightOptions: {
-        allowOrigins: apigateway.Cors.ALL_ORIGINS,
-        allowMethods: apigateway.Cors.ALL_METHODS,
+        allowOrigins: ['https://app.yourdomain.com'],
         allowHeaders: ['Content-Type', 'Authorization'],
       },
     });
 
-    // Example: Protected resource
-    const protectedResource = this.api.root.addResource('protected');
+    // Option 1: built-in authorizer. Checks the signature, expiry and scope.
+    const scopeAuthorizer = new apigateway.CognitoUserPoolsAuthorizer(this, 'ScopeAuthorizer', {
+      cognitoUserPools: [props.userPool],
+    });
+    api.root.addResource('protected').addMethod('GET', this.mock('protected'), {
+      authorizer: scopeAuthorizer,
+      authorizationScopes: ['api/read'],
+      methodResponses: [{ statusCode: '200' }],
+    });
 
-    protectedResource.addMethod(
-      'GET',
-      new apigateway.MockIntegration({
-        integrationResponses: [
-          {
-            statusCode: '200',
-            responseTemplates: {
-              'application/json': JSON.stringify({
-                message: 'Hello from protected endpoint',
-                user: '$context.authorizer.claims',
-              }),
-            },
-          },
-        ],
-        requestTemplates: {
-          'application/json': '{"statusCode": 200}',
-        },
-      }),
-      {
-        authorizer,
-        authorizationType: apigateway.AuthorizationType.COGNITO,
-        authorizationScopes: ['openid', 'email'],
-        methodResponses: [{ statusCode: '200' }],
-      }
-    );
+    // Option 2: Lambda authorizer. Can also decide by group and tenant.
+    const authorizerFunction = new NodejsFunction(this, 'AuthorizerFunction', {
+      runtime: lambda.Runtime.NODEJS_22_X,
+      entry: path.join(__dirname, '../../lambda/authorizers/cognito-authorizer.ts'),
+      environment: {
+        USER_POOL_ID: props.userPool.userPoolId,
+        CLIENT_IDS: Object.values(props.userClients).map((c) => c.userPoolClientId).join(','),
+      },
+    });
+    const groupAuthorizer = new apigateway.TokenAuthorizer(this, 'GroupAuthorizer', {
+      handler: authorizerFunction,
+      // The returned policy covers one method. With caching on, it would be
+      // reused for the token's next request, whatever that request is.
+      resultsCacheTtl: cdk.Duration.seconds(0),
+    });
+    api.root.addResource('admin').addMethod('POST', this.mock('admin'), {
+      authorizer: groupAuthorizer,
+      methodResponses: [{ statusCode: '200' }],
+    });
+  }
 
-    // Example: Admin-only resource
-    const adminResource = this.api.root.addResource('admin');
-
-    adminResource.addMethod(
-      'POST',
-      new apigateway.MockIntegration({
-        integrationResponses: [
-          {
-            statusCode: '200',
-            responseTemplates: {
-              'application/json': JSON.stringify({
-                message: 'Admin action completed',
-              }),
-            },
-          },
-        ],
-        requestTemplates: {
-          'application/json': '{"statusCode": 200}',
-        },
-      }),
-      {
-        authorizer,
-        authorizationType: apigateway.AuthorizationType.COGNITO,
-        // Note: Group-based authorization needs Lambda authorizer
-        methodResponses: [{ statusCode: '200' }],
-      }
-    );
-
-    // Output API URL
-    new cdk.CfnOutput(this, 'ApiUrl', {
-      value: this.api.url,
-      description: 'Protected API URL',
+  // Stands in for a real backend integration
+  private mock(message: string): apigateway.MockIntegration {
+    return new apigateway.MockIntegration({
+      requestTemplates: { 'application/json': '{"statusCode": 200}' },
+      integrationResponses: [{
+        statusCode: '200',
+        responseTemplates: { 'application/json': JSON.stringify({ message }) },
+      }],
     });
   }
 }
@@ -1399,104 +766,59 @@ export class ApiIntegrationStack extends cdk.Stack {
 
 ```typescript
 // lambda/authorizers/cognito-authorizer.ts
-import {
+import type {
   APIGatewayAuthorizerResult,
   APIGatewayTokenAuthorizerEvent,
-  APIGatewayTokenAuthorizerHandler,
 } from 'aws-lambda';
 import { CognitoJwtVerifier } from 'aws-jwt-verify';
 
 const verifier = CognitoJwtVerifier.create({
   userPoolId: process.env.USER_POOL_ID!,
   tokenUse: 'access',
-  clientId: process.env.CLIENT_ID!,
+  clientId: process.env.CLIENT_IDS!.split(','),
 });
 
-export const handler: APIGatewayTokenAuthorizerHandler = async (
-  event: APIGatewayTokenAuthorizerEvent
+export const handler = async (
+  event: APIGatewayTokenAuthorizerEvent,
 ): Promise<APIGatewayAuthorizerResult> => {
-  console.log('Authorizer event:', JSON.stringify(event, null, 2));
-
+  let claims;
   try {
-    // Extract token from Authorization header
-    const token = event.authorizationToken.replace('Bearer ', '');
-
-    // Verify JWT token
-    const payload = await verifier.verify(token);
-
-    console.log('Token payload:', payload);
-
-    // Extract user information
-    const userId = payload.sub;
-    const username = payload.username;
-    const groups = payload['cognito:groups'] || [];
-    const tenantId = payload['custom:tenantId'] || '';
-    const role = payload['custom:role'] || 'user';
-
-    // Check permissions based on resource and method
-    const resource = event.methodArn;
-    const hasPermission = checkPermissions(resource, groups, role);
-
-    if (!hasPermission) {
-      throw new Error('Insufficient permissions');
-    }
-
-    // Generate policy
-    const policy = generatePolicy(userId, 'Allow', event.methodArn, {
-      userId,
-      username,
-      groups: JSON.stringify(groups),
-      tenantId,
-      role,
-    });
-
-    return policy;
-  } catch (error) {
-    console.error('Authorization error:', error);
-    throw new Error('Unauthorized');
-  }
-};
-
-function checkPermissions(
-  resource: string,
-  groups: string[],
-  role: string
-): boolean {
-  // Example permission checks
-  if (groups.includes('global-admin')) {
-    return true;
+    claims = await verifier.verify(event.authorizationToken.replace(/^Bearer /, ''));
+  } catch {
+    throw new Error('Unauthorized'); // API Gateway turns exactly this message into a 401
   }
 
-  if (resource.includes('/admin/') && !groups.includes('admin')) {
-    return false;
-  }
+  const groups = claims['cognito:groups'] ?? [];
+  const tenantId = typeof claims.tenantId === 'string' ? claims.tenantId : '';
 
-  // Add more permission logic here
-  return true;
-}
+  // arn:aws:execute-api:region:account:apiId/stage/METHOD/path...
+  const path = '/' + event.methodArn.split('/').slice(3).join('/');
+  const allowed = isAllowed(path, groups, tenantId);
 
-function generatePolicy(
-  principalId: string,
-  effect: 'Allow' | 'Deny',
-  resource: string,
-  context?: Record<string, any>
-): APIGatewayAuthorizerResult {
   return {
-    principalId,
+    principalId: claims.sub,
     policyDocument: {
       Version: '2012-10-17',
-      Statement: [
-        {
-          Action: 'execute-api:Invoke',
-          Effect: effect,
-          Resource: resource,
-        },
-      ],
+      Statement: [{
+        Action: 'execute-api:Invoke',
+        Effect: allowed ? 'Allow' : 'Deny', // Deny becomes a 403
+        Resource: event.methodArn,
+      }],
     },
-    context,
+    // Available to the backend as $context.authorizer.tenantId
+    context: { tenantId, groups: groups.join(',') },
   };
+};
+
+export function isAllowed(path: string, groups: string[], tenantId: string): boolean {
+  if (groups.includes('global-admin')) return true;
+  if (!tenantId) return false;
+  if (path === '/admin' || path.startsWith('/admin/')) return groups.includes('tenant-admin');
+  return true;
 }
 ```
+
+The authorizer decides whether a request may proceed. It does not isolate data: every query in the backend must still filter by the `tenantId` it receives from the authorizer context, never by one sent in the request.
 
 ## 🎯 User Management Strategies
 
@@ -1504,27 +826,23 @@ function generatePolicy(
 
 | Strategy | Use Case | Isolation | Complexity | Cost |
 |----------|----------|-----------|------------|------|
-| **Single Pool + Groups** | SaaS with shared infrastructure | Group-level | Low | Low |
-| **Single Pool + Custom Attributes** | Multi-tenant with shared users | Attribute-level | Low | Low |
-| **Multiple Pools per Tenant** | Enterprise B2B | Pool-level | High | High |
-| **Multiple Pools per Region** | Global apps with data residency | Region-level | Medium | Medium |
-| **Hybrid (Pool + Groups)** | Mix of enterprise and SMB | Multi-level | High | Medium |
+| **Single Pool + Groups** | One organization, several roles | Role-level | Low | Per MAU |
+| **Single Pool + Tenant Attribute** | Multi-tenant SaaS | Application-level | Low | Per MAU |
+| **Multiple Pools per Tenant** | Enterprise B2B | Pool-level | High | Per MAU, plus operations |
+| **Multiple Pools per Region** | Global apps with data residency | Region-level | Medium | Per MAU, plus operations |
+| **Hybrid (Pool + Groups)** | Mix of enterprise and SMB | Multi-level | High | Per MAU, plus operations |
 
-### ✅ Recommended: Single Pool with Groups + Custom Attributes
+### ✅ Recommended: Single Pool with Groups + Tenant Attribute
 
-```typescript
-// User structure
+The access token your API receives then contains (other standard claims omitted):
+
+```json
 {
   "sub": "uuid",
-  "email": "user@company.com",
-  "custom:tenantId": "tenant-acme",
-  "custom:role": "admin",
-  "custom:permissions": "read,write,delete",
-  "custom:organizationId": "org-123",
-  "cognito:groups": [
-    "tenant-acme-admin",
-    "global-user"
-  ]
+  "token_use": "access",
+  "scope": "openid email profile api/read api/write",
+  "cognito:groups": ["tenant-user"],
+  "tenantId": "company"
 }
 ```
 
@@ -1532,33 +850,24 @@ function generatePolicy(
 
 ```mermaid
 graph TD
-    A[New User Signup] --> B{Has Invitation?}
-    B -->|Yes| C[Extract Tenant Info]
-    B -->|No| D[Create New Tenant]
-
-    C --> E[Set Custom Attributes]
-    D --> E
-
-    E --> F[Create User in Cognito]
-    F --> G[Assign to Tenant Group]
-    G --> H[Set Default Permissions]
-
-    H --> I{User Role?}
-    I -->|Admin| J[Add to Tenant Admin Group]
-    I -->|User| K[Add to Tenant User Group]
-
-    J --> L[Send Welcome Email]
-    K --> L
-
-    L --> M[Create User Profile in DB]
-    M --> N[User Active]
+    A[New User Signup] --> B{Email domain known?}
+    B -->|No| X[Sign-up rejected]
+    B -->|Yes| C[Cognito emails a code]
+    C --> D[User enters the code: email verified]
+    D --> E[Post-confirmation sets tenantId]
+    E --> F[Added to tenant-user]
+    F --> G[Sign in: tenantId added to access token]
+    G --> H{Needs admin rights?}
+    H -->|Yes| I[Existing admin adds user to tenant-admin]
+    H -->|No| J[User Active]
+    I --> J
 
     style A fill:#ff6b6b
-    style N fill:#4ecdc4
-    style F fill:#feca57
+    style J fill:#4ecdc4
+    style E fill:#feca57
 ```
 
-## 📈 Monitoring and Audit
+## 📈 Monitoring
 
 ### 📊 CloudWatch Dashboard
 
@@ -1571,84 +880,89 @@ import { Construct } from 'constructs';
 
 export interface MonitoringStackProps extends cdk.StackProps {
   userPool: cognito.UserPool;
+  userClients: Record<string, cognito.UserPoolClient>;
 }
 
 export class MonitoringStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: MonitoringStackProps) {
     super(scope, id, props);
+    const dashboard = new cloudwatch.Dashboard(this, 'AuthDashboard');
 
-    const { userPool } = props;
-
-    const dashboard = new cloudwatch.Dashboard(this, 'AuthDashboard', {
-      dashboardName: 'Centralized-Auth-Metrics',
-    });
-
-    // Authentication metrics
-    dashboard.addWidgets(
-      new cloudwatch.GraphWidget({
-        title: 'Sign-In Success Rate',
-        width: 12,
-        left: [
-          new cloudwatch.Metric({
-            namespace: 'AWS/Cognito',
-            metricName: 'SignInSuccesses',
-            dimensionsMap: {
-              UserPool: userPool.userPoolId,
-            },
-            statistic: 'Sum',
-            period: cdk.Duration.minutes(5),
-          }),
-        ],
-        right: [
-          new cloudwatch.Metric({
-            namespace: 'AWS/Cognito',
-            metricName: 'SignInThrottles',
-            dimensionsMap: {
-              UserPool: userPool.userPoolId,
-            },
-            statistic: 'Sum',
-            period: cdk.Duration.minutes(5),
-            color: cloudwatch.Color.RED,
-          }),
-        ],
-      })
-    );
-
-    // User registration metrics
-    dashboard.addWidgets(
-      new cloudwatch.GraphWidget({
-        title: 'User Registrations',
-        width: 12,
-        left: [
-          new cloudwatch.Metric({
-            namespace: 'AWS/Cognito',
-            metricName: 'UserAuthentication',
-            dimensionsMap: {
-              UserPool: userPool.userPoolId,
-            },
-            statistic: 'Sum',
-          }),
-        ],
-      })
-    );
-
-    // Alarms
-    new cloudwatch.Alarm(this, 'HighFailedSignIns', {
-      metric: new cloudwatch.Metric({
+    Object.entries(props.userClients).forEach(([name, client]) => {
+      // Cognito publishes these per pool AND client; both dimensions are needed
+      const metric = (metricName: string, statistic: string) => new cloudwatch.Metric({
         namespace: 'AWS/Cognito',
-        metricName: 'SignInSuccesses',
+        metricName,
+        statistic,
         dimensionsMap: {
-          UserPool: userPool.userPoolId,
+          UserPool: props.userPool.userPoolId,
+          UserPoolClient: client.userPoolClientId,
         },
-        statistic: 'Sum',
-      }),
-      threshold: 100,
-      evaluationPeriods: 2,
-      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
-      alarmDescription: 'Alert when sign-in failures are high',
+        period: cdk.Duration.minutes(5),
+      });
+
+      // Each attempt records 1 (success) or 0 (failure), so the number of
+      // samples is the number of attempts
+      const failedSignIns = new cloudwatch.MathExpression({
+        label: 'Failed sign-ins',
+        expression: 'attempts - successes',
+        usingMetrics: {
+          attempts: metric('SignInSuccesses', 'SampleCount'),
+          successes: metric('SignInSuccesses', 'Sum'),
+        },
+        period: cdk.Duration.minutes(5),
+      });
+
+      dashboard.addWidgets(
+        new cloudwatch.GraphWidget({
+          title: `${name}: sign-ins`,
+          width: 12,
+          left: [metric('SignInSuccesses', 'Sum'), failedSignIns],
+          right: [metric('SignInThrottles', 'Sum')],
+        }),
+        new cloudwatch.GraphWidget({
+          title: `${name}: sign-ups`,
+          width: 12,
+          left: [metric('SignUpSuccesses', 'Sum')],
+        }),
+      );
+
+      new cloudwatch.Alarm(this, `HighFailedSignIns-${name}`, {
+        metric: failedSignIns,
+        threshold: 100, // tune to your normal traffic
+        evaluationPeriods: 2,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      });
     });
   }
 }
+```
+
+Add an SNS action to the alarms to be notified. These metrics are totals; for who signed in and when, use the post-authentication log or CloudTrail.
+
+### 🚀 CDK App
+
+```typescript
+#!/usr/bin/env node
+// bin/auth-system.ts
+import * as cdk from 'aws-cdk-lib';
+import { authConfigs, Environment } from '../lib/config/auth-config';
+import { ApiIntegrationStack } from '../lib/stacks/api-integration-stack';
+import { CognitoStack } from '../lib/stacks/cognito-stack';
+import { MonitoringStack } from '../lib/stacks/monitoring-stack';
+
+const app = new cdk.App();
+const environment: Environment = app.node.tryGetContext('environment') ?? 'development';
+if (!(environment in authConfigs)) throw new Error(`Unknown environment: ${environment}`);
+
+const env = {
+  account: process.env.CDK_DEFAULT_ACCOUNT,
+  region: process.env.CDK_DEFAULT_REGION,
+};
+
+const { userPool, userClients } = new CognitoStack(app, 'CognitoStack', { env, environment });
+new ApiIntegrationStack(app, 'ApiIntegrationStack', { env, userPool, userClients });
+new MonitoringStack(app, 'MonitoringStack', { env, userPool, userClients });
 ```
 
 ## ✅ Pros and Cons Analysis
@@ -1656,7 +970,7 @@ export class MonitoringStack extends cdk.Stack {
 ### 🎯 Single User Pool Approach
 
 #### Pros:
-- ✅ **Lower Cost**: Single pool pricing, no duplication
+- ✅ **No Double Billing**: Each person counts as one MAU
 - ✅ **Simpler Management**: One place to manage all users
 - ✅ **Easier Migration**: Move users between tenants without pool migration
 - ✅ **Unified Analytics**: Single dashboard for all users
@@ -1675,11 +989,11 @@ export class MonitoringStack extends cdk.Stack {
 - ✅ **Strong Isolation**: Complete separation between tenants
 - ✅ **Custom Policies**: Different password/MFA policies per tenant
 - ✅ **Regional Deployment**: Can deploy pools in different regions
-- ✅ **Independent Scaling**: Each pool scales independently
+- ✅ **Contained Mistakes**: A bad setting affects one tenant
 - ✅ **Compliance**: Easier to meet strict isolation requirements
 
 #### Cons:
-- ❌ **Higher Cost**: Pay for each pool
+- ❌ **Possible Double Billing**: A person active in two pools counts as two MAUs
 - ❌ **Complex Management**: Multiple pools to maintain
 - ❌ **Difficult Migration**: Moving users between pools is complex
 - ❌ **Operational Overhead**: More infrastructure to monitor
@@ -1689,12 +1003,13 @@ export class MonitoringStack extends cdk.Stack {
 
 ### 🔗 React Web Application
 
+The app redirects to the Cognito sign-in page. That matters here: calling `signIn({ username, password })` directly returns an access token with only the `aws.cognito.signin.user.admin` scope, which the `api/read` check on `/protected` rejects.
+
 ```typescript
 // Example: React app integration
 import { Amplify } from 'aws-amplify';
-import { signIn, signOut, getCurrentUser } from 'aws-amplify/auth';
+import { fetchAuthSession, signInWithRedirect } from 'aws-amplify/auth';
 
-// Configure Amplify
 Amplify.configure({
   Auth: {
     Cognito: {
@@ -1703,7 +1018,7 @@ Amplify.configure({
       loginWith: {
         oauth: {
           domain: 'auth.yourdomain.com',
-          scopes: ['openid', 'email', 'profile'],
+          scopes: ['openid', 'email', 'profile', 'api/read', 'api/write'],
           redirectSignIn: ['http://localhost:3000/callback'],
           redirectSignOut: ['http://localhost:3000'],
           responseType: 'code',
@@ -1713,54 +1028,16 @@ Amplify.configure({
   },
 });
 
-// Sign in
-async function handleSignIn(username: string, password: string) {
-  try {
-    const user = await signIn({ username, password });
-    console.log('Sign in success:', user);
-  } catch (error) {
-    console.error('Sign in error:', error);
-  }
-}
+// Sends the user to the Cognito sign-in page
+export const startSignIn = () => signInWithRedirect();
 
-// Get current user
-async function getCurrentUserInfo() {
-  try {
-    const user = await getCurrentUser();
-    console.log('Current user:', user);
-  } catch (error) {
-    console.error('Not authenticated');
-  }
-}
-```
-
-### 📱 API Gateway Integration
-
-```typescript
-// Example: Calling protected API
-import axios from 'axios';
-import { fetchAuthSession } from 'aws-amplify/auth';
-
-async function callProtectedApi() {
-  try {
-    // Get access token
-    const session = await fetchAuthSession();
-    const accessToken = session.tokens?.accessToken.toString();
-
-    // Call API
-    const response = await axios.get(
-      'https://api.yourdomain.com/protected',
-      {
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-        },
-      }
-    );
-
-    console.log('API response:', response.data);
-  } catch (error) {
-    console.error('API error:', error);
-  }
+export async function callProtectedApi() {
+  const { tokens } = await fetchAuthSession(); // refreshes an expired token
+  const response = await fetch('https://api.yourdomain.com/protected', {
+    headers: { Authorization: `Bearer ${tokens?.accessToken}` },
+  });
+  if (!response.ok) throw new Error(`API returned ${response.status}`);
+  return response.json();
 }
 ```
 
@@ -1776,20 +1053,11 @@ cdk bootstrap
 # Synthesize CloudFormation templates
 cdk synth
 
-# Deploy Cognito stack
-cdk deploy CognitoStack --context environment=development
+# Deploy to a development account first (Docker is not needed if esbuild is installed)
+cdk deploy --all --context environment=development
 
-# Deploy triggers
-cdk deploy TriggersStack --context environment=development
-
-# Deploy API integration
-cdk deploy ApiIntegrationStack --context environment=development
-
-# Deploy monitoring
-cdk deploy MonitoringStack --context environment=development
-
-# Deploy all stacks
-cdk deploy --all --context environment=production --require-approval never
+# Review changes before touching production
+cdk diff --context environment=production
 ```
 
 ## 📋 Summary and Best Practices
@@ -1797,30 +1065,11 @@ cdk deploy --all --context environment=production --require-approval never
 ### 🎯 Key Takeaways
 
 1. **Start with Single Pool**: Use single user pool with groups for most use cases
-2. **Custom Attributes**: Leverage custom attributes for tenant isolation
+2. **Tenant Attribute**: Keep it read-only for app clients, and set it only after the email is verified
 3. **Group-based RBAC**: Implement role-based access control with groups
-4. **Lambda Triggers**: Use triggers for custom business logic
-5. **Monitoring**: Set up comprehensive monitoring and alerting
-6. **Security**: Enable MFA, advanced security, and audit logging
-7. **Documentation**: Provide clear integration guides for developers
-
-### ✅ Design Checklist
-
-- [ ] Define authentication requirements
-- [ ] Choose single vs multiple pool strategy
-- [ ] Design group hierarchy
-- [ ] Define custom attributes
-- [ ] Configure password policies
-- [ ] Enable MFA (production)
-- [ ] Set up custom domain
-- [ ] Implement Lambda triggers
-- [ ] Configure app clients
-- [ ] Set up API Gateway authorizer
-- [ ] Implement monitoring and alarms
-- [ ] Create integration documentation
-- [ ] Test authentication flows
-- [ ] Set up backup and disaster recovery
-- [ ] Implement audit logging
+4. **Lambda Triggers**: Only pre-token generation can change what a token contains
+5. **Monitoring**: Cognito metrics need both the pool and the client dimension
+6. **Security**: Require MFA in production, and enforce tenant isolation in every backend query
 
 ## 🎓 Further Learning
 
@@ -1833,14 +1082,16 @@ cdk deploy --all --context environment=production --require-approval never
 
 Building a centralized user access control system with AWS Cognito provides a scalable, secure, and cost-effective solution for managing authentication and authorization across multiple services and applications.
 
-By using AWS CDK with TypeScript, you can create infrastructure as code that's maintainable, testable, and easily adaptable to changing requirements. The single user pool with groups and custom attributes approach offers the best balance of simplicity, isolation, and functionality for most use cases.
+By using AWS CDK with TypeScript, you can create infrastructure as code that's maintainable, testable, and easily adaptable to changing requirements. The single user pool with groups and custom attributes approach is a good default. Move a tenant to its own pool when it needs its own password policy, region or directory.
+
+The stacks were synthesized for both environments and the trigger and authorizer logic was run locally with mocked AWS calls. They have not been deployed, so test sign-up, sign-in and each authorizer path in a dev account first.
 
 **Key Benefits:**
 - Centralized identity management
 - Consistent authentication across services
 - Fine-grained access control with RBAC
 - Scalable to millions of users
-- Built-in security features (MFA, advanced security)
+- Built-in security features (MFA, threat protection)
 - Easy integration with AWS services and third-party applications
 
 ---
@@ -1850,5 +1101,3 @@ By using AWS CDK with TypeScript, you can create infrastructure as code that's m
 - [Building Production Kubernetes Platform with AWS EKS and CDK](/posts/building-production-kubernetes-platform-aws-eks-cdk/)
 - [Building Serverless URL Shortener with AWS CDK](/posts/building-serverless-url-shortener-aws-cdk/)
 - [TypeScript Best Practices: A Comprehensive Guide to Type-Safe Development](/posts/typescript-best-practices-comprehensive-guide/)
-
-**Tags:** #AWS #Cognito #Authentication #Authorization #CDK #TypeScript #Security #MultiTenant #RBAC #IAM #IdentityManagement #Serverless

@@ -2,9 +2,9 @@
 title: "AI System on Native AWS - Part 3 - 即時個人化推薦系統"
 date: 2026-07-20T09:00:00+08:00
 draft: false
-description: "推薦系統是最經典、商業價值最直接的 AI 系統。本篇用純 AWS 原生服務打造一套即時個人化推薦:Kinesis 收即時行為、SageMaker Feature Store 管線上/離線特徵、SageMaker Endpoint 做低延遲推論、DynamoDB 當候選集與快取,並用 API Gateway + Lambda 對外服務。全部用 CDK(CloudFormation)描述,深入談 online/offline 特徵一致性、召回+排序兩階段、冷啟動與 A/B 測試。"
+description: "即時推薦的難點是特徵的即時性與線上線下一致:用 Kinesis 收行為事件、SageMaker Feature Store 杜絕 training-serving skew、SageMaker Endpoint 毫秒推論、DynamoDB 撐高併發,並以 CDK 部署整條管線。"
 categories: ["all", "ai", "engineering"]
-tags: ["AWS", "CDK", "CloudFormation", "SageMaker", "Kinesis", "Feature Store", "Recommendation", "DynamoDB", "MLOps", "AI Engineering"]
+tags: ["AWS", "CDK", "CloudFormation", "SageMaker", "Kinesis", "DynamoDB", "MLOps", "AI Engineering"]
 authors: ["yen"]
 readTime: "13 min"
 ---
@@ -367,16 +367,16 @@ export const handler = async (event: any) => {
 
 以「日活 100 萬、尖峰 1 萬 QPS」估算(概略):
 
-> us-east-1 公開定價概估(撰文時),未計免費額度,實際以帳單為準;單台吞吐假設約 400 req/s,需以壓測校正。
+> us-east-1 公開定價概估(SageMaker 單價為 2026-12 牌價),未計免費額度,實際以帳單為準;單台吞吐假設約 400 req/s,需以壓測校正。
 
 | 項目 | 用量 | 概略月費 |
 |------|------|---------|
-| SageMaker Endpoint | ml.c6i.xlarge × 平均 6 台(2–30 自動擴縮) | **~$1,500–2,000**(常駐大戶) |
+| SageMaker Endpoint | ml.c6i.xlarge × 平均 6 台(2–30 自動擴縮) | **~$900**(6 × $0.204/hr × 730 hr;常駐大戶) |
 | Kinesis On-Demand | 每日數千萬事件 | ~$300–600 |
 | Feature Store 線上讀寫 | 高頻讀寫 | ~$400–800 |
 | DynamoDB | 召回查詢高併發 | ~$500–1,000 |
 | Lambda / API Gateway | 假設每人每日 ~20 次請求 ≈ 每月 6 億次;HTTP API ~$600 + Lambda ~$300–400(若用 REST API,單價約 3.5 倍,可達 ~$2,000 以上) | ~$900–1,000 |
-| **合計** | | **~$3,600–5,400 / 月** |
+| **合計** | | **~$3,000–4,300 / 月** |
 
 **成本洞察**:推薦系統的成本結構跟前兩篇又不同——**它是「常駐運算主導」**(SageMaker Endpoint 與 DynamoDB 容量)。因為要求 P99 < 100ms,你不能像 RAG 那樣「零流量零成本」,必須養著常駐機器。優化方向:
 

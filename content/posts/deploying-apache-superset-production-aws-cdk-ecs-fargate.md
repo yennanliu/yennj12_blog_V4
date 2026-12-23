@@ -4,1264 +4,711 @@ date: 2026-01-10T11:00:00+08:00
 draft: false
 authors: ["yen"]
 categories: ["all", "engineering", "architecture", "infrastructure"]
-tags: ["AWS", "CDK", "ECS", "fargate", "superset", "rds", "postgresql", "ALB", "route53", "Analytics", "bi"]
-summary: "Comprehensive guide to architecting a highly available, production-grade Apache Superset deployment using ECS Fargate, RDS PostgreSQL, and AWS CDK for enterprise business intelligence at scale."
-description: "Comprehensive guide to architecting a highly available, production-grade Apache Superset deployment using ECS Fargate, RDS PostgreSQL, and AWS CDK for enterprise business intelligence at scale."
-readTime: "26 min"
+tags: ["AWS", "CDK", "ECS", "fargate", "rds", "postgresql", "ALB", "Analytics"]
+description: "Run Apache Superset on ECS Fargate with RDS PostgreSQL, Redis, Celery workers and an ALB, all in AWS CDK, with ordered migrations and a worked cost table."
+readTime: "15 min"
 ---
 
-Deploying Apache Superset, the modern open-source business intelligence platform, requires careful architectural planning to handle enterprise-scale workloads. While Superset is powerful out of the box, production deployments demand high availability, horizontal scalability, and robust data persistence. This post explores building a production-ready Superset platform using ECS Fargate, RDS PostgreSQL, and AWS CDK.
+Superset starts with one `docker run`. Running it for a company takes more parts than the container suggests: a metadata database that survives restarts, a Redis that every process shares, a worker for queries that outlive a web request, and a schema migration that must finish before new code starts. This post builds all of them on ECS Fargate and RDS PostgreSQL with AWS CDK.
 
-## The Challenge: Enterprise-Grade BI Infrastructure
+## The Challenge: What a Superset Deployment Actually Needs
 
-Running Apache Superset in production environments presents unique challenges that go beyond simple container deployment:
-
-- **High Availability**: Analytics platforms must remain accessible 24/7 for business-critical dashboards
-- **Scalability**: Multiple concurrent users running complex queries require horizontal scaling
-- **Data Persistence**: Metadata, user configurations, and saved dashboards need reliable storage
-- **Performance**: Query execution and dashboard rendering must be responsive under load
-- **Security**: Enterprise data requires encryption in transit and at rest, role-based access control
-- **Multi-Tenancy**: Support for multiple teams with isolated workspaces and permissions
-- **Operational Complexity**: Container orchestration, database management, and load balancing coordination
+- **Shared state**: dashboards, users and database connections live in a relational database, not in the container
+- **Background work**: asynchronous SQL Lab queries, alerts and scheduled reports run in Celery processes, not in the web server
+- **Ordered upgrades**: `superset db upgrade` has to run once, to completion, before the new version serves traffic
+- **Drivers**: the published image ships without database drivers, including the PostgreSQL one its own metadata needs
+- **Security**: a BI tool holds credentials for your warehouses, so secrets, TLS and network boundaries matter
 
 ## Why ECS Fargate + RDS for Superset?
 
-Before diving into implementation, let's understand why this architecture excels for production BI workloads:
+### **ECS Fargate for the containers**
 
-### **ECS Fargate: Serverless Container Orchestration**
+Web, worker and scheduler are the same image with a different command, which maps cleanly to three ECS services in one cluster. There are no instances to patch, failed tasks are replaced, and web and worker scale separately. The price is a higher cost per vCPU than EC2 and no control over the host.
 
-Fargate provides the perfect foundation for stateless Superset application servers:
-
-| Traditional EC2 Approach | ECS Fargate Approach |
-|-------------------------|---------------------|
-| Manage EC2 instances and capacity | Serverless container execution |
-| Manual scaling configuration | Auto-scaling based on metrics |
-| Static resource allocation | Dynamic resource provisioning |
-| OS patching and maintenance | AWS-managed container runtime |
-| Complex multi-AZ setup | Built-in high availability |
-
-**Key Advantages:**
-- **No infrastructure management**: Focus on application configuration, not server operations
-- **Automatic load distribution**: ECS distributes tasks across availability zones
-- **Resource efficiency**: Pay only for actual CPU and memory consumption
-- **Seamless scaling**: Add or remove capacity based on real-time demand
-- **Container health management**: Automatic replacement of unhealthy tasks
-
-### **RDS PostgreSQL: Managed Database for Metadata**
-
-Apache Superset uses a relational database to store critical metadata:
+### **RDS PostgreSQL for the metadata**
 
 ```
-Superset Metadata Storage Requirements:
+Superset Metadata Storage
 ┌──────────────────────────────────────────┐
-│ • User accounts and authentication       │
-│ • Dashboard definitions and layouts      │
-│ • Chart configurations and SQL queries   │
+│ • User accounts, roles and permissions   │
+│ • Dashboard and chart definitions        │
 │ • Database connection credentials        │
-│ • User permissions and RBAC rules        │
-│ • Query result caching                   │
-│ • Activity logs and audit trails         │
+│ • Saved queries and query history        │
+│ • Alert and report schedules             │
+│ • Activity logs                          │
 └──────────────────────────────────────────┘
 ```
 
-**RDS Benefits:**
+| Database | Suitability | Notes |
+|----------|------------|-------|
+| **PostgreSQL** | Recommended | Used in this post |
+| **MySQL** | Supported | Fine if your team already runs it |
+| **SQLite** | Development only | A local file cannot be shared between tasks |
 
-| Capability | Impact |
-|-----------|--------|
-| **Multi-AZ Deployment** | Automatic failover for 99.95% availability |
-| **Automated Backups** | Point-in-time recovery up to 35 days |
-| **Read Replicas** | Scale read-heavy workloads horizontally |
-| **Performance Insights** | Database query optimization and monitoring |
-| **Encryption** | At-rest and in-transit data protection |
+Multi-AZ gives automatic failover, usually within one to two minutes. The warehouse data itself never lives here; Superset queries it in place.
 
-### **Application Load Balancer: Intelligent Traffic Distribution**
+### **ElastiCache Redis is not optional here**
 
-ALB provides Layer 7 load balancing with advanced features:
-
-- **HTTPS Termination**: SSL/TLS certificate management with ACM integration
-- **Path-Based Routing**: Route different URL patterns to specific services
-- **Health Checks**: Automatic removal of unhealthy Superset instances
-- **WebSocket Support**: Critical for real-time dashboard updates
-- **Sticky Sessions**: Maintain user session affinity when needed
+Redis is often introduced as a cache you add later. In this design it is also the Celery broker, so without it there are no asynchronous queries, alerts or reports. It holds four things: the task queue, chart and metadata caches, SQL Lab results, and rate-limit counters that all web tasks share.
 
 ## Architecture Overview
 
-Our production Superset deployment uses a multi-tier, highly available architecture designed for enterprise scale:
-
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                        INTERNET TRAFFIC                         │
-│                    (End Users & Data Teams)                     │
-└──────────────────────────┬──────────────────────────────────────┘
-                           │
-                           ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                         ROUTE 53                                │
-│                     DNS Management                              │
-│                                                                 │
-│  • Custom Domain: analytics.company.com                         │
-│  • Health Checks & Failover                                     │
-│  • Latency-Based Routing (Multi-Region)                         │
-└──────────────────────────┬──────────────────────────────────────┘
-                           │
-                           ▼
-┌─────────────────────────────────────────────────────────────────┐
-│              APPLICATION LOAD BALANCER (ALB)                    │
-│                        Multi-AZ                                 │
-│                                                                 │
-│  ┌─────────────┐  ┌─────────────┐  ┌──────────────────────┐    │
-│  │   HTTPS     │  │   Health    │  │  Connection          │    │
-│  │ Termination │  │   Checks    │  │  Draining            │    │
-│  │  (ACM Cert) │  │             │  │                      │    │
-│  └─────────────┘  └─────────────┘  └──────────────────────┘    │
-└──────────────────────────┬──────────────────────────────────────┘
-                           │
-                           ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                      VPC NETWORK                                │
-│                                                                 │
-│  ┌──────────────────────────────────────────────────────────┐   │
-│  │        PUBLIC SUBNETS (ALB Tier)                         │   │
-│  │           AZ-1          │           AZ-2                 │   │
-│  └──────────────────────────────────────────────────────────┘   │
-│                           │                                     │
-│  ┌──────────────────────────────────────────────────────────┐   │
-│  │      PRIVATE SUBNETS (Application Tier)                  │   │
-│  │                                                           │   │
-│  │  ┌─────────────────────────────────────────────────────┐ │   │
-│  │  │         ECS FARGATE CLUSTER                         │ │   │
-│  │  │                                                      │ │   │
-│  │  │  ┌────────────────┐  ┌────────────────┐  ┌────────┐ │ │   │
-│  │  │  │  Superset      │  │  Superset      │  │ Super- │ │ │   │
-│  │  │  │  Instance 1    │  │  Instance 2    │  │ set N  │ │ │   │
-│  │  │  │                │  │                │  │        │ │ │   │
-│  │  │  │ • 1 vCPU       │  │ • 1 vCPU       │  │ • 1vCPU│ │ │   │
-│  │  │  │ • 2GB RAM      │  │ • 2GB RAM      │  │ • 2GB  │ │ │   │
-│  │  │  │ • Web UI       │  │ • Web UI       │  │ • UI   │ │ │   │
-│  │  │  │ • Query Engine │  │ • Query Engine │  │ • SQL  │ │ │   │
-│  │  │  │ • Cache Layer  │  │ • Cache Layer  │  │ • Cache│ │ │   │
-│  │  │  └────────┬───────┘  └────────┬───────┘  └───┬────┘ │ │   │
-│  │  └───────────┼────────────────────┼──────────────┼──────┘ │   │
-│  └──────────────┼────────────────────┼──────────────┼────────┘   │
-│                 │                    │              │            │
-│                 └────────────────────┴──────────────┘            │
-│                                │                                 │
-│  ┌──────────────────────────────────────────────────────────┐   │
-│  │      PRIVATE SUBNETS (Database Tier)                     │   │
-│  │                                                           │   │
-│  │  ┌─────────────────────────────────────────────────────┐ │   │
-│  │  │         RDS POSTGRESQL MULTI-AZ                     │ │   │
-│  │  │                                                      │ │   │
-│  │  │  ┌──────────────────┐    ┌──────────────────────┐   │ │   │
-│  │  │  │   Primary DB     │<-->│   Standby DB         │   │ │   │
-│  │  │  │   (AZ-1)         │    │   (AZ-2)             │   │ │   │
-│  │  │  │                  │    │   (Sync Replication) │   │ │   │
-│  │  │  │ • db.r6g.large   │    │ • Auto Failover      │   │ │   │
-│  │  │  │ • 100GB Storage  │    │                      │   │ │   │
-│  │  │  │ • PostgreSQL 15  │    └──────────────────────┘   │ │   │
-│  │  │  └──────────────────┘                                │ │   │
-│  │  │                                                      │ │   │
-│  │  │  Stored Data:                                        │ │   │
-│  │  │  • User accounts & permissions                       │ │   │
-│  │  │  • Dashboard configurations                          │ │   │
-│  │  │  • Chart definitions                                 │ │   │
-│  │  │  • Database connections                              │ │   │
-│  │  │  • Query metadata & logs                             │ │   │
-│  │  └─────────────────────────────────────────────────────┘ │   │
-│  └──────────────────────────────────────────────────────────┘   │
-└─────────────────────────────────────────────────────────────────┘
-                           │
-                           ▼
-┌─────────────────────────────────────────────────────────────────┐
-│              DATA SOURCE INTEGRATIONS                           │
-│                                                                 │
-│  ┌──────────────┐  ┌──────────────┐  ┌─────────────────────┐   │
-│  │  Amazon      │  │   Redshift   │  │   External          │   │
-│  │  RDS MySQL   │  │   Warehouse  │  │   Databases         │   │
-│  │              │  │              │  │   (via VPN/TGW)     │   │
-│  └──────────────┘  └──────────────┘  └─────────────────────┘   │
-│                                                                 │
-│  ┌──────────────┐  ┌──────────────┐  ┌─────────────────────┐   │
-│  │   Athena     │  │  BigQuery    │  │   Snowflake         │   │
-│  │  (via API)   │  │ (via API)    │  │   (via API)         │   │
-│  └──────────────┘  └──────────────┘  └─────────────────────┘   │
-└─────────────────────────────────────────────────────────────────┘
-                           │
-                           ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                  MONITORING & SECURITY                          │
-│                                                                 │
-│  ┌─────────────┐  ┌─────────────┐  ┌─────────────────────┐     │
-│  │ CloudWatch  │  │    X-Ray    │  │   Secrets Manager   │     │
-│  │   Metrics   │  │   Tracing   │  │   DB Credentials    │     │
-│  │   Alarms    │  │  APM Data   │  │   API Keys          │     │
-│  └─────────────┘  └─────────────┘  └─────────────────────┘     │
-│                                                                 │
-│  ┌─────────────┐  ┌─────────────┐  ┌─────────────────────┐     │
-│  │   WAF       │  │  Security   │  │   VPC Flow Logs     │     │
-│  │   Rules     │  │   Groups    │  │                     │     │
-│  └─────────────┘  └─────────────┘  └─────────────────────┘     │
-└─────────────────────────────────────────────────────────────────┘
+                Users
+                  │ HTTPS (analytics.company.com)
+                  ▼
+┌──────────────────────────────────────────────────────┐
+│ Public subnets, 2 AZs                                │
+│   Application Load Balancer        NAT gateway       │
+└─────────────────┬────────────────────────────────────┘
+                  │ HTTP 8088
+                  ▼
+┌──────────────────────────────────────────────────────┐
+│ App subnets: ECS Fargate cluster                     │
+│ ┌───────────────┐ ┌───────────────┐ ┌──────────────┐ │
+│ │ Web, 3-10     │ │ Worker, 2-6   │ │ Beat, 1      │ │
+│ │ gunicorn      │ │ Celery        │ │ scheduler    │ │
+│ └───────────────┘ └───────────────┘ └──────────────┘ │
+└─────────────────┬────────────────────────────────────┘
+                  │ PostgreSQL 5432, Redis 6379 (TLS)
+                  ▼
+┌──────────────────────────────────────────────────────┐
+│ Data subnets, no internet route                      │
+│ ┌────────────────────────┐ ┌───────────────────────┐ │
+│ │ RDS PostgreSQL         │ │ ElastiCache Redis     │ │
+│ │ Multi-AZ               │ │ primary + replica     │ │
+│ └────────────────────────┘ └───────────────────────┘ │
+└──────────────────────────────────────────────────────┘
 ```
 
-### System Workflow Analysis
+Web tasks and workers query the warehouses. Private ones need routing from the VPC; public ones such as BigQuery or Snowflake are reached through the NAT gateway.
 
-#### **User Request Flow**
-```
-Browser Request → Route53 DNS → ALB HTTPS Endpoint
-     ↓
-TLS Termination → Health Check → Select Healthy Fargate Task
-     ↓
-Superset Application → Query Metadata DB → Render Dashboard
-     ↓
-Execute Data Query → External Data Source → Process Results
-     ↓
-Cache Results → Return to User → Log Activity
-```
-
-#### **Dashboard Rendering Pipeline**
-```
-User Opens Dashboard → Load Definition from RDS
-     ↓
-Parse Chart Configurations → Generate SQL Queries
-     ↓
-Execute Against Data Sources → Aggregate Results
-     ↓
-Apply Transformations → Render Visualizations
-     ↓
-Cache for Performance → Stream to Browser
-```
-
-#### **Scaling Behavior**
-```
-Increased Load Detected → CloudWatch Alarm Triggered
-     ↓
-ECS Auto Scaling → Launch Additional Fargate Tasks
-     ↓
-Register with ALB → Begin Receiving Traffic
-     ↓
-Load Distributed → Monitor Performance → Adjust as Needed
-```
-
-## Technology Stack Deep Dive
-
-### **Why Multi-Instance Superset Deployment?**
-
-Running multiple Superset instances provides critical production benefits:
-
-| Aspect | Single Instance | Multi-Instance Architecture |
-|--------|----------------|----------------------------|
-| **Availability** | Single point of failure | Survives instance failures |
-| **Performance** | Limited by one container | Horizontal scaling for concurrent users |
-| **Maintenance** | Downtime for updates | Rolling deployments, zero downtime |
-| **Geographic Distribution** | Single region latency | Multi-region capability |
-| **Cost Optimization** | Over-provisioned for peak | Scale capacity with demand |
-
-**Deployment Strategy:**
+There are two query paths, and the difference explains the worker:
 
 ```
-Minimum Production Configuration:
-• 3 Superset instances (across 2+ AZs)
-• Each instance: 1 vCPU, 2GB RAM
-• Auto-scaling: 3-10 instances based on CPU/memory
-• Total capacity: Handle 50-500 concurrent users
+Chart on a dashboard (synchronous)
+  Browser → ALB → web → chart cache hit? → return
+                          └─ miss → warehouse → cache → return
+  Must finish inside the 60 s web timeout.
+
+SQL Lab with asynchronous execution enabled
+  Browser → ALB → web → enqueue in Redis → return at once
+  Worker  → warehouse → store result in Redis
+  Browser polls until the result is ready (limit here: 5 minutes)
 ```
 
-### **Database Architecture: PostgreSQL vs Alternatives**
+SQL Lab uses the second path only for connections where you enable **Asynchronous query execution** in the database's settings.
 
-Superset requires a relational database for metadata storage:
-
-| Database | Suitability | Production Considerations |
-|----------|------------|---------------------------|
-| **PostgreSQL (Recommended)** | ✅ Excellent | Best performance, full feature support |
-| **MySQL** | ✅ Good | Supported but less optimized |
-| **SQLite** | ❌ Development only | Not suitable for multi-instance deployments |
-| **Oracle/MSSQL** | ✅ Enterprise | Higher licensing costs |
-
-**PostgreSQL Design Decisions:**
-
-```typescript
-// RDS Configuration for Superset Metadata
-const database = new rds.DatabaseInstance(this, 'SupersetDB', {
-  engine: rds.DatabaseInstanceEngine.postgres({
-    version: rds.PostgresEngineVersion.VER_15,
-  }),
-  instanceType: ec2.InstanceType.of(
-    ec2.InstanceClass.R6G,  // Memory-optimized for caching
-    ec2.InstanceSize.LARGE   // 2 vCPU, 16GB RAM
-  ),
-  multiAz: true,  // Critical for HA
-  allocatedStorage: 100,  // Start with 100GB, auto-scale
-  maxAllocatedStorage: 500,  // Auto-scale up to 500GB
-  storageType: rds.StorageType.GP3,  // Modern SSD with better IOPS
-  backupRetention: Duration.days(7),
-  deleteProtection: true,  // Prevent accidental deletion
-  cloudwatchLogsExports: ['postgresql'],  // Export logs for analysis
-});
-```
-
-**Key Configuration Benefits:**
-- **Multi-AZ**: Automatic failover in 1-2 minutes during outages
-- **Memory-optimized instances**: Better query performance for metadata lookups
-- **GP3 storage**: 3000 IOPS baseline with ability to scale independently
-- **Auto-scaling storage**: Prevents out-of-space incidents
-- **Backup retention**: 7 days for disaster recovery
-
-### **Network Architecture: Multi-Tier VPC Design**
-
-The three-tier network design provides security and performance isolation:
+## Project Layout
 
 ```
-┌────────────────────────────────────────────────┐
-│ PUBLIC SUBNETS (Internet-Facing)               │
-│ • ALB endpoints                                │
-│ • NAT Gateways for egress                      │
-│ • Internet Gateway attached                    │
-└────────────────────────────────────────────────┘
-                    │
-┌────────────────────────────────────────────────┐
-│ PRIVATE SUBNETS (Application Tier)             │
-│ • ECS Fargate tasks                            │
-│ • No direct internet access                    │
-│ • Egress via NAT Gateway                       │
-└────────────────────────────────────────────────┘
-                    │
-┌────────────────────────────────────────────────┐
-│ PRIVATE SUBNETS (Database Tier)                │
-│ • RDS instances                                │
-│ • No internet access                           │
-│ • Security group restricted to app tier        │
-└────────────────────────────────────────────────┘
+superset-stack/
+├── bin/app.ts                 # stack parameters
+├── lib/superset-stack.ts      # all infrastructure
+├── superset-image/
+│   ├── Dockerfile             # official image + drivers + config
+│   └── superset_config.py
+└── lambda/migrate/index.py    # runs the migration task and waits
 ```
 
-**Security Group Rules:**
+## Step 1: Build the Image
 
-| Source | Destination | Port | Purpose |
-|--------|------------|------|---------|
-| Internet | ALB | 443 | HTTPS traffic |
-| ALB | ECS Tasks | 8088 | Superset web UI |
-| ECS Tasks | RDS | 5432 | PostgreSQL connection |
-| ECS Tasks | Internet | 443 | External data sources |
+```dockerfile
+# superset-image/Dockerfile
+FROM apache/superset:6.1.0
 
-## CDK Infrastructure Implementation
-
-### Core Stack Architecture
-
-The infrastructure follows modular CDK patterns for reusability and maintainability:
-
-```typescript
-// Essential VPC setup with proper network isolation
-const vpc = new ec2.Vpc(this, 'SupersetVpc', {
-  maxAzs: 2,  // Multi-AZ for high availability
-  natGateways: 1,  // Cost optimization: single NAT for non-prod
-  subnetConfiguration: [
-    {
-      name: 'Public',
-      subnetType: ec2.SubnetType.PUBLIC,
-      cidrMask: 24,
-    },
-    {
-      name: 'Private',
-      subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS,
-      cidrMask: 24,
-    },
-    {
-      name: 'Isolated',
-      subnetType: ec2.SubnetType.PRIVATE_ISOLATED,
-      cidrMask: 24,
-    },
-  ],
-});
-
-// RDS PostgreSQL for metadata storage
-const dbSecurityGroup = new ec2.SecurityGroup(this, 'DBSecurityGroup', {
-  vpc: vpc,
-  description: 'Security group for Superset RDS instance',
-  allowAllOutbound: false,  // Least privilege
-});
-
-const database = new rds.DatabaseInstance(this, 'SupersetDatabase', {
-  engine: rds.DatabaseInstanceEngine.postgres({
-    version: rds.PostgresEngineVersion.VER_15,
-  }),
-  instanceType: ec2.InstanceType.of(
-    ec2.InstanceClass.R6G,
-    ec2.InstanceSize.LARGE
-  ),
-  vpc: vpc,
-  vpcSubnets: {
-    subnetType: ec2.SubnetType.PRIVATE_ISOLATED,  // Maximum isolation
-  },
-  multiAz: true,
-  allocatedStorage: 100,
-  maxAllocatedStorage: 500,
-  storageType: rds.StorageType.GP3,
-  storageEncrypted: true,
-  backupRetention: Duration.days(7),
-  deleteProtection: true,
-  securityGroups: [dbSecurityGroup],
-  credentials: rds.Credentials.fromGeneratedSecret('superset_admin', {
-    secretName: 'superset/db-credentials',
-  }),
-  cloudwatchLogsExports: ['postgresql'],
-  enablePerformanceInsights: true,
-  performanceInsightRetention: rds.PerformanceInsightRetention.DEFAULT,
-});
+USER root
+# The published image ships without database drivers. Add psycopg2 for the
+# metadata database, plus one driver per warehouse you query.
+RUN . /app/.venv/bin/activate && uv pip install psycopg2-binary
+COPY superset_config.py /app/pythonpath/superset_config.py
+USER superset
 ```
 
-**Infrastructure Design Principles:**
-- **Defense in depth**: Multiple security layers (network, IAM, security groups)
-- **High availability**: Multi-AZ deployment for both compute and database
-- **Observability**: CloudWatch integration at every layer
-- **Cost optimization**: Right-sized instances with auto-scaling
+Pin the version. With `:latest`, a routine task replacement can bring in a release whose schema your database does not have yet.
 
-### ECS Cluster and Service Configuration
-
-The ECS service manages Superset containers with intelligent orchestration:
-
-```typescript
-// ECS cluster for Superset application
-const cluster = new ecs.Cluster(this, 'SupersetCluster', {
-  vpc: vpc,
-  clusterName: 'superset-production',
-  containerInsights: true,  // Enhanced CloudWatch monitoring
-});
-
-// Task definition for Superset
-const taskDefinition = new ecs.FargateTaskDefinition(this, 'SupersetTask', {
-  cpu: 1024,  // 1 vCPU
-  memoryLimitMiB: 2048,  // 2GB RAM
-  family: 'superset-app',
-});
-
-// Superset container configuration
-const supersetContainer = taskDefinition.addContainer('SupersetContainer', {
-  // Pin an explicit release tag in production instead of :latest
-  image: ecs.ContainerImage.fromRegistry('apache/superset:latest'),
-  logging: ecs.LogDrivers.awsLogs({
-    streamPrefix: 'superset',
-    logRetention: logs.RetentionDays.ONE_WEEK,
-  }),
-  environment: {
-    SUPERSET_ENV: 'production',
-    REDIS_HOST: redisCluster.attrRedisEndpointAddress,
-    REDIS_PORT: redisCluster.attrRedisEndpointPort,
-  },
-  secrets: {
-    DATABASE_URL: ecs.Secret.fromSecretsManager(database.secret!),
-    SECRET_KEY: ecs.Secret.fromSecretsManager(supersetSecretKey),
-  },
-  healthCheck: {
-    command: ['CMD-SHELL', 'curl -f http://localhost:8088/health || exit 1'],
-    interval: Duration.seconds(30),
-    timeout: Duration.seconds(5),
-    retries: 3,
-    startPeriod: Duration.seconds(60),
-  },
-  portMappings: [{
-    containerPort: 8088,
-    protocol: ecs.Protocol.TCP,
-  }],
-});
-
-// Application Load Balancer
-const alb = new elbv2.ApplicationLoadBalancer(this, 'SupersetALB', {
-  vpc: vpc,
-  internetFacing: true,
-  vpcSubnets: {
-    subnetType: ec2.SubnetType.PUBLIC,
-  },
-  securityGroup: albSecurityGroup,
-});
-
-// HTTPS listener with ACM certificate
-const httpsListener = alb.addListener('HttpsListener', {
-  port: 443,
-  protocol: elbv2.ApplicationProtocol.HTTPS,
-  certificates: [certificate],
-  defaultAction: elbv2.ListenerAction.fixedResponse(404),
-});
-
-// ECS Fargate service with load balancing
-const service = new ecs.FargateService(this, 'SupersetService', {
-  cluster: cluster,
-  taskDefinition: taskDefinition,
-  desiredCount: 3,  // Minimum 3 instances for HA
-  minHealthyPercent: 50,  // Allow rolling updates
-  maxHealthyPercent: 200,  // Can temporarily double capacity during deployments
-  assignPublicIp: false,  // Private subnets only
-  vpcSubnets: {
-    subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS,
-  },
-  securityGroups: [appSecurityGroup],
-  cloudMapOptions: {
-    name: 'superset',
-    dnsRecordType: servicediscovery.DnsRecordType.A,
-  },
-  enableExecuteCommand: true,  // Enable ECS Exec for debugging
-});
-
-// Register service with load balancer
-const targetGroup = httpsListener.addTargets('SupersetTargets', {
-  targets: [service],
-  port: 8088,
-  protocol: elbv2.ApplicationProtocol.HTTP,
-  healthCheck: {
-    path: '/health',
-    interval: Duration.seconds(30),
-    timeout: Duration.seconds(5),
-    healthyThresholdCount: 2,
-    unhealthyThresholdCount: 3,
-  },
-  deregistrationDelay: Duration.seconds(30),  // Graceful shutdown
-  stickinessCookieDuration: Duration.hours(1),  // Session affinity
-});
-
-// Auto-scaling configuration
-const scaling = service.autoScaleTaskCount({
-  minCapacity: 3,
-  maxCapacity: 10,
-});
-
-scaling.scaleOnCpuUtilization('CpuScaling', {
-  targetUtilizationPercent: 70,
-  scaleInCooldown: Duration.seconds(300),
-  scaleOutCooldown: Duration.seconds(60),
-});
-
-scaling.scaleOnMemoryUtilization('MemoryScaling', {
-  targetUtilizationPercent: 80,
-  scaleInCooldown: Duration.seconds(300),
-  scaleOutCooldown: Duration.seconds(60),
-});
-```
-
-**Service Configuration Highlights:**
-- **Rolling deployments**: Zero-downtime updates with health checks
-- **Auto-scaling**: CPU and memory-based scaling for efficiency
-- **Health monitoring**: ALB removes unhealthy instances automatically
-- **Session affinity**: Sticky sessions for better user experience
-- **Execute command enabled**: Debugging access without SSH
-
-### Superset Initialization and Configuration
-
-Superset requires initialization tasks for first-time setup:
-
-```typescript
-// One-time initialization task
-const initTaskDefinition = new ecs.FargateTaskDefinition(this, 'InitTask', {
-  cpu: 512,
-  memoryLimitMiB: 1024,
-});
-
-const initContainer = initTaskDefinition.addContainer('InitContainer', {
-  // Pin the same explicit version tag as the web service (never :latest), so a
-  // redeploy cannot silently run a schema-changing \`db upgrade\`
-  image: ecs.ContainerImage.fromRegistry('apache/superset:latest'),
-  command: [
-    '/bin/bash',
-    '-c',
-    `
-    # Initialize Superset database schema
-    superset db upgrade
-
-    # Create admin user
-    superset fab create-admin \
-      --username admin \
-      --firstname Admin \
-      --lastname User \
-      --email admin@example.com \
-      --password "\$ADMIN_PASSWORD"
-    # ^ Escaped on purpose: an unescaped \${ADMIN_PASSWORD} inside a TypeScript
-    #   template literal is interpolated at synth time, which would write the
-    #   password in plain text into the CloudFormation template. Escaped, the
-    #   shell reads it at runtime from the Secrets Manager-injected env var below.
-
-    # Initialize Superset
-    superset init
-
-    # Do not run \`superset load_examples\` in production: it loads demo
-    # datasets and dashboards into the metadata DB.
-    `
-  ],
-  logging: ecs.LogDrivers.awsLogs({
-    streamPrefix: 'superset-init',
-  }),
-  secrets: {
-    DATABASE_URL: ecs.Secret.fromSecretsManager(database.secret!),
-    ADMIN_PASSWORD: ecs.Secret.fromSecretsManager(adminPasswordSecret),
-  },
-});
-
-// Run initialization via Lambda custom resource
-new cr.AwsCustomResource(this, 'SupersetInit', {
-  onCreate: {
-    service: 'ECS',
-    action: 'runTask',
-    parameters: {
-      cluster: cluster.clusterName,
-      taskDefinition: initTaskDefinition.taskDefinitionArn,
-      launchType: 'FARGATE',
-      networkConfiguration: {
-        awsvpcConfiguration: {
-          subnets: vpc.privateSubnets.map(s => s.subnetId),
-          securityGroups: [appSecurityGroup.securityGroupId],
-        },
-      },
-    },
-    physicalResourceId: cr.PhysicalResourceId.of('superset-init'),
-  },
-  policy: cr.AwsCustomResourcePolicy.fromSdkCalls({
-    resources: cr.AwsCustomResourcePolicy.ANY_RESOURCE,
-  }),
-});
-```
-
-## Advanced Features: Redis Cache Layer
-
-For production performance, add Redis caching:
-
-```typescript
-// ElastiCache Redis for query caching
-const cacheSubnetGroup = new elasticache.CfnSubnetGroup(this, 'CacheSubnetGroup', {
-  description: 'Subnet group for Superset Redis cache',
-  subnetIds: vpc.privateSubnets.map(s => s.subnetId),
-});
-
-const cacheSecurityGroup = new ec2.SecurityGroup(this, 'CacheSecurityGroup', {
-  vpc: vpc,
-  description: 'Security group for Redis cache',
-});
-
-cacheSecurityGroup.addIngressRule(
-  appSecurityGroup,
-  ec2.Port.tcp(6379),
-  'Allow Redis access from Superset'
-);
-
-const redisCluster = new elasticache.CfnReplicationGroup(this, 'RedisCluster', {
-  replicationGroupDescription: 'Superset query cache',
-  engine: 'redis',
-  engineVersion: '7.0',
-  cacheNodeType: 'cache.r6g.large',
-  numCacheClusters: 2,  // Primary + replica
-  automaticFailoverEnabled: true,
-  multiAzEnabled: true,
-  cacheSubnetGroupName: cacheSubnetGroup.ref,
-  securityGroupIds: [cacheSecurityGroup.securityGroupId],
-  atRestEncryptionEnabled: true,
-  transitEncryptionEnabled: true,
-});
-```
-
-**Caching Strategy Benefits:**
-- **Query performance**: 10-100x speedup for repeated queries
-- **Database load reduction**: Fewer hits to data sources
-- **Cost optimization**: Reduce compute costs on data warehouses
-- **User experience**: Near-instant dashboard loads for cached data
-
-## Security Architecture
-
-### **Multi-Layer Security Strategy**
-
-| Layer | Protection Mechanism | Implementation |
-|-------|---------------------|----------------|
-| **Network** | VPC isolation, security groups | Private subnets, least privilege rules |
-| **Transport** | TLS encryption | ACM certificates on ALB |
-| **Data** | Encryption at rest | RDS and EBS encryption |
-| **Application** | Role-based access control | Superset RBAC + IAM |
-| **Secrets** | Centralized management | Secrets Manager integration |
-| **Audit** | Comprehensive logging | CloudTrail + CloudWatch Logs |
-
-### **IAM Permission Model**
-
-```typescript
-// ECS task role with minimal permissions
-const taskRole = new iam.Role(this, 'SupersetTaskRole', {
-  assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
-  inlinePolicies: {
-    'SecretsAccess': new iam.PolicyDocument({
-      statements: [
-        new iam.PolicyStatement({
-          actions: ['secretsmanager:GetSecretValue'],
-          resources: [
-            database.secret!.secretArn,
-            supersetSecretKey.secretArn,
-          ],
-        }),
-      ],
-    }),
-    'CloudWatchLogs': new iam.PolicyDocument({
-      statements: [
-        new iam.PolicyStatement({
-          actions: [
-            'logs:CreateLogStream',
-            'logs:PutLogEvents',
-          ],
-          resources: ['*'],
-        }),
-      ],
-    }),
-  },
-});
-
-// Execution role for pulling container images
-const executionRole = new iam.Role(this, 'SupersetExecutionRole', {
-  assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
-  managedPolicies: [
-    iam.ManagedPolicy.fromAwsManagedPolicyName(
-      'service-role/AmazonECSTaskExecutionRolePolicy'
-    ),
-  ],
-});
-```
-
-### **Superset Application Security**
+Superset does not read a `DATABASE_URL` environment variable, and the RDS secret is a JSON document rather than a URL. The config file therefore assembles the connection string from separate fields:
 
 ```python
-# superset_config.py - Production security settings
+# superset-image/superset_config.py
+import os
+from urllib.parse import quote
 
-# Secret key for session encryption
-SECRET_KEY = os.environ.get('SECRET_KEY')
+from cachelib.redis import RedisCache
+from celery.schedules import crontab
 
-# CSRF protection
-WTF_CSRF_ENABLED = True
-WTF_CSRF_TIME_LIMIT = None
+SECRET_KEY = os.environ['SUPERSET_SECRET_KEY']
 
-# Authentication method
-AUTH_TYPE = AUTH_DB  # Database authentication
-# AUTH_TYPE = AUTH_OAUTH  # Or OAuth for enterprise SSO
+# --- Metadata database ---
+SQLALCHEMY_DATABASE_URI = (
+    f"postgresql+psycopg2://{os.environ['DB_USER']}:"
+    f"{quote(os.environ['DB_PASSWORD'], safe='')}@"
+    f"{os.environ['DB_HOST']}:{os.environ['DB_PORT']}/{os.environ['DB_NAME']}"
+    '?sslmode=require'
+)
+SQLALCHEMY_ENGINE_OPTIONS = {
+    'pool_size': 5,
+    'max_overflow': 10,
+    'pool_recycle': 3600,
+    'pool_pre_ping': True,  # drop connections that died in a failover
+}
 
-# Row-level security
-ROW_LEVEL_SECURITY = True
+# --- Redis: broker, caches and SQL Lab results ---
+REDIS_HOST = os.environ['REDIS_HOST']
+REDIS_PORT = int(os.environ['REDIS_PORT'])
+REDIS_TOKEN = os.environ['REDIS_AUTH_TOKEN']
 
-# SQL Lab settings
-SQLLAB_ASYNC_TIME_LIMIT_SEC = 300  # 5 minute query timeout
-SQLLAB_QUERY_COST_ESTIMATE_TIMEOUT = 10
 
-# Rate limiting
-RATELIMIT_ENABLED = True
-RATELIMIT_APPLICATION = "10 per second"
+def redis_url(db):
+    return (f'rediss://:{quote(REDIS_TOKEN, safe="")}@{REDIS_HOST}:{REDIS_PORT}/{db}'
+            '?ssl_cert_reqs=required')
 
-# Data source connection encryption
-SQLALCHEMY_DATABASE_URI_REQUIRE_SSL = True
-```
 
-## Monitoring and Observability
-
-### **Comprehensive Monitoring Dashboard**
-
-```typescript
-// CloudWatch dashboard for Superset operations
-const dashboard = new cloudwatch.Dashboard(this, 'SupersetDashboard', {
-  dashboardName: 'Superset-Production-Metrics',
-});
-
-// ECS service metrics
-dashboard.addWidgets(
-  new cloudwatch.GraphWidget({
-    title: 'ECS Service Health',
-    left: [
-      service.metricCpuUtilization(),
-      service.metricMemoryUtilization(),
-    ],
-    right: [
-      service.metricRunningTaskCount(),
-    ],
-  }),
-  new cloudwatch.GraphWidget({
-    title: 'ALB Performance',
-    left: [
-      alb.metricRequestCount(),
-      alb.metricTargetResponseTime(),
-    ],
-    right: [
-      alb.metricHttpCodeTarget(elbv2.HttpCodeTarget.TARGET_2XX_COUNT),
-      alb.metricHttpCodeTarget(elbv2.HttpCodeTarget.TARGET_5XX_COUNT),
-    ],
-  })
-);
-
-// RDS database metrics
-dashboard.addWidgets(
-  new cloudwatch.GraphWidget({
-    title: 'Database Performance',
-    left: [
-      database.metricCPUUtilization(),
-      database.metricDatabaseConnections(),
-    ],
-    right: [
-      database.metricReadLatency(),
-      database.metricWriteLatency(),
-    ],
-  })
-);
-
-// Custom application metrics
-const dashboardLoadTime = new cloudwatch.Metric({
-  namespace: 'Superset/Application',
-  metricName: 'DashboardLoadTime',
-  statistic: 'Average',
-  period: Duration.minutes(5),
-});
-
-const queryExecutionTime = new cloudwatch.Metric({
-  namespace: 'Superset/Application',
-  metricName: 'QueryExecutionTime',
-  statistic: 'Average',
-  period: Duration.minutes(5),
-});
-```
-
-### **Alerting Configuration**
-
-```typescript
-// SNS topic for operational alerts
-const alertTopic = new sns.Topic(this, 'SupersetAlerts', {
-  displayName: 'Superset Production Alerts',
-});
-
-alertTopic.addSubscription(
-  new subscriptions.EmailSubscription('ops-team@example.com')
-);
-
-// Critical alerts
-new cloudwatch.Alarm(this, 'HighErrorRate', {
-  metric: alb.metricHttpCodeTarget(
-    elbv2.HttpCodeTarget.TARGET_5XX_COUNT
-  ),
-  threshold: 10,
-  evaluationPeriods: 2,
-  alarmDescription: 'High 5XX error rate from Superset',
-  actionsEnabled: true,
-}).addAlarmAction(new cloudwatch_actions.SnsAction(alertTopic));
-
-new cloudwatch.Alarm(this, 'DatabaseHighCPU', {
-  metric: database.metricCPUUtilization(),
-  threshold: 80,
-  evaluationPeriods: 3,
-  alarmDescription: 'Database CPU usage above 80%',
-}).addAlarmAction(new cloudwatch_actions.SnsAction(alertTopic));
-
-new cloudwatch.Alarm(this, 'NoHealthyTasks', {
-  metric: service.metricRunningTaskCount(),
-  threshold: 2,
-  comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
-  evaluationPeriods: 2,
-  alarmDescription: 'Less than 2 healthy Superset tasks running',
-}).addAlarmAction(new cloudwatch_actions.SnsAction(alertTopic));
-
-// Performance degradation alerts
-new cloudwatch.Alarm(this, 'HighResponseTime', {
-  metric: alb.metricTargetResponseTime(),
-  threshold: 2,  // 2 second response time threshold
-  evaluationPeriods: 3,
-  alarmDescription: 'ALB response time exceeds 2 seconds',
-}).addAlarmAction(new cloudwatch_actions.SnsAction(alertTopic));
-```
-
-## Cost Analysis and Optimization
-
-### **Detailed Cost Breakdown**
-
-Production Superset deployment monthly costs:
-
-| Service | Configuration | Monthly Cost | Percentage |
-|---------|--------------|--------------|------------|
-| **ECS Fargate** | 3 tasks (1 vCPU, 2GB) 24/7 | ~$105 | 48% |
-| **RDS PostgreSQL** | db.r6g.large Multi-AZ | ~$85 | 39% |
-| **Application Load Balancer** | Standard ALB | ~$20 | 9% |
-| **NAT Gateway** | 1 NAT + data transfer | ~$35 | 16% |
-| **ElastiCache Redis** | cache.r6g.large (optional) | ~$100 | - |
-| **Data Transfer** | Outbound to internet | Variable | - |
-| **CloudWatch** | Logs and metrics | ~$10 | 5% |
-| **Route53** | Hosted zone + queries | ~$1 | <1% |
-| **Total (without Redis)** | - | **~$220/month** | 100% |
-| **Total (with Redis)** | - | **~$320/month** | - |
-
-### **Cost Optimization Strategies**
-
-**1. Right-Size Resources Based on Usage**
-
-| Environment | ECS Tasks | RDS Instance | Monthly Cost |
-|------------|-----------|--------------|--------------|
-| **Development** | 1 task (0.5 vCPU, 1GB) | db.t4g.medium | ~$60 |
-| **Staging** | 2 tasks (1 vCPU, 2GB) | db.t4g.large | ~$120 |
-| **Production** | 3-10 tasks (1 vCPU, 2GB) | db.r6g.large | ~$220 |
-
-**2. Use Savings Plans and Reserved Capacity**
-
-```typescript
-// For predictable workloads, use Fargate Spot for non-critical tasks
-const service = new ecs.FargateService(this, 'SupersetService', {
-  cluster: cluster,
-  taskDefinition: taskDefinition,
-  capacityProviderStrategies: [
-    {
-      capacityProvider: 'FARGATE_SPOT',
-      weight: 2,  // 67% Spot
-      base: 1,    // Always 1 on-demand
-    },
-    {
-      capacityProvider: 'FARGATE',
-      weight: 1,  // 33% On-demand
-    },
-  ],
-});
-// Potential savings: 50-70% on Fargate costs
-```
-
-**3. Implement Lifecycle Policies**
-
-```typescript
-// Auto-delete old CloudWatch logs
-const logGroup = new logs.LogGroup(this, 'SupersetLogs', {
-  retention: logs.RetentionDays.ONE_WEEK,  // Adjust based on compliance
-});
-
-// RDS automated backups with lifecycle
-const database = new rds.DatabaseInstance(this, 'SupersetDB', {
-  backupRetention: Duration.days(7),  // Balance cost vs recovery needs
-  preferredBackupWindow: '03:00-04:00',  // Off-peak hours
-});
-```
-
-**4. Schedule Non-Production Environments**
-
-```bash
-# Lambda function to stop/start ECS services
-# Save ~60% on dev/staging by running 12 hours/day instead of 24/7
-
-# Stop at 8 PM
-aws ecs update-service --cluster superset-dev \
-  --service superset-service --desired-count 0
-
-# Start at 8 AM
-aws ecs update-service --cluster superset-dev \
-  --service superset-service --desired-count 1
-```
-
-### **Cost vs. Performance Tradeoffs**
-
-| Configuration | Cost | Performance | Use Case |
-|--------------|------|-------------|----------|
-| **Minimal** | $60/month | Single instance, small DB | POC/Demo |
-| **Standard** | $220/month | 3 instances, HA DB | Small teams (<50 users) |
-| **Enhanced** | $320/month | Auto-scale, Redis cache | Medium teams (50-200 users) |
-| **Enterprise** | $1000+/month | Multi-region, read replicas | Large orgs (500+ users) |
-
-## Deployment Strategy and Operations
-
-### **Initial Deployment Workflow**
-
-```bash
-# 1. Install dependencies
-npm install
-
-# 2. Configure deployment parameters
-export AWS_REGION=us-east-1
-export DOMAIN_NAME=analytics.company.com
-export CERTIFICATE_ARN=arn:aws:acm:...
-
-# 3. Bootstrap CDK (first-time only)
-cdk bootstrap aws://ACCOUNT_ID/us-east-1
-
-# 4. Deploy infrastructure
-cdk deploy SupersetStack
-
-# 5. Get ALB DNS name
-aws elbv2 describe-load-balancers \
-  --query 'LoadBalancers[0].DNSName' \
-  --output text
-
-# 6. Configure DNS (Route53 or external)
-# Point analytics.company.com to ALB DNS
-
-# 7. Initialize Superset (automatic via custom resource)
-# Admin credentials stored in Secrets Manager
-
-# 8. Access Superset
-# https://analytics.company.com
-```
-
-### **Configuration Management**
-
-Environment-specific configurations using CDK context:
-
-```json
-// cdk.json
-{
-  "context": {
-    "dev": {
-      "instanceCount": 1,
-      "instanceType": "t3.small",
-      "dbInstanceType": "db.t4g.medium",
-      "enableRedis": false,
-      "domainName": "dev-analytics.company.com"
-    },
-    "prod": {
-      "instanceCount": 3,
-      "instanceType": "t3.medium",
-      "dbInstanceType": "db.r6g.large",
-      "enableRedis": true,
-      "multiAz": true,
-      "domainName": "analytics.company.com"
+def redis_cache(prefix, timeout):
+    return {
+        'CACHE_TYPE': 'RedisCache',
+        'CACHE_REDIS_URL': redis_url(1),
+        'CACHE_KEY_PREFIX': prefix,
+        'CACHE_DEFAULT_TIMEOUT': timeout,
     }
+
+
+CACHE_CONFIG = redis_cache('superset_meta_', 3600)
+DATA_CACHE_CONFIG = redis_cache('superset_data_', 3600)
+FILTER_STATE_CACHE_CONFIG = redis_cache('superset_filter_', 86400)
+EXPLORE_FORM_DATA_CACHE_CONFIG = redis_cache('superset_explore_', 86400)
+RESULTS_BACKEND = RedisCache(
+    host=REDIS_HOST, port=REDIS_PORT, password=REDIS_TOKEN, db=2,
+    key_prefix='superset_results_', ssl=True,
+)
+RATELIMIT_STORAGE_URI = redis_url(3)  # share rate limits between web tasks
+
+
+class CeleryConfig:
+    broker_url = redis_url(0)
+    result_backend = redis_url(0)
+    imports = (
+        'superset.sql_lab',
+        'superset.tasks.scheduler',
+        'superset.tasks.thumbnails',
+        'superset.tasks.cache',
+    )
+    worker_prefetch_multiplier = 1
+    beat_schedule = {
+        'reports.scheduler': {
+            'task': 'reports.scheduler',
+            'schedule': crontab(minute='*', hour='*'),
+        },
+        'reports.prune_log': {
+            'task': 'reports.prune_log',
+            'schedule': crontab(minute=0, hour=0),
+        },
+    }
+
+
+CELERY_CONFIG = CeleryConfig
+SQLLAB_ASYNC_TIME_LIMIT_SEC = 300  # kill async SQL Lab queries after 5 minutes
+
+# --- Running behind the ALB ---
+# The ALB sets X-Forwarded-For, -Proto and -Port. It passes X-Forwarded-Host and
+# X-Forwarded-Prefix through from the client, so do not trust those two.
+ENABLE_PROXY_FIX = True
+PROXY_FIX_CONFIG = {'x_for': 1, 'x_proto': 1, 'x_host': 0, 'x_port': 1, 'x_prefix': 0}
+SESSION_COOKIE_SECURE = True
+
+FEATURE_FLAGS = {'ALERT_REPORTS': True}
+```
+
+Three settings are easy to miss:
+
+- **`FILTER_STATE_CACHE_CONFIG` and `EXPLORE_FORM_DATA_CACHE_CONFIG`** are required by Superset. If you leave them out, it stores that state in the metadata database.
+- **`ssl_cert_reqs=required`** has to appear in a `rediss://` URL, or Celery refuses to start.
+- **`ENABLE_PROXY_FIX`** lets Superset know that the original request was HTTPS, because TLS ends at the load balancer.
+
+`ALERT_REPORTS` turns the feature on, but delivery needs more: SMTP or Slack settings, `WEBDRIVER_BASEURL`, and a headless browser in the image. The [Superset Docker guide](https://superset.apache.org/docs/installation/docker-builds) shows the browser installation.
+
+## Step 2: Run Migrations Before the Services
+
+Calling `ecs:RunTask` from a plain `AwsCustomResource` returns as soon as the task is *requested*, so web tasks would start against an empty database and a failed migration would go unnoticed. This function pair starts the task and then reports whether it finished:
+
+```python
+# lambda/migrate/index.py
+import boto3
+
+ecs = boto3.client('ecs')
+
+
+def on_event(event, context):
+    """Start the migration task. Runs on create and whenever its definition changes."""
+    if event['RequestType'] == 'Delete':
+        return {'PhysicalResourceId': event['PhysicalResourceId']}
+
+    props = event['ResourceProperties']
+    response = ecs.run_task(
+        cluster=props['Cluster'],
+        taskDefinition=props['TaskDefinition'],
+        launchType='FARGATE',
+        networkConfiguration={'awsvpcConfiguration': {
+            'subnets': props['Subnets'],
+            'securityGroups': props['SecurityGroups'],
+            'assignPublicIp': 'DISABLED',
+        }},
+    )
+    if response['failures']:
+        raise RuntimeError(f'run_task failed: {response["failures"]}')
+    return {
+        'PhysicalResourceId': 'superset-migration',
+        'Data': {'TaskArn': response['tasks'][0]['taskArn']},
+    }
+
+
+def is_complete(event, context):
+    """Polled by CloudFormation until the task stops; a non-zero exit fails the deploy."""
+    if event['RequestType'] == 'Delete':
+        return {'IsComplete': True}
+
+    task = ecs.describe_tasks(
+        cluster=event['ResourceProperties']['Cluster'],
+        tasks=[event['Data']['TaskArn']],
+    )['tasks'][0]
+    if task['lastStatus'] != 'STOPPED':
+        return {'IsComplete': False}
+    if task['containers'][0].get('exitCode') != 0:
+        raise RuntimeError(f'migration failed: {task.get("stoppedReason")}')
+    return {'IsComplete': True}
+```
+
+The custom resource receives the task definition ARN. A new image produces a new ARN, which makes CloudFormation run the migration again before it updates the services. If the migration fails, the deployment stops and the old version keeps running.
+
+## Step 3: The CDK Stack
+
+```typescript
+// lib/superset-stack.ts
+import * as cdk from 'aws-cdk-lib';
+import { Construct } from 'constructs';
+import * as acm from 'aws-cdk-lib/aws-certificatemanager';
+import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
+import * as cwActions from 'aws-cdk-lib/aws-cloudwatch-actions';
+import * as cr from 'aws-cdk-lib/custom-resources';
+import * as ec2 from 'aws-cdk-lib/aws-ec2';
+import * as ecrAssets from 'aws-cdk-lib/aws-ecr-assets';
+import * as ecs from 'aws-cdk-lib/aws-ecs';
+import * as elasticache from 'aws-cdk-lib/aws-elasticache';
+import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
+import * as iam from 'aws-cdk-lib/aws-iam';
+import * as lambda from 'aws-cdk-lib/aws-lambda';
+import * as logs from 'aws-cdk-lib/aws-logs';
+import * as rds from 'aws-cdk-lib/aws-rds';
+import * as route53 from 'aws-cdk-lib/aws-route53';
+import * as targets from 'aws-cdk-lib/aws-route53-targets';
+import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
+import * as sns from 'aws-cdk-lib/aws-sns';
+import * as subscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
+
+export interface SupersetStackProps extends cdk.StackProps {
+  zoneName: string;    // existing public hosted zone, e.g. company.com
+  domainName: string;  // e.g. analytics.company.com
+  alertEmail: string;
+}
+
+export class SupersetStack extends cdk.Stack {
+  constructor(scope: Construct, id: string, props: SupersetStackProps) {
+    super(scope, id, props);
+
+    // --- Network ---
+    const vpc = new ec2.Vpc(this, 'Vpc', {
+      maxAzs: 2,
+      natGateways: 1, // cheaper, but one AZ outage cuts egress for both
+      subnetConfiguration: [
+        { name: 'Public', subnetType: ec2.SubnetType.PUBLIC, cidrMask: 24 },
+        { name: 'App', subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS, cidrMask: 24 },
+        { name: 'Data', subnetType: ec2.SubnetType.PRIVATE_ISOLATED, cidrMask: 24 },
+      ],
+    });
+    const appSg = new ec2.SecurityGroup(this, 'AppSg', { vpc });
+    const cacheSg = new ec2.SecurityGroup(this, 'CacheSg', { vpc, allowAllOutbound: false });
+    cacheSg.addIngressRule(appSg, ec2.Port.tcp(6379), 'Redis from Superset');
+
+    // --- Secrets ---
+    const randomSecret = (name: string) => new secretsmanager.Secret(this, name, {
+      generateSecretString: { passwordLength: 48, excludePunctuation: true },
+    });
+    const secretKey = randomSecret('SupersetSecretKey');
+    const adminPassword = randomSecret('AdminPassword');
+    const redisToken = randomSecret('RedisAuthToken');
+
+    // --- Metadata database ---
+    const database = new rds.DatabaseInstance(this, 'MetadataDb', {
+      engine: rds.DatabaseInstanceEngine.postgres({
+        version: rds.PostgresEngineVersion.VER_16,
+      }),
+      instanceType: ec2.InstanceType.of(ec2.InstanceClass.R6G, ec2.InstanceSize.LARGE),
+      vpc,
+      vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },
+      databaseName: 'superset',
+      credentials: rds.Credentials.fromGeneratedSecret('superset_admin'),
+      multiAz: true,
+      storageType: rds.StorageType.GP3,
+      allocatedStorage: 100,
+      maxAllocatedStorage: 500,
+      storageEncrypted: true,
+      backupRetention: cdk.Duration.days(7),
+      deletionProtection: true,
+      cloudwatchLogsExports: ['postgresql'],
+    });
+    database.connections.allowDefaultPortFrom(appSg, 'PostgreSQL from Superset');
+
+    // --- Redis ---
+    const redis = new elasticache.CfnReplicationGroup(this, 'Redis', {
+      replicationGroupDescription: 'Superset cache and Celery broker',
+      engine: 'redis',
+      engineVersion: '7.1',
+      cacheNodeType: 'cache.r6g.large',
+      numCacheClusters: 2, // primary + replica
+      automaticFailoverEnabled: true,
+      multiAzEnabled: true,
+      cacheSubnetGroupName: new elasticache.CfnSubnetGroup(this, 'CacheSubnets', {
+        description: 'Superset Redis',
+        subnetIds: vpc.selectSubnets({
+          subnetType: ec2.SubnetType.PRIVATE_ISOLATED,
+        }).subnetIds,
+      }).ref,
+      securityGroupIds: [cacheSg.securityGroupId],
+      atRestEncryptionEnabled: true,
+      transitEncryptionEnabled: true,
+      // Synthesizes to a {{resolve:secretsmanager:...}} reference, not the value
+      authToken: redisToken.secretValue.unsafeUnwrap(),
+    });
+
+    // --- One image, four roles: web, worker, beat, migration ---
+    const cluster = new ecs.Cluster(this, 'Cluster', {
+      vpc,
+      containerInsightsV2: ecs.ContainerInsights.ENABLED,
+    });
+    const image = ecs.ContainerImage.fromAsset('superset-image', {
+      platform: ecrAssets.Platform.LINUX_AMD64,
+    });
+    const logGroup = new logs.LogGroup(this, 'Logs', {
+      retention: logs.RetentionDays.ONE_MONTH,
+    });
+
+    const supersetTask = (
+      name: string, cpu: number, memoryLimitMiB: number,
+      container: Partial<ecs.ContainerDefinitionOptions> = {},
+    ) => {
+      const task = new ecs.FargateTaskDefinition(this, `${name}Task`, { cpu, memoryLimitMiB });
+      task.addContainer('superset', {
+        image,
+        logging: ecs.LogDrivers.awsLogs({ streamPrefix: name.toLowerCase(), logGroup }),
+        environment: {
+          DB_HOST: database.dbInstanceEndpointAddress,
+          DB_PORT: database.dbInstanceEndpointPort,
+          DB_NAME: 'superset',
+          REDIS_HOST: redis.attrPrimaryEndPointAddress,
+          REDIS_PORT: redis.attrPrimaryEndPointPort,
+        },
+        ...container,
+        secrets: {
+          SUPERSET_SECRET_KEY: ecs.Secret.fromSecretsManager(secretKey),
+          DB_USER: ecs.Secret.fromSecretsManager(database.secret!, 'username'),
+          DB_PASSWORD: ecs.Secret.fromSecretsManager(database.secret!, 'password'),
+          REDIS_AUTH_TOKEN: ecs.Secret.fromSecretsManager(redisToken),
+          ...container.secrets,
+        },
+      });
+      return task;
+    };
+
+    // --- Migration: runs to completion before any service is created or updated ---
+    const migrationTask = supersetTask('Migrate', 512, 2048, {
+      command: ['/bin/bash', '-ec', [
+        'superset db upgrade',
+        'superset fab create-admin --username admin --firstname Superset'
+          + ' --lastname Admin --email admin@example.com --password "$ADMIN_PASSWORD"',
+        'superset init',
+      ].join('\n')],
+      secrets: { ADMIN_PASSWORD: ecs.Secret.fromSecretsManager(adminPassword) },
+    });
+
+    const migrateFn = (name: string, handler: string) => new lambda.Function(this, name, {
+      runtime: lambda.Runtime.PYTHON_3_13,
+      code: lambda.Code.fromAsset('lambda/migrate'),
+      handler: `index.${handler}`,
+      timeout: cdk.Duration.seconds(30),
+    });
+    const startFn = migrateFn('StartMigration', 'on_event');
+    migrationTask.grantRun(startFn); // ecs:RunTask plus iam:PassRole on both roles
+    const pollFn = migrateFn('PollMigration', 'is_complete');
+    pollFn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ['ecs:DescribeTasks'],
+      resources: ['*'],
+      conditions: { ArnEquals: { 'ecs:cluster': cluster.clusterArn } },
+    }));
+
+    const migration = new cdk.CustomResource(this, 'Migration', {
+      serviceToken: new cr.Provider(this, 'MigrationProvider', {
+        onEventHandler: startFn,
+        isCompleteHandler: pollFn,
+        queryInterval: cdk.Duration.seconds(15),
+        totalTimeout: cdk.Duration.minutes(30),
+      }).serviceToken,
+      properties: {
+        Cluster: cluster.clusterArn,
+        TaskDefinition: migrationTask.taskDefinitionArn, // new image → new ARN → rerun
+        Subnets: vpc.privateSubnets.map((subnet) => subnet.subnetId),
+        SecurityGroups: [appSg.securityGroupId],
+      },
+    });
+    // Network path and IAM policies must exist before the task starts
+    migration.node.addDependency(database, redis, cacheSg, vpc, migrationTask, startFn, pollFn);
+
+    // --- Services ---
+    const service = (
+      name: string, taskDefinition: ecs.FargateTaskDefinition,
+      options: Partial<ecs.FargateServiceProps> = {},
+    ) => {
+      const fargate = new ecs.FargateService(this, `${name}Service`, {
+        cluster,
+        taskDefinition,
+        securityGroups: [appSg],
+        vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+        minHealthyPercent: 100,
+        circuitBreaker: { rollback: true },
+        enableExecuteCommand: true,
+        ...options,
+      });
+      fargate.node.addDependency(migration);
+      return fargate;
+    };
+
+    const web = service('Web', supersetTask('Web', 1024, 2048, {
+      portMappings: [{ containerPort: 8088 }],
+      healthCheck: {
+        command: ['CMD-SHELL', 'curl -f http://localhost:8088/health || exit 1'],
+        startPeriod: cdk.Duration.seconds(120),
+      },
+    }), { desiredCount: 3, healthCheckGracePeriod: cdk.Duration.seconds(180) });
+
+    const worker = service('Worker', supersetTask('Worker', 1024, 2048, {
+      command: ['celery', '--app=superset.tasks.celery_app:app', 'worker',
+        '--pool=prefork', '-O', 'fair', '-c', '2'],
+      stopTimeout: cdk.Duration.seconds(120), // let running queries finish
+    }), { desiredCount: 2 });
+
+    // Exactly one scheduler: two would send every report twice
+    service('Beat', supersetTask('Beat', 256, 1024, {
+      command: ['celery', '--app=superset.tasks.celery_app:app', 'beat',
+        '--pidfile', '/tmp/celerybeat.pid', '--schedule', '/tmp/celerybeat-schedule'],
+    }), { desiredCount: 1, minHealthyPercent: 0, maxHealthyPercent: 100 });
+
+    // A deployment resets both services to desiredCount; auto-scaling then takes over
+    web.autoScaleTaskCount({ minCapacity: 3, maxCapacity: 10 })
+      .scaleOnCpuUtilization('Cpu', {
+        targetUtilizationPercent: 70,
+        scaleOutCooldown: cdk.Duration.seconds(60),
+        scaleInCooldown: cdk.Duration.seconds(300),
+      });
+    worker.autoScaleTaskCount({ minCapacity: 2, maxCapacity: 6 })
+      .scaleOnCpuUtilization('Cpu', { targetUtilizationPercent: 70 });
+
+    // --- HTTPS entry point ---
+    const zone = route53.HostedZone.fromLookup(this, 'Zone', { domainName: props.zoneName });
+    const alb = new elbv2.ApplicationLoadBalancer(this, 'Alb', { vpc, internetFacing: true });
+    alb.addRedirect(); // 80 → 443
+    const targetGroup = alb.addListener('Https', {
+      port: 443,
+      certificates: [new acm.Certificate(this, 'Certificate', {
+        domainName: props.domainName,
+        validation: acm.CertificateValidation.fromDns(zone),
+      })],
+      sslPolicy: elbv2.SslPolicy.RECOMMENDED_TLS,
+    }).addTargets('Web', {
+      port: 8088,
+      protocol: elbv2.ApplicationProtocol.HTTP,
+      targets: [web],
+      healthCheck: { path: '/health' },
+      deregistrationDelay: cdk.Duration.seconds(60),
+    });
+    new route53.ARecord(this, 'Alias', {
+      zone,
+      recordName: props.domainName,
+      target: route53.RecordTarget.fromAlias(new targets.LoadBalancerTarget(alb)),
+    });
+
+    // --- Alarms ---
+    const topic = new sns.Topic(this, 'Alerts');
+    topic.addSubscription(new subscriptions.EmailSubscription(props.alertEmail));
+    const alarm = (name: string, metric: cloudwatch.IMetric,
+      options: Omit<cloudwatch.AlarmProps, 'metric' | 'evaluationPeriods'>) =>
+      new cloudwatch.Alarm(this, name, { metric, evaluationPeriods: 3, ...options })
+        .addAlarmAction(new cwActions.SnsAction(topic));
+
+    alarm('Web5xx', targetGroup.metrics.httpCodeTarget(
+      elbv2.HttpCodeTarget.TARGET_5XX_COUNT, { statistic: 'Sum' }), {
+      threshold: 10,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    alarm('FewHealthyWebTasks', targetGroup.metrics.healthyHostCount({ statistic: 'Minimum' }), {
+      threshold: 2,
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+    });
+    alarm('NoWorkers', new cloudwatch.Metric({
+      namespace: 'ECS/ContainerInsights',
+      metricName: 'RunningTaskCount',
+      dimensionsMap: { ClusterName: cluster.clusterName, ServiceName: worker.serviceName },
+      statistic: 'Minimum',
+      period: cdk.Duration.minutes(1),
+    }), {
+      threshold: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+    });
+    alarm('DatabaseCpu', database.metricCPUUtilization(), { threshold: 80 });
+
+    new cdk.CfnOutput(this, 'Url', { value: `https://${props.domainName}` });
+    new cdk.CfnOutput(this, 'AdminPasswordSecret', { value: adminPassword.secretName });
+    new cdk.CfnOutput(this, 'ClusterName', { value: cluster.clusterName });
+    new cdk.CfnOutput(this, 'WebServiceName', { value: web.serviceName });
   }
 }
 ```
 
-Deploy with environment:
-
-```bash
-cdk deploy --context env=prod
-```
-
-### **Operational Tasks**
-
-**Update Superset version:**
-
-```bash
-# Update container image in task definition
-aws ecs register-task-definition \
-  --cli-input-json file://task-def.json
-
-# Update service with new task definition
-aws ecs update-service \
-  --cluster superset-production \
-  --service superset-service \
-  --task-definition superset-app:LATEST \
-  --force-new-deployment
-```
-
-**Database maintenance:**
-
-```bash
-# Create manual snapshot before major changes
-aws rds create-db-snapshot \
-  --db-instance-identifier superset-db \
-  --db-snapshot-identifier superset-backup-$(date +%Y%m%d)
-
-# Scale database instance (minimal downtime)
-aws rds modify-db-instance \
-  --db-instance-identifier superset-db \
-  --db-instance-class db.r6g.xlarge \
-  --apply-immediately
-```
-
-**Access Superset container for debugging:**
-
-```bash
-# List running tasks
-TASK_ARN=$(aws ecs list-tasks \
-  --cluster superset-production \
-  --service-name superset-service \
-  --query 'taskArns[0]' --output text)
-
-# Execute command in container
-aws ecs execute-command \
-  --cluster superset-production \
-  --task ${TASK_ARN} \
-  --container SupersetContainer \
-  --interactive \
-  --command "/bin/bash"
-```
-
-## Production Lessons and Best Practices
-
-### **Key Architectural Principles**
-
-| Principle | Implementation | Business Impact |
-|-----------|---------------|-----------------|
-| **High Availability** | Multi-AZ, auto-scaling, health checks | 99.95%+ uptime SLA |
-| **Performance** | Redis caching, connection pooling | Sub-second dashboard loads |
-| **Security** | Network isolation, encryption, RBAC | SOC2/HIPAA compliance ready |
-| **Cost Efficiency** | Right-sized resources, auto-scaling | 40% cost reduction vs static sizing |
-
-### **Critical Success Factors**
-
-**1. Database Connection Management**
-
-Superset can exhaust database connections under load:
-
-```python
-# superset_config.py
-SQLALCHEMY_POOL_SIZE = 20  # Max connections per instance
-SQLALCHEMY_POOL_TIMEOUT = 300
-SQLALCHEMY_MAX_OVERFLOW = 40  # Additional connections under load
-SQLALCHEMY_POOL_RECYCLE = 3600  # Recycle connections hourly
-```
-
-Calculate required connections:
-```
-Max Connections = (Superset Instances) * (Pool Size + Max Overflow)
-Example: 5 instances * (20 + 40) = 300 connections
-
-RDS max_connections parameter must be >= this value
-```
-
-**2. Query Performance Optimization**
-
-Implement query result caching aggressively:
-
-```python
-# Cache configuration
-CACHE_CONFIG = {
-    'CACHE_TYPE': 'redis',
-    'CACHE_REDIS_URL': f'redis://{REDIS_HOST}:{REDIS_PORT}/0',
-    'CACHE_DEFAULT_TIMEOUT': 3600,  # 1 hour default
-}
-
-# Per-dashboard cache timeout
-SUPERSET_CACHE_TIMEOUT = {
-    'daily_metrics': 3600,  # 1 hour
-    'real_time_dashboard': 300,  # 5 minutes
-    'historical_reports': 86400,  # 24 hours
-}
-```
-
-**3. Observability is Critical**
-
-Custom metrics for Superset application performance:
-
-```python
-# Instrument Superset with CloudWatch metrics
-import boto3
-cloudwatch = boto3.client('cloudwatch')
-
-def log_dashboard_load_time(dashboard_id, load_time_ms):
-    cloudwatch.put_metric_data(
-        Namespace='Superset/Application',
-        MetricData=[{
-            'MetricName': 'DashboardLoadTime',
-            'Value': load_time_ms,
-            'Unit': 'Milliseconds',
-            'Dimensions': [{
-                'Name': 'DashboardId',
-                'Value': str(dashboard_id)
-            }]
-        }]
-    )
-```
-
-**4. Disaster Recovery Planning**
-
-Implement comprehensive backup strategy:
-
-- **RDS automated backups**: 7-35 days retention
-- **Manual snapshots**: Before major deployments
-- **Cross-region replication**: For critical data
-- **Dashboard export**: Regular JSON exports of dashboard definitions
-- **User metadata backup**: Weekly backup of users, roles, permissions
-
-### **Common Pitfalls and Solutions**
-
-| Challenge | Solution |
-|-----------|----------|
-| **Slow dashboard loads** | Implement Redis caching, optimize SQL queries |
-| **Database connection exhaustion** | Increase RDS max_connections, tune pool settings |
-| **Out of memory errors** | Increase Fargate task memory, implement query limits |
-| **SSL certificate expiration** | Use ACM for automatic renewal |
-| **Lost admin access** | Store credentials in Secrets Manager, implement break-glass procedure |
-
-## Scaling Beyond Basic Deployment
-
-### **Multi-Region Architecture**
-
-For global teams, deploy Superset across multiple regions:
-
 ```typescript
-// Primary region (us-east-1)
-const primaryStack = new SupersetStack(app, 'SupersetPrimary', {
-  env: { region: 'us-east-1' },
-});
+// bin/app.ts
+import * as cdk from 'aws-cdk-lib';
+import { SupersetStack } from '../lib/superset-stack';
 
-// Secondary region (eu-west-1)
-const secondaryStack = new SupersetStack(app, 'SupersetSecondary', {
-  env: { region: 'eu-west-1' },
-});
-
-// Route53 latency-based routing
-const hostedZone = route53.HostedZone.fromLookup(this, 'Zone', {
-  domainName: 'company.com',
-});
-
-new route53.ARecord(this, 'PrimaryRecord', {
-  zone: hostedZone,
-  recordName: 'analytics',
-  target: route53.RecordTarget.fromAlias(
-    new targets.LoadBalancerTarget(primaryStack.alb)
-  ),
-  region: 'us-east-1',
-});
-
-new route53.ARecord(this, 'SecondaryRecord', {
-  zone: hostedZone,
-  recordName: 'analytics',
-  target: route53.RecordTarget.fromAlias(
-    new targets.LoadBalancerTarget(secondaryStack.alb)
-  ),
-  region: 'eu-west-1',
+const app = new cdk.App();
+new SupersetStack(app, 'SupersetStack', {
+  // Explicit env: the hosted-zone lookup needs an account and a region
+  env: { account: process.env.CDK_DEFAULT_ACCOUNT, region: 'us-east-1' },
+  zoneName: 'company.com',
+  domainName: 'analytics.company.com',
+  alertEmail: 'ops-team@company.com',
 });
 ```
 
-### **Advanced Analytics Features**
+What to notice:
 
-**Real-Time Data Integration:**
-- **Kinesis Data Streams**: Integrate with real-time event streams
-- **DynamoDB**: Low-latency operational analytics
-- **Timestream**: Time-series data for IoT and monitoring
+- **`$ADMIN_PASSWORD` stays literal in the template.** Writing `${...}` inside a TypeScript template literal would interpolate at synth time. Here the shell reads the variable from Secrets Manager when the task runs.
+- **`create-admin` can run on every deployment.** If the user exists, it prints a message and exits with code 0, so later runs do not reset the password.
+- **There are no sticky sessions.** Superset keeps the session in a signed cookie, and all tasks share the same `SECRET_KEY`.
+- **Secrets reach the container through the execution role.** CDK grants that role read access to exactly the secrets listed, so the task role needs no Secrets Manager permission.
+- **Beat has `maxHealthyPercent: 100`.** ECS stops the old scheduler before it starts the new one, so two never overlap.
 
-**Enhanced Security:**
-- **AWS SSO Integration**: Enterprise authentication via SAML
-- **Custom OAuth**: Integration with corporate identity providers
-- **Row-level security**: Dynamic SQL filters based on user attributes
+## Security
 
-**Performance Enhancements:**
-- **Read replicas**: Offload reporting queries from primary database
-- **Query federation**: Combine data from multiple sources in single dashboard
-- **Materialized views**: Pre-compute complex aggregations
+| Layer | What the stack does | What is left to you |
+|-------|---------------------|---------------------|
+| **Network** | Tasks and data stores in private subnets, security groups between them | Restrict the ALB to office or VPN ranges, or add AWS WAF |
+| **Transport** | HTTPS at the ALB, TLS to RDS and Redis | HTTP between ALB and tasks stays inside the VPC |
+| **At rest** | Encrypted RDS and Redis | Customer-managed KMS keys, if policy requires them |
+| **Secrets** | Generated in Secrets Manager, never in the template | Rotation. Changing `SECRET_KEY` needs Superset's re-encryption procedure |
+| **Application** | Superset's built-in login and roles | SSO through `AUTH_TYPE = AUTH_OAUTH`; delete the shared admin afterwards |
 
-## Conclusion
+Row-level security rules apply to charts and dashboards. They do not apply to SQL Lab unless you enable the `RLS_IN_SQLLAB` flag, which the project says can break queries or be bypassed. Give untrusted users no SQL Lab access rather than relying on that flag.
 
-Building a production-grade Apache Superset deployment on AWS demonstrates how managed services and infrastructure-as-code combine to create enterprise-scale business intelligence platforms. This implementation showcases the power of ECS Fargate for container orchestration, RDS for reliable data persistence, and CDK for reproducible infrastructure deployment.
+## Deployment and Operations
 
-### **Why This Architecture Succeeds**
+```bash
+# First time only
+npx cdk bootstrap aws://ACCOUNT_ID/us-east-1
 
-The multi-tier serverless approach excels for BI workloads because:
+# Builds the image, creates the data stores, migrates, then starts the services
+npx cdk deploy SupersetStack
 
-- **High Availability**: Multi-AZ deployment across compute and database tiers ensures 99.95%+ uptime
-- **Scalability**: Auto-scaling ECS tasks handle 50-500+ concurrent users seamlessly
-- **Performance**: Redis caching and RDS read replicas deliver sub-second dashboard loads
-- **Security**: Network isolation, encryption, and IAM integration meet compliance requirements
-- **Cost Efficiency**: Pay-per-use model with auto-scaling optimizes resource utilization
+# Read the generated admin password (names are in the stack outputs)
+aws secretsmanager get-secret-value --secret-id <AdminPasswordSecret> \
+  --query SecretString --output text
+```
 
-### **Architecture Decision Framework**
+**Upgrading Superset**: change the tag in the Dockerfile, take a snapshot, and deploy. Old web tasks keep running while the migration changes the schema, so read the release notes first and schedule major versions for a quiet period.
 
-The key decisions that make this system production-ready:
+```bash
+aws rds create-db-snapshot \
+  --db-instance-identifier <instance-id> \
+  --db-snapshot-identifier superset-before-upgrade-$(date +%Y%m%d)
+```
 
-1. **ECS Fargate over EC2**: Serverless containers eliminate operational overhead
-2. **RDS Multi-AZ PostgreSQL**: Managed database with automatic failover
-3. **Application Load Balancer**: Layer 7 routing with health checks and SSL termination
-4. **Redis Caching**: Repeated queries are served from cache instead of hitting the data source
-5. **CDK Infrastructure**: Version-controlled, reproducible deployments
+**Debugging a running container** (requires the Session Manager plugin):
 
-### **Design Targets (Illustrative, Not Measured)**
+```bash
+TASK_ARN=$(aws ecs list-tasks --cluster <ClusterName> \
+  --service-name <WebServiceName> --query 'taskArns[0]' --output text)
 
-These are the targets this architecture is designed for, not measurements from the demo repository. Benchmark your own workload before quoting them:
-- **99.95% availability** with automatic failover and task recovery
-- **Sub-second dashboard loads** for cached queries
-- **10-50 concurrent users per instance** based on query complexity
-- **$220-320/month** for small-to-medium team deployments
+aws ecs execute-command --cluster <ClusterName> --task "$TASK_ARN" \
+  --container superset --interactive --command "/bin/bash"
+```
 
-### **Beyond Basic Deployment**
+### **Database connections**
 
-The patterns established here extend to various enterprise scenarios:
-- **Multi-region deployments**: Global teams with latency-optimized routing
-- **Custom data connectors**: Integration with proprietary data sources
-- **Embedded analytics**: White-label dashboards in customer-facing applications
-- **Advanced governance**: Data lineage tracking and compliance reporting
+Every gunicorn worker and every Celery child process keeps its own pool. The image starts one gunicorn worker per task, and this stack runs two Celery children per worker task:
 
-The complete implementation, including CDK code, configuration examples, and deployment guides, is available in the [CDK playground repository](https://github.com/yennanliu/cdk-playground/tree/main/superset-stack-3).
+```
+connections = processes × (pool_size + max_overflow)
 
-Whether you're implementing your first self-hosted BI platform or migrating from commercial solutions like Tableau or Looker, this architecture provides a proven foundation for scalable, cost-effective analytics on AWS.
+web:     10 tasks × 1 process   × (5 + 10) = 150
+worker:   6 tasks × 2 processes × (5 + 10) = 180
+                                 worst case = 330
+```
+
+RDS derives the PostgreSQL limit from memory: `max_connections` defaults to `DBInstanceClassMemory / 9531392`. That is about 1,800 for 16 GB and 450 for 4 GB, slightly less in practice because the variable excludes memory reserved by RDS. If you raise `SERVER_WORKER_AMOUNT`, repeat the calculation.
+
+### **Common pitfalls**
+
+| Symptom | Likely cause |
+|---------|--------------|
+| Dashboards disappear after a task restart | The config file was not loaded and Superset fell back to SQLite inside the container |
+| `No module named 'psycopg2'` at startup | Driver installed outside `/app/.venv`, or not at all |
+| Async query stays "pending" | No worker running, or web and worker use different broker URLs |
+| Every report arrives twice | More than one beat process |
+| Chart fails after 60 seconds | Web timeout. Tune the query, pre-aggregate, or raise the gunicorn, Superset and ALB timeouts together |
+| Login redirects to `http://` | `ENABLE_PROXY_FIX` is off |
+
+## Cost Analysis
+
+List prices for us-east-1, taken from the AWS price list in December 2026, with 730 hours per month and services at their minimum task count:
+
+| Item | Calculation | Monthly |
+|------|-------------|---------|
+| **Web** | 3 tasks × (1 vCPU × $0.04048 + 2 GB × $0.004445) × 730 | $108.12 |
+| **Workers** | 2 tasks × (1 vCPU × $0.04048 + 2 GB × $0.004445) × 730 | $72.08 |
+| **Beat** | (0.25 vCPU × $0.04048 + 1 GB × $0.004445) × 730 | $10.63 |
+| **RDS instance** | db.r6g.large Multi-AZ, $0.45 × 730 | $328.50 |
+| **RDS storage** | 100 GB gp3 Multi-AZ × $0.23 | $23.00 |
+| **Redis** | 2 × cache.r6g.large, 2 × $0.206 × 730 | $300.76 |
+| **ALB** | $0.0225 × 730, plus 1 LCU at $0.008 × 730 | $22.27 |
+| **NAT gateway** | $0.045 × 730, before $0.045 per GB processed | $32.85 |
+| **Public IPv4** | 3 addresses × $0.005 × 730 | $10.95 |
+| **Secrets** | 4 × $0.40 | $1.60 |
+| **Total** | | **$910.76** |
+
+CloudWatch logs, Container Insights, backups beyond the free allowance and data transfer come on top and depend on usage.
+
+The two memory-optimized data stores are 69% of the bill. Superset's metadata is usually small, so start smaller if you have no evidence that you need them:
+
+| Change | Calculation | New line |
+|--------|-------------|----------|
+| db.r6g.large → db.t4g.medium, Multi-AZ | $0.129 × 730 | $94.17 |
+| cache.r6g.large → cache.t4g.small, 2 nodes | 2 × $0.032 × 730 | $46.72 |
+| **Total with both changes** | | **$422.39** |
+
+Other levers:
+
+- **Fargate Spot for workers.** Queries on an interrupted task fail and must be rerun, so keep at least one on-demand worker. Do not use Spot for beat.
+- **Stop development environments at night.** Scheduled actions on the ECS services stop the Fargate charge. RDS can be stopped for up to seven days at a time; ElastiCache cannot be stopped.
+- **Compute Savings Plans and RDS reserved instances**, once the size has been stable for a few months.
+
+## When Another Setup Fits Better
+
+- **A handful of users.** One EC2 instance with Docker Compose costs a fraction of this. You accept downtime during upgrades.
+- **You already run Kubernetes.** The official Helm chart covers web, worker, beat and migrations.
+- **Nobody wants to operate it.** Hosted Superset or Amazon QuickSight trades control for less work.
+- **Several regions.** Copying this stack to a second region creates a second, separate set of dashboards. Shared content needs one writable metadata database, and distant web tasks then pay cross-region latency on every page. Solve slow warehouses first.
+
+## Relation to the Demo Repository
+
+This stack is not what the original demo repository deploys. The [archived demo](https://github.com/yennanliu/cdk-playground/tree/fe6a02dfb5bd7f4bb8a8e703c9ad0e280f0394f2/archived/superset-stack-3) runs web tasks only, migrates in the container's start command, serves plain HTTP with the login `admin`/`admin`, and opens a sample reporting database to the internet. It is a learning exercise; do not deploy it with real data.
+
+The code above has been synthesized with aws-cdk-lib 2.279. The configuration file, the migration commands and the `/health` endpoint were tested locally with Superset 6.1.0 on SQLite. It has not been deployed to an AWS account, so try it in a sandbox first.

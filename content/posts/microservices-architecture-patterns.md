@@ -4,17 +4,16 @@ date: 2025-08-10T15:28:17+08:00
 draft: false
 authors: ["yen"]
 categories: ["all", "engineering", "architecture"]
-tags: ["Microservices", "Distributed Systems", "Scalability", "patterns"]
-summary: "Deep dive into proven microservices architecture patterns that help organizations scale their systems effectively while maintaining reliability and developer productivity."
-description: "Deep dive into proven microservices architecture patterns that help organizations scale their systems effectively while maintaining reliability and developer productivity."
+tags: ["Microservices", "Distributed Systems", "Scalability"]
+description: "The patterns you need when a monolith is split into microservices: API gateway, service discovery, circuit breakers, sagas, tracing, and the order to adopt them."
 readTime: "12 min"
 ---
 
-Microservices architecture has become the de facto standard for building scalable, distributed systems. However, the transition from monolithic applications to microservices introduces complexity that requires careful consideration of architectural patterns and best practices.
+Microservices architecture is a common way to let many teams ship one large system independently. However, the transition from monolithic applications to microservices introduces complexity that requires careful consideration of architectural patterns and best practices.
 
 ## The Evolution to Microservices
 
-When we started our journey towards microservices, we had a monolithic application serving millions of users. While the monolith served us well initially, we began experiencing challenges:
+The scenario below is a composite, illustrative one — a monolith that had grown large enough that the following problems appeared (no figures in this post come from a measured system). While the monolith served well initially, the challenges were:
 
 - **Deployment bottlenecks**: Every change required deploying the entire application
 - **Technology constraints**: Stuck with legacy technology stacks
@@ -43,7 +42,10 @@ func (gw *APIGateway) Route(req *Request) (*Response, error) {
     }
     
     // Route to appropriate service
-    service := gw.routes[req.Path]
+    service, ok := gw.routes[req.Path]
+    if !ok {
+        return nil, ErrRouteNotFound
+    }
     return gw.lb.Forward(req, service)
 }
 ```
@@ -102,7 +104,8 @@ func (us *UserService) CreateUser(req CreateUserRequest) error {
         return err
     }
     
-    // Publish event for other services
+    // Publish event for other services. If this fails, the user already exists
+    // but nobody was told: see the note below.
     event := UserCreatedEvent{
         UserID:    user.ID,
         Email:     user.Email,
@@ -113,80 +116,154 @@ func (us *UserService) CreateUser(req CreateUserRequest) error {
 }
 ```
 
+The database write and the publish are two separate systems, so a crash between them loses the event. When consumers must not miss it, write the event to an `outbox` table in the same transaction as the user row and let a separate relay publish it (the transactional outbox pattern). The relay can publish the same event twice, so consumers must be idempotent.
+
 ### 4. Circuit Breaker Pattern
 
-Prevent cascading failures in distributed systems:
+Prevent cascading failures in distributed systems. After `maxFailures` consecutive failures the breaker opens and rejects calls immediately; once `timeout` has passed it lets exactly one probe through, and that probe decides whether it closes or opens again. The mutex matters because every request goroutine shares the breaker, and it is released while `operation` runs so that one slow call does not block the others.
 
 ```go
+type State int
+
+const (
+    Closed State = iota
+    Open
+    HalfOpen
+)
+
+var ErrCircuitOpen = errors.New("circuit breaker is open")
+
 type CircuitBreaker struct {
     maxFailures int
     timeout     time.Duration
-    failures    int
-    state       State
-    lastFailure time.Time
+
+    mu       sync.Mutex
+    failures int
+    state    State
+    openedAt time.Time
 }
 
 func (cb *CircuitBreaker) Call(operation func() error) error {
-    if cb.state == Open {
-        if time.Since(cb.lastFailure) > cb.timeout {
-            cb.state = HalfOpen
-        } else {
-            return ErrCircuitOpen
-        }
-    }
-    
-    err := operation()
-    if err != nil {
-        cb.recordFailure()
+    if err := cb.allow(); err != nil {
         return err
     }
-    
-    cb.recordSuccess()
-    return nil
+
+    success := false
+    // Deferred so that a panic in operation also counts as a failure
+    defer func() { cb.record(success) }()
+
+    err := operation()
+    success = err == nil
+    return err
+}
+
+func (cb *CircuitBreaker) allow() error {
+    cb.mu.Lock()
+    defer cb.mu.Unlock()
+
+    switch cb.state {
+    case Open:
+        if time.Since(cb.openedAt) < cb.timeout {
+            return ErrCircuitOpen
+        }
+        cb.state = HalfOpen // this caller becomes the single probe
+        return nil
+    case HalfOpen:
+        return ErrCircuitOpen // the probe is still in flight
+    default:
+        return nil
+    }
+}
+
+func (cb *CircuitBreaker) record(success bool) {
+    cb.mu.Lock()
+    defer cb.mu.Unlock()
+
+    if cb.state == Open {
+        return // late result of a call that started before the breaker opened
+    }
+    if success {
+        cb.state = Closed
+        cb.failures = 0
+        return
+    }
+    cb.failures++
+    if cb.state == HalfOpen || cb.failures >= cb.maxFailures {
+        cb.state = Open
+        cb.openedAt = time.Now()
+    }
 }
 ```
+
+This shows the mechanism. In production, a tested library such as `sony/gobreaker` adds rolling windows, failure ratios and state-change hooks.
 
 ## Implementation Challenges and Solutions
 
 ### Service Discovery
 
-Dynamic service discovery is crucial in containerized environments:
+Dynamic service discovery is crucial in containerized environments, because instances come and go and their addresses change. Setting an address in an environment variable registers nothing by itself: the service (or a sidecar agent) has to register with Consul on startup, with a health check, and deregister on shutdown.
 
 ```yaml
-# Consul service registration
+# docker-compose.yml
 services:
+  consul:
+    image: hashicorp/consul:1.20
+    command: agent -dev -client=0.0.0.0   # dev mode: in-memory, single node
+
   user-service:
     image: user-service:latest
     ports:
       - "8080:8080"
     environment:
-      - CONSUL_HOST=consul:8500
+      - CONSUL_HTTP_ADDR=consul:8500   # the service registers itself here at startup
     depends_on:
       - consul
 ```
 
+On Kubernetes you rarely need this: a `Service` object plus cluster DNS already does the registration and lookup.
+
 ### Distributed Tracing
 
-Understanding request flows across services:
+Understanding request flows across services. The example uses OpenTelemetry (`go.opentelemetry.io/otel`); the older OpenTracing API was archived in 2022.
 
 ```go
+var tracer = otel.Tracer("order-service")
+
 func (h *Handler) ProcessOrder(w http.ResponseWriter, r *http.Request) {
-    span, ctx := opentracing.StartSpanFromContext(r.Context(), "process_order")
-    defer span.Finish()
-    
-    // Call user service
-    user, err := h.userClient.GetUser(ctx, userID)
-    if err != nil {
-        span.SetTag("error", true)
+    ctx, span := tracer.Start(r.Context(), "process_order")
+    defer span.End()
+
+    var req OrderRequest
+    if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+        http.Error(w, "invalid request body", http.StatusBadRequest)
         return
     }
-    
-    // Process payment
-    payment, err := h.paymentClient.ProcessPayment(ctx, amount)
+
+    // Passing ctx on is what links the child spans to this one
+    order, err := h.placeOrder(ctx, req)
     if err != nil {
-        span.SetTag("error", true)
+        span.RecordError(err)
+        span.SetStatus(codes.Error, "order failed")
+        http.Error(w, "could not process order", http.StatusBadGateway)
         return
     }
+
+    w.Header().Set("Content-Type", "application/json")
+    json.NewEncoder(w).Encode(order)
+}
+
+func (h *Handler) placeOrder(ctx context.Context, req OrderRequest) (*Order, error) {
+    user, err := h.userClient.GetUser(ctx, req.UserID)
+    if err != nil {
+        return nil, fmt.Errorf("get user: %w", err)
+    }
+
+    payment, err := h.paymentClient.ProcessPayment(ctx, user, req.Amount)
+    if err != nil {
+        return nil, fmt.Errorf("process payment: %w", err)
+    }
+
+    return &Order{UserID: user.ID, PaymentID: payment.ID}, nil
 }
 ```
 
@@ -205,22 +282,24 @@ type SagaStep struct {
 }
 
 func (s *OrderSaga) Execute() error {
-    completed := 0
-    
     for i, step := range s.steps {
         if err := step.Action(); err != nil {
-            // Compensate completed steps
+            // Undo the completed steps, newest first
+            errs := []error{err}
             for j := i - 1; j >= 0; j-- {
-                s.steps[j].Compensate()
+                if cerr := s.steps[j].Compensate(); cerr != nil {
+                    errs = append(errs, fmt.Errorf("compensate step %d: %w", j, cerr))
+                }
             }
-            return err
+            return errors.Join(errs...)
         }
-        completed++
     }
-    
+
     return nil
 }
 ```
+
+This in-memory version stops at the first crash: if the process dies halfway, nothing runs the compensations. A real saga persists its progress after every step, retries failed compensations, and therefore needs every action and compensation to be idempotent.
 
 ## Monitoring and Observability
 
@@ -251,42 +330,47 @@ Comprehensive monitoring is essential:
 Implement multi-level caching:
 
 ```go
+var ErrCacheMiss = errors.New("cache miss")
+
 type CacheManager struct {
-    local  cache.Cache
-    redis  *redis.Client
+    local *cache.Cache  // github.com/patrickmn/go-cache
+    redis *redis.Client // github.com/redis/go-redis/v9
 }
 
-func (cm *CacheManager) Get(key string) (interface{}, error) {
+func (cm *CacheManager) Get(ctx context.Context, key string) (string, error) {
     // Check local cache first
     if val, found := cm.local.Get(key); found {
-        return val, nil
+        return val.(string), nil
     }
-    
+
     // Check Redis
-    val, err := cm.redis.Get(key).Result()
-    if err == nil {
+    val, err := cm.redis.Get(ctx, key).Result()
+    switch {
+    case err == nil:
         cm.local.Set(key, val, time.Minute)
         return val, nil
+    case errors.Is(err, redis.Nil):
+        return "", ErrCacheMiss
+    default:
+        return "", err // Redis is unreachable, which is not the same as a miss
     }
-    
-    return nil, cache.ErrMiss
 }
 ```
 
 ### Connection Pooling
 
-Manage database connections efficiently:
+Manage database connections efficiently. In Go the pool limits are set on the `*sql.DB` after opening it:
 
 ```go
-config := &sql.Config{
-    MaxOpenConns:    25,
-    MaxIdleConns:    25,
-    ConnMaxLifetime: 5 * time.Minute,
-    ConnMaxIdleTime: 5 * time.Minute,
-}
+db := sql.OpenDB(connector) // connector is a driver.Connector
 
-db := sql.OpenDB(connector, config)
+db.SetMaxOpenConns(25)
+db.SetMaxIdleConns(25)
+db.SetConnMaxLifetime(5 * time.Minute)
+db.SetConnMaxIdleTime(5 * time.Minute)
 ```
+
+The limit is per process: 20 instances with 25 connections each can open 500 connections, so check the total against the database's `max_connections`.
 
 ## Lessons Learned
 
