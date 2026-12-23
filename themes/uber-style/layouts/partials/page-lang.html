@@ -1,0 +1,13 @@
+{{- /*
+  The language of this page, for <html lang> and og:locale. The site is one Hugo
+  language with mixed zh-TW and English posts, so it is read off the page: a
+  "-zh" filename or any Han character in the title means Traditional Chinese. Pages that are not posts are always
+  zh-TW. Set `lang` in front matter to override.
+*/ -}}
+{{- $lang := "zh-Hant-TW" -}}
+{{- if and .IsPage (eq .Section "posts") (not (findRE `\p{Han}` .Title 1)) -}}
+  {{- if not (strings.HasSuffix .File.ContentBaseName "-zh") -}}
+    {{- $lang = "en" -}}
+  {{- end -}}
+{{- end -}}
+{{- return (.Params.lang | default $lang) -}}
