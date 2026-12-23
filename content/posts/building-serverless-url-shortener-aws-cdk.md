@@ -5,8 +5,8 @@ draft: false
 authors: ["yen"]
 categories: ["all", "engineering", "architecture", "infrastructure"]
 tags: ["Serverless", "AWS", "CDK", "DynamoDB", "Lambda", "API Gateway"]
-description: "A URL shortener on Lambda, API Gateway and DynamoDB with CDK that redirects in under 100 ms, absorbs viral spikes and costs nothing idle."
-readTime: "18 min"
+description: "A URL shortener on Lambda, API Gateway and DynamoDB with CDK: collision-safe short codes, click counting, request validation and a worked cost table."
+readTime: "10 min"
 ---
 
 Building a URL shortener might seem straightforward, but designing one that scales to millions of requests while maintaining reliability and performance requires careful architectural decisions. This post explores the design choices, tradeoffs, and implementation details of a serverless URL shortener built with AWS CDK.
@@ -17,7 +17,7 @@ URL shorteners like bit.ly and tinyurl.com handle billions of requests daily. Wh
 
 - **Scale**: Handling millions of requests per day with unpredictable traffic patterns
 - **Availability**: 99.9%+ uptime for critical link infrastructure
-- **Performance**: Sub-100ms response times globally across diverse geographic regions
+- **Performance**: Fast redirects, including for users far from the home region
 - **Cost Efficiency**: Economical at scale without over-provisioning resources
 - **Analytics**: Click tracking, user behavior analytics, and usage metrics
 - **Security**: Preventing abuse, malicious links, and rate limiting
@@ -35,7 +35,7 @@ URL shorteners experience highly variable traffic. A single viral link can gener
 - **Load balancer management** and health monitoring
 - **Server maintenance** and security patching
 
-Serverless eliminates these concerns by automatically scaling from zero to millions of concurrent executions.
+Lambda scales from zero without this work, up to your account's concurrency limit (1,000 concurrent executions per region by default, raised on request).
 
 ### **Cost Model Alignment**
 
@@ -59,102 +59,60 @@ Serverless reduces operational overhead by eliminating:
 
 ## Architecture Overview
 
-Our URL shortener uses a fully serverless approach designed for global scale and reliability:
+CloudFront is the single entry point. It serves the UI from S3 and passes everything else to API Gateway without caching, so every click reaches Lambda and can be counted:
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
+┌────────────────────────────────────────────────────────────────┐
 │                        CLIENT REQUESTS                         │
-│     Web Browser    │    Mobile App    │    API Integration     │
-└──────────────┬──────────────┬──────────────┬───────────────────┘
-               │              │              │
-               ▼              ▼              ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                     CLOUDFRONT CDN                             │
-│              Global Edge Locations (200+)                      │
-│        ┌─────────┐  ┌─────────┐  ┌─────────┐                   │
-│        │   UI    │  │  API    │  │ Static  │                   │
-│        │ Assets  │  │ Caching │  │ Content │                   │
-│        └─────────┘  └─────────┘  └─────────┘                   │
-└──────────────┬──────────────────────────────────────────────────┘
-               │
-               ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                     API GATEWAY                                │
-│  ┌───────────────┐  ┌───────────────┐  ┌─────────────────┐     │
-│  │ POST /shorten │  │ GET /{code}   │  │ GET /analytics  │     │
-│  │   Rate Limit  │  │   Redirect    │  │    Metrics      │     │
-│  │  Validation   │  │   Analytics   │  │   Statistics    │     │
-│  └───────┬───────┘  └───────┬───────┘  └────────┬────────┘     │
-└──────────┼──────────────────┼───────────────────┼──────────────┘
-           │                  │                   │
-           ▼                  ▼                   ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                    LAMBDA FUNCTIONS                            │
-│  ┌───────────────┐  ┌───────────────┐  ┌─────────────────┐     │
-│  │   Shortener   │  │   Resolver    │  │   Analytics     │     │
-│  │               │  │               │  │                 │     │
-│  │• Generate ID  │  │• Lookup URL   │  │• Track Clicks   │     │
-│  │• Validate URL │  │• Update Count │  │• Generate Stats │     │
-│  │• Store Data   │  │• Log Access   │  │• Query Trends   │     │
-│  └───────┬───────┘  └───────┬───────┘  └────────┬────────┘     │
-└──────────┼──────────────────┼───────────────────┼──────────────┘
-           │                  │                   │
-           ▼                  ▼                   ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                      DYNAMODB                                  │
-│                                                                 │
-│  ┌─────────────────┐    ┌──────────────────┐                  │
-│  │   URL_TABLE     │    │ ANALYTICS_TABLE  │                  │
-│  │                 │    │                  │                  │
-│  │ PK: short_code  │    │ PK: short_code   │                  │
-│  │ original_url    │    │ SK: timestamp    │                  │
-│  │ created_at      │    │ user_agent       │                  │
-│  │ expires_at      │    │ source_ip        │                  │
-│  │ click_count     │    │ referer          │                  │
-│  │                 │    │                  │                  │
-│  │ GSI: url_index  │    │ GSI: date_index  │                  │
-│  └─────────────────┘    └──────────────────┘                  │
-└─────────────────────────────────────────────────────────────────┘
-           │                  │
-           ▼                  ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                    MONITORING & LOGGING                        │
-│  ┌─────────────┐  ┌─────────────┐  ┌─────────────────────┐     │
-│  │ CloudWatch  │  │   X-Ray     │  │   CloudWatch        │     │
-│  │   Metrics   │  │  Tracing    │  │     Logs            │     │
-│  │   Alarms    │  │ Performance │  │   Log Insights      │     │
-│  └─────────────┘  └─────────────┘  └─────────────────────┘     │
-└─────────────────────────────────────────────────────────────────┘
+│       Web Browser    │    Mobile App    │    API Client        │
+└──────────────────────────────┬─────────────────────────────────┘
+                               ▼
+┌────────────────────────────────────────────────────────────────┐
+│                         CLOUDFRONT                             │
+│   /app/*  ──▶ S3 (UI, cached)                                  │
+│   others  ──▶ API Gateway (caching disabled)                   │
+└──────────────────────────────┬─────────────────────────────────┘
+                               ▼
+┌────────────────────────────────────────────────────────────────┐
+│              API GATEWAY (stage-wide throttle)                 │
+│  ┌───────────────┐  ┌──────────────────┐  ┌─────────────────┐  │
+│  │ POST /urls    │  │ GET /analytics/  │  │ GET /{code}     │  │
+│  │ body schema   │  │     {code}       │  │                 │  │
+│  └───────┬───────┘  └────────┬─────────┘  └────────┬────────┘  │
+└──────────┼───────────────────┼─────────────────────┼───────────┘
+           ▼                   ▼                     ▼
+┌────────────────────────────────────────────────────────────────┐
+│                      LAMBDA FUNCTIONS                          │
+│  ┌───────────────┐  ┌──────────────────┐  ┌─────────────────┐  │
+│  │ shorten       │  │ stats            │  │ resolve         │  │
+│  │ validate URL  │  │ read click count │  │ count click     │  │
+│  │ draw code     │  │                  │  │ 302 redirect    │  │
+│  └───────┬───────┘  └────────┬─────────┘  └──┬───────────┬──┘  │
+└──────────┼───────────────────┼───────────────┼───────────┼─────┘
+           │ PutItem           │ GetItem       │ Update    │ click
+           │ (if absent)       │               │ Item      │ log
+           ▼                   ▼               ▼           ▼
+┌──────────────────────────────────────────────────┐ ┌───────────┐
+│ DYNAMODB UrlTable                                │ │CLOUDWATCH │
+│ PK: shortCode                                    │ │Logs       │
+│ originalUrl, createdAt, clickCount               │ │Insights,  │
+│ expiresAt (TTL, optional)                        │ │5XX alarm  │
+└──────────────────────────────────────────────────┘ └───────────┘
 ```
 
-### System Workflow Analysis
+### System Workflow
 
-#### **URL Shortening Flow**
 ```
-User Request → CloudFront → API Gateway → Lambda Function
-     ↓
-Input Validation → Duplicate Check → Code Generation
-     ↓  
-DynamoDB Write → Response Generation → Client Response
-```
+Shorten:  validate URL → draw random code → conditional PutItem
+                              ▲                    │ code taken
+                              └────────────────────┘
+          → 201 { shortCode }
 
-#### **URL Resolution Flow**
-```
-Browser Request → CloudFront Cache Check → API Gateway
-     ↓
-Lambda Function → DynamoDB Read → Analytics Update
-     ↓
-301 Redirect Response → Browser Navigation
+Resolve:  UpdateItem (clickCount + 1, return the URL)
+          → log the click → 302 with Cache-Control: no-store
 ```
 
-#### **Analytics Processing**
-```
-Click Event → Lambda Trigger → Batch Processing
-     ↓
-Aggregation Logic → DynamoDB Update → Metrics Export
-     ↓
-CloudWatch Metrics → Dashboard Updates
-```
+The redirect is a **302**, not a 301. Browsers may cache a 301 indefinitely, after which repeat clicks never reach the service and the count is wrong.
 
 ## Technology Stack Deep Dive
 
@@ -164,37 +122,28 @@ The choice of DynamoDB over traditional relational databases is crucial for this
 
 | Aspect | DynamoDB | RDS/Aurora |
 |--------|----------|------------|
-| **Latency** | Single-digit ms | 10-50ms typical |
-| **Scaling** | Automatic, unlimited | Manual scaling required |
-| **Cost Model** | Pay per request | Always-on instances |
+| **Latency** | Single-digit ms | Also single-digit ms for a primary-key lookup on a warm connection |
+| **Scaling** | Automatic, no connections to manage | Instance or ACU sizing; Lambda needs connection pooling (RDS Proxy) |
+| **Cost Model** | Pay per request | Instance hours, or ACU hours on Aurora Serverless v2 |
 | **Operational** | Fully managed | Requires maintenance |
 | **Global Scale** | Global tables built-in | Complex replication |
 
 **Key DynamoDB Design Decisions:**
 
-1. **Partition Key Strategy**: Using `short_code` as partition key ensures even distribution and fast lookups
-2. **Global Secondary Indexes**: Enable reverse lookups and analytics queries without full table scans
-3. **Time-to-Live (TTL)**: Automatic cleanup of expired URLs reduces storage costs
-4. **On-Demand Billing**: Perfect for unpredictable traffic patterns
+1. **Partition Key Strategy**: `shortCode` is random, so links spread evenly. One very hot link still lands on one partition, which takes about 1,000 writes per second. Because every redirect writes the counter, that is the ceiling for a single viral link
+2. **No Secondary Indexes**: Every request looks up one item by its key. Shortening the same URL twice gives two codes, which keeps their click counts separate
+3. **Time-to-Live (TTL)**: Expired items are deleted in the background, typically within a few days, so the resolver also checks `expiresAt` itself
+4. **On-Demand Billing**: Suits unpredictable traffic patterns
 
 ### **Lambda Function Architecture**
 
-We use multiple specialized functions rather than a monolith:
+One function per route, each with its own memory size and IAM permissions:
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                 LAMBDA FUNCTIONS                            │
-│                                                             │
-│  ┌─────────────────┐  ┌─────────────────┐  ┌─────────────┐ │
-│  │   URL_SHORTEN   │  │  URL_RESOLVE    │  │  ANALYTICS  │ │
-│  │                 │  │                 │  │             │ │
-│  │ • 256MB RAM     │  │ • 128MB RAM     │  │ • 512MB RAM │ │
-│  │ • 30s timeout   │  │ • 10s timeout   │  │ • 5min max  │ │
-│  │ • High CPU      │  │ • Optimized     │  │ • Memory    │ │
-│  │   for hashing   │  │   for speed     │  │   intensive │ │
-│  └─────────────────┘  └─────────────────┘  └─────────────┘ │
-└─────────────────────────────────────────────────────────────┘
-```
+| Function | Memory | Timeout | DynamoDB permission |
+|----------|--------|---------|---------------------|
+| `shorten` | 256 MB | 10 s | `PutItem` |
+| `resolve` | 128 MB | 10 s | `UpdateItem` |
+| `stats` | 128 MB | 10 s | `GetItem` |
 
 **Function Specialization Benefits:**
 - **Independent scaling** based on usage patterns  
@@ -209,29 +158,37 @@ We use multiple specialized functions rather than a monolith:
 The infrastructure follows Infrastructure as Code principles using AWS CDK:
 
 ```typescript
-// Essential CDK setup - url-shortener-stack.ts
+// lib/url-shortener-stack.ts (constructor body)
 const urlTable = new dynamodb.Table(this, 'UrlTable', {
   partitionKey: { name: 'shortCode', type: dynamodb.AttributeType.STRING },
   billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
-  pointInTimeRecovery: true,
+  timeToLiveAttribute: 'expiresAt', // epoch seconds; items without it never expire
+  pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
 });
 
-const shortenFunction = new lambda.Function(this, 'ShortenFunction', {
-  runtime: lambda.Runtime.NODEJS_22_X, // Node.js 18 is deprecated on Lambda
-  handler: 'shorten.handler',
-  environment: { TABLE_NAME: urlTable.tableName }
-});
+const makeFunction = (id: string, handler: string, memorySize: number) =>
+  new lambda.Function(this, id, {
+    runtime: lambda.Runtime.NODEJS_22_X, // ships with AWS SDK v3, not v2
+    code: lambda.Code.fromAsset('lambda'),
+    handler,
+    memorySize,
+    timeout: Duration.seconds(10),
+    environment: { TABLE_NAME: urlTable.tableName },
+  });
+
+const shortenFunction = makeFunction('ShortenFunction', 'shorten.handler', 256);
+const resolveFunction = makeFunction('ResolveFunction', 'resolve.handler', 128);
+const statsFunction = makeFunction('StatsFunction', 'stats.handler', 128);
+
+urlTable.grant(shortenFunction, 'dynamodb:PutItem');
+urlTable.grant(resolveFunction, 'dynamodb:UpdateItem');
+urlTable.grant(statsFunction, 'dynamodb:GetItem');
 ```
 
 **Infrastructure Design Principles:**
 - **Pay-per-request billing** aligns costs with usage
 - **Point-in-time recovery** ensures data resilience  
-- **Environment-based configuration** enables multi-stage deployment
 - **Least-privilege IAM** restricts function permissions to required resources only
-
-### Core Algorithm Design
-
-The most critical component is the short code generation strategy. We balance uniqueness, performance, and security:
 
 ## Algorithm Strategy: Short Code Generation
 
@@ -244,87 +201,139 @@ The heart of any URL shortener is the algorithm that generates unique, short cod
 | **Sequential Counter** | Predictable length, no collisions | Predictable patterns, scalability bottleneck | Low-volume internal tools |
 | **Random Generation** | Unpredictable, simple implementation | Collision probability increases with scale | Medium-volume applications |
 | **Hash-based** | Deterministic, same URL = same code | Potential collisions, fixed length | Duplicate URL handling |
-| **Hybrid** | Best of all approaches | More complex implementation | Production systems |
+| **Random + conditional write** | Unpredictable, and the database rejects duplicates | One retry on the rare collision | What we use |
 
 ### **Our Implementation Strategy**
 
-We use a **hybrid approach** combining timestamp-based generation with randomization:
+Draw seven random base62 characters and let DynamoDB refuse a code that already exists:
 
 ```javascript
-// Essential algorithm - simplified version
-generateShortCode() {
-  const charset = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
-  const timestamp = Date.now();
-  const random = Math.floor(Math.random() * 1000);
-  
-  // Combine timestamp and random number for uniqueness
-  let num = (timestamp * 1000) + random;
-  let result = '';
-  
-  // Convert to base62 for URL-safe characters
-  while (num > 0) {
-    result = charset[num % 62] + result;
-    num = Math.floor(num / 62);
+// lambda/shorten.mjs
+import { randomInt } from 'node:crypto';
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb';
+
+// Created outside the handler so warm invocations reuse the connection
+const db = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+
+const CHARSET = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+export const generateShortCode = () =>
+  Array.from({ length: 7 }, () => CHARSET[randomInt(62)]).join('');
+
+export async function saveUrl(originalUrl, { client = db, generate = generateShortCode } = {}) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const shortCode = generate();
+    try {
+      await client.send(new PutCommand({
+        TableName: process.env.TABLE_NAME,
+        Item: { shortCode, originalUrl, clickCount: 0, createdAt: new Date().toISOString() },
+        ConditionExpression: 'attribute_not_exists(shortCode)',
+      }));
+      return shortCode;
+    } catch (err) {
+      if (err.name !== 'ConditionalCheckFailedException') throw err;
+      // Code already taken: draw another one
+    }
   }
-  
-  return result.substring(0, 7); // Limit to 7 characters
+  throw new Error('Could not allocate a short code');
 }
+
+export const handler = async (event) => {
+  let url;
+  try {
+    url = validateUrl(JSON.parse(event.body).url);
+  } catch (err) {
+    return { statusCode: 400, body: JSON.stringify({ error: err.message }) };
+  }
+  return { statusCode: 201, body: JSON.stringify({ shortCode: await saveUrl(url) }) };
+};
 ```
 
-**Key Design Benefits:**
-- **Collision Avoidance**: Timestamp ensures temporal uniqueness
-- **Unpredictability**: Random component prevents guessing patterns  
-- **URL-Safe**: Base62 encoding (0-9, a-z, A-Z) works in all contexts
-- **Scalability**: No central counter or coordination required
+(`validateUrl` is shown in the input validation section below.)
+
+**Why this works:**
+- **Uniqueness is enforced by the table**, not assumed. The conditional `PutItem` is atomic, so two concurrent requests cannot both claim a code. A separate "does it exist?" read before the write would leave a gap between the two
+- **Collisions are rare**: 62⁷ is about 3.5 trillion codes. With 100 million links stored, a new code collides about 0.003% of the time, and the loop draws another
+- **Codes are hard to guess**: `crypto.randomInt` is a cryptographic source, unlike `Math.random`. Short codes are still not access control, so do not rely on them to hide a private URL
+- **No central counter** or coordination is needed
+
+> **A tempting mistake: truncating a timestamp.** Encoding `Date.now() * 1000 + random` in base62 gives nine digits. Keeping the *first* seven discards the fastest-changing two, which hold the random part and the last milliseconds. Every request within a window of about 4 ms then gets the same code.
 
 ## URL Resolution & Analytics
 
-The URL resolution process is optimized for speed and includes built-in analytics:
-
-### **Resolution Flow Design**
-
-```
-1. Extract short code from URL path
-2. Query DynamoDB for original URL (consistent read)
-3. Update click analytics atomically  
-4. Return 301 redirect response
-5. Log detailed analytics for reporting
-```
-
-### **Performance Optimization Strategy**
-
-| Optimization | Implementation | Impact |
-|--------------|---------------|---------|
-| **Consistent Reads** | Ensure latest data during lookup | Prevents stale data issues |
-| **Atomic Counters** | DynamoDB atomic increment operations | Thread-safe click counting |
-| **Connection Reuse** | AWS SDK connection pooling | Reduced cold start latency |
-| **Error Handling** | Graceful degradation for failed lookups | Better user experience |
-
-### **Analytics Data Collection**
-
-We collect comprehensive analytics without impacting redirect performance:
+The resolver makes one DynamoDB call that both counts the click and returns the URL:
 
 ```javascript
-// Essential analytics capture
-const analyticsData = {
-  shortCode: extractedCode,
-  timestamp: new Date().toISOString(),
-  userAgent: request.headers['User-Agent'],
-  sourceIp: request.context.sourceIp,
-  referer: request.headers.referer || 'Direct'
-};
+// lambda/resolve.mjs
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { DynamoDBDocumentClient, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 
-// Asynchronous logging doesn't block redirect
-console.log(JSON.stringify(analyticsData));
+const db = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+
+export const handler = async (event) => {
+  const shortCode = event.pathParameters.code;
+  let item;
+  try {
+    // One request both counts the click and returns the URL
+    ({ Attributes: item } = await db.send(new UpdateCommand({
+      TableName: process.env.TABLE_NAME,
+      Key: { shortCode },
+      UpdateExpression: 'ADD clickCount :one',
+      // TTL deletion lags by up to a few days, so check expiry here too
+      ConditionExpression:
+        'attribute_exists(shortCode) AND (attribute_not_exists(expiresAt) OR expiresAt > :now)',
+      ExpressionAttributeValues: { ':one': 1, ':now': Math.floor(Date.now() / 1000) },
+      ReturnValues: 'ALL_NEW',
+    })));
+  } catch (err) {
+    if (err.name === 'ConditionalCheckFailedException') return { statusCode: 404, body: 'Not found' };
+    throw err;
+  }
+
+  // Per-click detail goes to CloudWatch Logs, queried later with Logs Insights
+  console.log(JSON.stringify({
+    type: 'click',
+    shortCode,
+    userAgent: event.headers['User-Agent'],
+    referer: event.headers.Referer ?? 'Direct',
+  }));
+
+  return {
+    statusCode: 302,
+    headers: { Location: item.originalUrl, 'Cache-Control': 'no-store' },
+    body: '',
+  };
+};
 ```
 
-**Analytics Architecture Benefits:**
-- **Non-blocking**: Analytics collection doesn't slow down redirects
-- **Comprehensive**: Captures user agent, IP, referrer, and timing data
-- **Scalable**: Uses CloudWatch Logs for aggregation and analysis
-- **Cost-effective**: No additional infrastructure required
+Reading the count is a plain `GetItem`:
 
-> **Caveat: edge caching and Lambda-side analytics conflict.** The endpoint table below caches `GET /{code}` redirects at CloudFront for an hour. A cached redirect is answered by the edge and never reaches Lambda, so the `console.log` above (and any DynamoDB click counter) only sees cache misses, and click counts will be badly undercounted. Pick one: either don't cache redirects (or cache for seconds) and count in Lambda, or keep the edge cache and derive click analytics from CloudFront standard/real-time logs instead.
+```javascript
+// lambda/stats.mjs
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { DynamoDBDocumentClient, GetCommand } from '@aws-sdk/lib-dynamodb';
+
+const db = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+
+export const handler = async (event) => {
+  const { Item } = await db.send(new GetCommand({
+    TableName: process.env.TABLE_NAME,
+    Key: { shortCode: event.pathParameters.code },
+  }));
+  if (!Item) return { statusCode: 404, body: JSON.stringify({ error: 'Not found' }) };
+  return {
+    statusCode: 200,
+    body: JSON.stringify({ shortCode: Item.shortCode, clicks: Item.clickCount, createdAt: Item.createdAt }),
+  };
+};
+```
+
+**What to know about this design:**
+- **The counter is atomic but not exactly-once.** If the SDK retries an `UpdateItem` that had in fact succeeded, that click counts twice. That is fine for click statistics, not for billing
+- **Bots count too.** Link-preview crawlers follow redirects; filter them by user agent in Logs Insights
+- **Source IPs are personal data** in many jurisdictions, so the log line leaves them out
+
+> **Edge caching and Lambda-side counting conflict.** A redirect cached at CloudFront never reaches Lambda, so the counter would only see cache misses. This stack disables caching for redirects. If you need more than about 1,000 clicks per second on one link, cache redirects at the edge and derive click counts from CloudFront access logs instead.
 
 ## API Design & Security
 
@@ -335,86 +344,92 @@ The API follows RESTful principles with built-in security and validation:
 | Endpoint | Method | Purpose | Caching Strategy |
 |----------|--------|---------|------------------|
 | `/urls` | POST | Create shortened URL | No caching (dynamic) |
-| `/{code}` | GET | Redirect to original | Edge caching (1 hour) — bypasses Lambda analytics, see caveat above |
-| `/analytics/{code}` | GET | Get usage stats | Cache (5 minutes) |
+| `/{code}` | GET | Redirect to original | Not cached, so every click is counted |
+| `/analytics/{code}` | GET | Get click count | Not cached |
 
 ### **Security & Validation Features**
 
 ```typescript
-// Essential API Gateway configuration
+// url-shortener-stack.ts (continued)
 const api = new apigateway.RestApi(this, 'UrlShortenerApi', {
   deployOptions: {
-    throttlingRateLimit: 1000,    // Requests per second
-    throttlingBurstLimit: 2000,   // Burst capacity  
-    metricsEnabled: true,         // CloudWatch integration
-  }
+    throttlingRateLimit: 1000,    // requests per second, for the whole stage
+    throttlingBurstLimit: 2000,
+    metricsEnabled: true,
+  },
 });
+
+const shortenModel = api.addModel('ShortenModel', {
+  schema: {
+    type: apigateway.JsonSchemaType.OBJECT,
+    required: ['url'],
+    properties: { url: { type: apigateway.JsonSchemaType.STRING, maxLength: 2048 } },
+  },
+});
+
+api.root.addResource('urls').addMethod(
+  'POST',
+  new apigateway.LambdaIntegration(shortenFunction),
+  {
+    requestModels: { 'application/json': shortenModel },
+    requestValidatorOptions: { validateRequestBody: true },
+  },
+);
+api.root.addResource('{code}').addMethod(
+  'GET', new apigateway.LambdaIntegration(resolveFunction));
+api.root.addResource('analytics').addResource('{code}').addMethod(
+  'GET', new apigateway.LambdaIntegration(statsFunction));
 ```
 
-**Built-in Protection Mechanisms:**
-- **Rate Limiting**: 1000 RPS steady state, 2000 burst capacity
-- **Input Validation**: JSON schema validation for all POST requests
-- **CORS Configuration**: Controlled cross-origin access  
-- **Request Logging**: Full audit trail for security analysis
-- **Throttling**: Automatic DDoS protection at the edge
-
-### **Request/Response Flow**
-
-```
-API Gateway Request Processing:
-1. CORS preflight check
-2. Input validation against JSON schema
-3. Rate limiting enforcement
-4. Lambda proxy integration
-5. Response transformation
-6. CloudWatch metrics recording
-```
+**What this gives you:**
+- **Throttling**: 1000 RPS steady state and a burst of 2000, shared by all callers of the stage. It is not a per-IP limit; for that, add an AWS WAF rate-based rule on the distribution
+- **Input validation**: API Gateway rejects a body without a string `url` before Lambda runs
+- **No CORS setup**: the UI and the API share the CloudFront domain
+- **No authentication**: `/analytics/{code}` and `/urls` are open. Add an authorizer before exposing them publicly
 
 ## Frontend Architecture
 
-The frontend is designed as a static single-page application hosted on S3 with CloudFront distribution:
+The frontend is a static page in a private S3 bucket, served by the same CloudFront distribution under `/app/`:
 
-### **Frontend Technology Stack**
+```typescript
+// url-shortener-stack.ts (continued)
+const uiBucket = new s3.Bucket(this, 'UiBucket', {
+  blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+});
 
-| Component | Technology | Purpose |
-|-----------|------------|---------|
-| **Hosting** | S3 Static Website | Cost-effective static content delivery |
-| **CDN** | CloudFront | Global content distribution and HTTPS |
-| **Framework** | Vanilla JavaScript | No build complexity, fast loading |
-| **Styling** | Modern CSS | Responsive design, mobile-first approach |
+new cloudfront.Distribution(this, 'Cdn', {
+  defaultBehavior: {
+    origin: new origins.RestApiOrigin(api),
+    viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+    allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
+    cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED, // every click must reach Lambda
+    originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+  },
+  additionalBehaviors: {
+    '/app/*': {
+      origin: origins.S3BucketOrigin.withOriginAccessControl(uiBucket),
+      viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+    },
+  },
+});
+```
 
-### **User Interface Design**
-
-The interface prioritizes simplicity and user experience:
+The page calls the API on its own origin and builds the short link from the returned code:
 
 ```javascript
 // Essential frontend interaction
 const shortenUrl = async (formData) => {
-  const response = await fetch(`${API_BASE}/urls`, {
+  const response = await fetch('/urls', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(formData)
   });
   
-  return response.json();
+  if (!response.ok) throw new Error((await response.json()).error ?? 'Request failed');
+  const { shortCode } = await response.json();
+  return `${location.origin}/${shortCode}`;
 };
 ```
-
-**Key Features:**
-- **Progressive Enhancement**: Works without JavaScript for basic functionality
-- **Error Handling**: Clear feedback for validation errors and API failures
-- **Mobile Responsive**: Optimized for all device sizes
-- **Accessibility**: WCAG 2.1 compliance with semantic HTML
-- **Performance**: Minimal JavaScript bundle, lazy loading
-
-### **Static Site Benefits**
-
-Hosting the frontend as a static site provides several advantages:
-- **Global Performance**: CloudFront edge locations worldwide
-- **Cost Efficiency**: S3 hosting costs pennies per month
-- **High Availability**: 99.99% uptime SLA from AWS
-- **Security**: No server-side code reduces attack surface
-- **Simplicity**: No complex deployment pipelines required
 
 ## Architecture Tradeoffs Analysis
 
@@ -422,10 +437,10 @@ Hosting the frontend as a static site provides several advantages:
 
 | Aspect | Serverless | Traditional |
 |--------|------------|-------------|
-| **Scaling** | Automatic 0→∞ | Manual configuration |
+| **Scaling** | Automatic, up to the concurrency limit | Auto Scaling groups to configure |
 | **Cost Model** | Pay-per-request | Always-on servers |
 | **Operational Overhead** | Minimal | Server management required |
-| **Cold Start Latency** | 100-500ms | Always warm |
+| **Cold Start Latency** | Often a few hundred ms on the first request | Always warm |
 | **State Management** | External storage | In-memory possible |
 | **Vendor Lock-in** | High | More portable |
 
@@ -444,310 +459,120 @@ Hosting the frontend as a static site provides several advantages:
 The access patterns of URL shorteners perfectly match DynamoDB's strengths:
 
 ```
-Primary Access Pattern: GET by short_code (99% of traffic)
+Primary Access Pattern: redirect by short code (most of the traffic)
 - Single-item lookup by partition key
-- Sub-10ms latency requirement
-- Millions of concurrent requests
-- Global distribution needs
+- Low latency requirement
+- Very uneven traffic
 
-Secondary Patterns: Analytics and Admin (1% of traffic)  
-- Aggregate click counts
-- Usage statistics
-- URL management
+Secondary Patterns:
+- Create a link
+- Read one link's click count
 ```
 
 **DynamoDB Design Benefits:**
 - **Horizontal Scaling**: Automatically distributes load across partitions
-- **Global Tables**: Built-in multi-region replication
+- **Global Tables**: Built-in multi-region replication, but concurrent writes to one item resolve last-writer-wins, so a shared `clickCount` would lose clicks across regions
 - **Predictable Performance**: Consistent single-digit millisecond latency
 - **No Schema Management**: Add fields without downtime
 
 ## Performance Engineering
 
-### **Optimization Strategy Framework**
-
-| Component | Optimization Technique | Performance Impact |
-|-----------|----------------------|-------------------|
-| **Lambda** | Connection pooling | 50% reduction in cold start time |
-| **DynamoDB** | Batch operations | 80% cost reduction for analytics |
-| **API Gateway** | Response caching | 90% reduction in backend load |
-| **CloudFront** | Edge caching | 300ms→50ms global response time |
-
-### **Lambda Performance Optimizations**
-
-**Connection Management:**
-```javascript
-// Initialize outside handler for reuse across invocations
-const dynamoClient = new AWS.DynamoDB.DocumentClient({
-  maxRetries: 3,
-  httpOptions: { 
-    agent: new https.Agent({ keepAlive: true, maxSockets: 50 })
-  }
-});
-```
-
-**Key Performance Patterns:**
-- **Connection Reuse**: Initialize AWS SDK clients outside the handler function
-- **Memory Optimization**: Right-size memory allocation (128MB for reads, 256MB for processing)
-- **Concurrent Execution**: Use Promise.all() for parallel operations
-- **Warm-up Strategy**: Scheduled CloudWatch Events prevent cold starts
-
-### **DynamoDB Performance Tuning**
-
-**Access Pattern Optimization:**
-- **Hot Partition Avoidance**: Use distributed partition keys
-- **Batch Operations**: Group multiple operations to reduce API calls
-- **Consistent Reads**: Only when data consistency is critical
-- **Projection Optimization**: Minimize data transfer with targeted projections
-
-**Performance Monitoring Metrics:**
-- **Latency**: P99 response time under 10ms
-- **Throttling**: Zero throttle events under normal load  
-- **Cost Efficiency**: Read/write capacity utilization above 70%
+- **Reuse clients**: create the DynamoDB client outside the handler, as the code above does. SDK v3 keeps connections alive by default
+- **Right-size memory**: Lambda CPU scales with memory. Measure with a tool such as AWS Lambda Power Tuning instead of guessing
+- **Cold starts**: if they matter, use Provisioned Concurrency. A scheduled "warm-up" ping keeps only one execution environment warm and does nothing for a traffic spike
+- **Distance**: this is a single-region stack, so a user far from the region pays the round trip on every redirect. CloudFront shortens the TLS handshake but not the trip to the origin
 
 ## Security Architecture
 
 ### **Multi-Layer Security Strategy**
 
-| Layer | Protection Mechanism | Purpose |
-|-------|-------------------- |---------|
-| **Network** | CloudFront + WAF | DDoS protection, IP blocking |
-| **API** | API Gateway throttling | Rate limiting, request validation |
-| **Application** | Input sanitization | Prevent code injection attacks |
-| **Data** | IAM least privilege | Minimize blast radius |
+| Layer | In this stack | Worth adding |
+|-------|---------------|--------------|
+| **Edge** | CloudFront with AWS Shield Standard | WAF rate-based rule per IP |
+| **API** | Stage throttle, body schema | Authorizer on `POST /urls` and `/analytics` |
+| **Application** | URL scheme and length checks | Malicious-URL lookup |
+| **Data** | One DynamoDB action per function | |
 
 ### **Input Validation Framework**
 
 ```javascript
-// Essential URL validation
-const validateUrl = (url) => {
-  const parsedUrl = new URL(url);
-  
-  // Protocol whitelist
-  if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
-    throw new Error('Invalid protocol');
+// lambda/shorten.mjs (continued)
+function validateUrl(url) {
+  if (typeof url !== 'string' || url.length > 2048) throw new Error('Invalid URL');
+  const parsed = new URL(url); // throws on malformed input
+
+  // Blocks javascript:, data:, file: and friends
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    throw new Error('Only http and https URLs are allowed');
   }
-  
-  // Block private networks
-  const hostname = parsedUrl.hostname;
-  if (isPrivateNetwork(hostname)) {
-    throw new Error('Private networks not allowed');
-  }
-  
-  return parsedUrl.toString();
-};
+  return parsed.toString();
+}
 ```
 
-### **Security Best Practices Implementation**
-
-**Application-Level Security:**
-- **URL Whitelisting**: Only HTTP/HTTPS protocols allowed
-- **Private Network Blocking**: Prevent SSRF attacks via private IP ranges
-- **Input Length Limits**: Prevent resource exhaustion attacks  
-- **Custom Code Validation**: Alphanumeric characters only
-
-**Infrastructure Security:**
-- **IAM Roles**: Least-privilege access for Lambda functions
-- **VPC Integration**: Optional network isolation for sensitive deployments
-- **Encryption**: Data encrypted at rest and in transit
-- **Security Groups**: Network access control
-
-### **Threat Mitigation Strategies**
-
-| Threat Vector | Mitigation Strategy | Implementation |
-|--------------|-------------------|----------------|
-| **DDoS** | CloudFront + API Gateway | Built-in protection |
-| **SSRF** | Private IP blocking | Application validation |
-| **Injection** | Input sanitization | JSON schema validation |
-| **Abuse** | Rate limiting | Per-IP throttling |
+The service never fetches the URL it stores, so server-side request forgery does not apply. The real abuse case is **phishing**: a short link hides its destination. Before opening the service to the public, check submitted URLs against a threat list and keep a way to disable a code quickly.
 
 ## Monitoring and Observability
 
-### **Comprehensive Monitoring Strategy**
-
-| Monitoring Layer | Tools | Key Metrics |
-|------------------|-------|-------------|
-| **Application** | CloudWatch Metrics | Request count, error rate, latency |
-| **Infrastructure** | CloudWatch Alarms | Lambda duration, DynamoDB throttles |
-| **Business** | Custom Metrics | URLs created, click rates, top domains |
-| **Distributed** | X-Ray Tracing | End-to-end request flow analysis |
-
-### **Essential Metrics Dashboard**
+Alarm on server errors. Client errors (4XX) include every mistyped or expired code, so they make a noisy alarm:
 
 ```typescript
-// Critical monitoring setup
-new cloudwatch.Alarm(this, 'HighErrorRateAlarm', {
-  metric: api.metricClientError(),
+// url-shortener-stack.ts (continued)
+new cloudwatch.Alarm(this, 'ServerErrorAlarm', {
+  metric: api.metricServerError({ statistic: 'Sum', period: Duration.minutes(5) }),
   threshold: 10,
-  evaluationPeriods: 2
+  evaluationPeriods: 2,
+  treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING, // no traffic is not an outage
 });
 ```
 
-**Key Performance Indicators:**
-- **Availability**: 99.9%+ uptime across all components
-- **Latency**: P99 response time under 100ms
-- **Error Rate**: Less than 0.1% error rate
-- **Cost Efficiency**: Cost per shortened URL under $0.001
-
-### **Operational Excellence**
-
-**Automated Alerting:**
-- **Lambda Errors**: Immediate notification for function failures
-- **DynamoDB Throttling**: Alert when approaching capacity limits
-- **API Gateway 4xx/5xx**: Monitor client and server error rates
-- **Cost Anomalies**: Unexpected spending pattern detection
-
-**Distributed Tracing Benefits:**
-- **Request Flow Visualization**: See complete request journey
-- **Performance Bottleneck Identification**: Pinpoint slow components  
-- **Error Root Cause Analysis**: Trace failures to specific services
-- **Service Map Generation**: Understand system dependencies
+The alarm has no action yet; attach an SNS topic with `addAlarmAction` to be notified. The next metrics to watch are Lambda `Throttles` and `Duration` (p99), and DynamoDB `ThrottledRequests` for hot links. X-Ray tracing is off by default; enable it with `tracing: lambda.Tracing.ACTIVE` when you need to see where time goes.
 
 ## Cost Analysis and Economics
 
 ### **Cost Structure Breakdown (10M monthly requests)**
 
-| Service | Monthly Cost | Percentage | Cost Driver |
-|---------|-------------|------------|-------------|
-| **API Gateway** | $35 | 55% | Request volume |
-| **DynamoDB** | $15 | 24% | Read/write operations |
-| **Lambda** | $8 | 13% | Execution time |
-| **CloudWatch** | $5 | 8% | Logs and metrics |
-| **Total** | **$63** | 100% | **0.63¢ per 1000 requests** |
+us-east-1 list prices, December 2026, free tiers ignored. Assumptions: 128 MB and 50 ms average per invocation, items under 1 KB, 0.5 KB of logs per request.
 
-### **Cost Optimization Strategy**
+| Service | Unit price × quantity | Monthly cost |
+|---------|----------------------|-------------:|
+| **API Gateway (REST)** | $3.50/M × 10M requests | $35.00 |
+| **CloudFront** | $1.00/M HTTPS requests × 10M | $10.00 |
+| **DynamoDB** | $0.625/M × 10M writes | $6.25 |
+| **Lambda** | $0.20/M × 10M + $0.0000166667 × 62,500 GB-s | $3.04 |
+| **CloudWatch Logs** | $0.50/GB × 5 GB | $2.50 |
+| **Total** | | **$56.79** |
 
-**Lambda Memory Optimization:**
-| Memory (MB) | Cost | Duration | Performance/Cost Ratio |
-|-------------|------|----------|----------------------|
-| 128 | $4.17 | 300ms | Poor |
-| 256 | $8.35 | 200ms | **Optimal** |
-| 512 | $16.70 | 150ms | Diminishing returns |
+That is about $5.68 per million requests. Data transfer, stored data and point-in-time recovery are extra and small at this size.
 
-**Scaling Economics:**
-- **Under 1M requests**: Serverless always wins
-- **1M-50M requests**: Serverless optimal for variable traffic  
-- **Over 50M requests**: Consider DynamoDB provisioned capacity
-- **Over 100M requests**: Add CloudFront caching layer
+### **Where the Money Goes**
 
-### **Cost vs. Performance Tradeoffs**
+- **API Gateway is over half the bill.** An HTTP API costs $1.00/M, which would save $25 here, but it has no request-body schema validation, so that check would live only in Lambda
+- **Lambda memory**: compute cost is memory × time. Doubling memory costs the same only if it halves the duration:
 
-**DynamoDB Billing Mode Decision:**
-```
-On-Demand: Best for <40M requests/month
-Provisioned: Best for >40M requests/month with predictable patterns
-```
+| Memory (MB) | 10M invocations × 100 ms | Duration at which it costs the same as 128 MB × 100 ms |
+|-------------|-------------------------:|------:|
+| 128 | $2.08 | 100 ms |
+| 256 | $4.17 | 50 ms |
+| 512 | $8.33 | 25 ms |
 
-**Optimization Techniques:**
-- **Request Bundling**: Batch multiple operations
-- **Caching Strategy**: Use CloudFront for repeated redirects
-- **Memory Right-sizing**: Monitor and adjust Lambda memory allocation
-- **Data Lifecycle**: Implement TTL for automatic cleanup
+- **DynamoDB on-demand vs provisioned**: a provisioned write unit costs $0.00065 per hour and covers up to 3,600 writes, or $0.18 per million at full use against $0.625 on-demand. Provisioned is cheaper once you use more than about 29% of what you provision, which steady traffic does and spiky traffic often does not
 
 ## Deployment Strategy
 
-### **Multi-Environment Pipeline**
-
-| Stage | Purpose | Validation |
-|-------|---------|------------|
-| **Development** | Feature development | Unit tests, integration tests |
-| **Staging** | Production simulation | Load testing, security scans |
-| **Production** | Live traffic | Blue/green deployment |
-
-### **CDK Deployment Benefits**
-
-```typescript
-// Infrastructure as Code advantages
-cdk deploy --all --require-approval never
+```bash
+cdk diff     # review changes first, especially anything that replaces the table
+cdk deploy
 ```
 
-**Key Deployment Features:**
-- **Environment Consistency**: Identical infrastructure across stages
-- **Rollback Capability**: CloudFormation stack-level rollback
-- **Diff Preview**: See changes before deployment
-- **Resource Tagging**: Automatic cost tracking and governance
-- **Cross-Stack References**: Secure resource sharing between components
+Deploy the same stack to a staging account before production. CloudFormation rolls back a failed deployment, but it does not undo writes to the table; point-in-time recovery covers that.
 
-### **Production Deployment Strategy**
+## Scaling Beyond One Region
 
-**Blue/Green Deployment Pattern:**
-1. **Deploy new version** to separate infrastructure
-2. **Validate functionality** with synthetic tests  
-3. **Switch traffic gradually** using Route 53 weighted routing
-4. **Monitor key metrics** during transition
-5. **Complete cutover** or rollback based on health checks
-
-## Scaling Beyond MVP
-
-### **Global Distribution Strategy**
-
-As traffic grows beyond regional boundaries, geographic distribution becomes critical:
-
-| Enhancement | Purpose | Implementation |
-|------------|---------|----------------|
-| **Multi-Region Deployment** | Reduce global latency | Deploy stacks in US, EU, APAC |
-| **Geographic Routing** | Route users to nearest region | Route 53 latency-based routing |
-| **Cross-Region Analytics** | Global usage insights | Kinesis Data Streams aggregation |
-| **Disaster Recovery** | Business continuity | DynamoDB Global Tables |
-
-### **Advanced Analytics Evolution**
-
-**Real-Time Analytics Pipeline:**
-```
-Click Events → Kinesis Data Streams → Lambda → QuickSight Dashboard
-     ↓
-DynamoDB → Kinesis Analytics → Aggregated Metrics
-```
-
-**Advanced Analytics Capabilities:**
-- **Real-time Dashboards**: Live traffic monitoring with QuickSight
-- **Fraud Detection**: ML-powered abuse pattern recognition
-- **Geographic Analysis**: User behavior by region/country
-- **A/B Testing**: Multi-variant short code performance testing
-
-### **Enterprise Feature Roadmap**
-
-**Next-Level Capabilities:**
-- **Custom Domains**: Branded short links (custom.brand.com/abc123)  
-- **Team Management**: Multi-user access with role-based permissions
-- **API Authentication**: JWT tokens for secure programmatic access
-- **Advanced Analytics**: Click heatmaps, conversion tracking
-- **White-label Solution**: Fully customizable for enterprise clients
-
-## Production Lessons Learned
-
-### **Key Architectural Principles**
-
-| Principle | Implementation | Business Impact |
-|-----------|---------------|----------------|
-| **Design for Failure** | Circuit breakers, retries, graceful degradation | 99.9%+ availability |
-| **Security First** | Input validation, rate limiting, HTTPS everywhere | Zero security incidents |
-| **Monitor Everything** | Metrics, alarms, distributed tracing | 10x faster incident resolution |
-| **Cost Consciousness** | Right-sizing, caching, lifecycle policies | 60% cost reduction vs traditional |
-
-### **Critical Success Factors**
-
-**1. Observability is Non-Negotiable**
-- Implement comprehensive logging from day one
-- Set up alerting for business-critical metrics
-- Use distributed tracing for complex request flows
-- Monitor cost trends alongside performance metrics
-
-**2. Start Simple, Scale Smart**  
-- Begin with single-region deployment
-- Add caching only when traffic patterns justify it
-- Implement advanced analytics after basic functionality is solid
-- Optimize based on actual usage data, not assumptions
-
-**3. Security Cannot Be an Afterthought**
-- Validate all inputs at every layer
-- Implement rate limiting and abuse detection early
-- Use least-privilege IAM policies throughout
-- Plan for security incident response procedures
+A second region behind Route 53 latency routing cuts redirect latency for distant users, with DynamoDB Global Tables sharing the links. Two parts of this design must change first: with the default asynchronous replication, the conditional write only guarantees uniqueness within a region, and the shared click counter would lose updates. Prefixing codes with a region character and keeping one counter per region solves both.
 
 ## Conclusion
 
-Building a production-grade URL shortener demonstrates the power of serverless architecture when applied thoughtfully. This implementation showcases how the right combination of AWS services can deliver enterprise-scale performance while maintaining cost efficiency and operational simplicity.
+A URL shortener is a small amount of code around one important guarantee: a code maps to exactly one URL. Here DynamoDB enforces that guarantee, and managed services handle the rest.
 
 ### **Why This Architecture Succeeds**
 
@@ -755,7 +580,6 @@ The serverless approach excels for URL shorteners because:
 
 - **Traffic Patterns Align**: Highly variable traffic maps perfectly to serverless auto-scaling
 - **Cost Model Matches Usage**: Pay-per-request eliminates idle resource waste  
-- **Global Scale Built-in**: CloudFront and DynamoDB Global Tables provide worldwide performance
 - **Operational Excellence**: Managed services remove server patching and capacity planning
 
 ### **Architecture Decision Framework**
@@ -767,22 +591,8 @@ The key decisions that make this system production-ready:
 3. **API Gateway Integration**: Built-in security, throttling, and validation
 4. **CDK for Infrastructure**: Version-controlled, repeatable deployments
 
-### **Design Targets (Illustrative, Not Measured)**
+### **Not Measured**
 
-These are the targets this architecture is designed for, not measurements from the demo repository. Benchmark your own workload before quoting them:
-- **Low redirect latency**: single-digit ms for CloudFront cache hits; cache misses through API Gateway + Lambda typically add tens of ms
-- **99.99% availability** with multi-AZ redundancy
-- **$0.0063 cost per 1000 requests** at 10M monthly volume
-- **Zero operational maintenance** for core infrastructure
+This post contains no load-test results. Benchmark your own deployment before quoting a latency. On availability, the published SLAs in the request path (CloudFront 99.9%, API Gateway and Lambda 99.95% each, DynamoDB 99.99%) multiply to about 99.8%, so do not promise more than that from a single region.
 
-### **Beyond the MVP**
-
-The patterns established here extend far beyond URL shortening:
-- **Event-driven architectures** using similar Lambda + DynamoDB patterns
-- **Global applications** requiring consistent performance worldwide  
-- **Variable-traffic workloads** that benefit from serverless scaling
-- **Cost-conscious solutions** where pay-per-use pricing provides advantages
-
-The complete implementation, including CDK code and deployment guides, is available in the [CDK playground repository](https://github.com/yennanliu/cdk-playground/tree/main/urlShortener-app). 
-
-Whether you're architecting your first serverless application or optimizing an existing system for scale, these patterns provide a proven foundation for building reliable, cost-effective solutions on AWS.
+A simpler version of this project is in the [CDK playground repository](https://github.com/yennanliu/cdk-playground/tree/main/urlShortener-app). It differs from the code above: the routes are `/shorten` and `/url/{shortUrl}`, there is no CloudFront or click counting, and it checks for an existing code with a separate read instead of a conditional write.
