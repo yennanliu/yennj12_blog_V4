@@ -3,7 +3,7 @@ title: "pstack 深度解析（十八）：測試全綠的 bug — 一個從第�
 date: 2026-12-27T17:41:00+08:00
 draft: false
 weight: 18
-description: "一個勾選框從加入的那個 commit 起就沒有作用，有人在 PR 說明裡寫下它，兩天後補上的測試卻通過了。本篇比較有驗證 skill 的 pstack 和一般 Claude Code 怎麼修它：根因相同，pstack 快一倍，但對方多做了一件更好的事。"
+description: "一個勾選框從加入的那個 commit 起就沒有作用，有人在 PR 說明裡寫下它，同一天補上的測試卻通過了。本篇比較有驗證 skill 的 pstack 和一般 Claude Code 怎麼修它：根因相同，pstack 快一倍，但對方多做了一件更好的事。"
 categories: ["all", "ai", "engineering"]
 tags: ["pstack", "Testing", "Debugging", "Claude Code", "AI Agents", "Verification", "繁體中文"]
 authors: ["yen"]
@@ -18,7 +18,7 @@ series: ["pstack-deep-dive"]
 
 [上一篇](/posts/pstack-deep-dive-part17-verification-skill-on-real-repo-zh/)的驗證 skill 在 `agent_auto_system` 找到三個問題。這一篇修第一個：在執行紀錄勾選單筆 run，「Delete Selected」不會出現，幾秒後勾也不見了。
 
-論點是：**修 bug 時最重要的問題不是「哪一行錯了」，而是「為什麼沒有人知道它錯了」。**
+論點是：**修 bug 時最重要的問題不是「哪一行錯了」，而是「為什麼它可以一直錯下去」。**
 
 ---
 
@@ -52,7 +52,7 @@ series: ["pstack-deep-dive"]
 
 翻 git 歷史，那段 `onclick` 和勾選框是在**同一個 commit** 加入的，日期是 2026-05-19。換句話說，單筆勾選從來沒有正常運作過。
 
-更可惜的是，**有人發現過。** 11 月 13 日把 `app.js` 拆成模組的 [PR #100](https://github.com/yennanliu/agent_auto_system/pull/100)，說明裡就寫著：注意到一個既有的 bug，勾選框所在的格子有 `onclick="event.stopPropagation()"`，單筆勾選傳不到監聽器，這次刻意不修。
+更可惜的是，**有人發現過。** 11 月 15 日合併、把 `app.js` 拆成模組的 [PR #100](https://github.com/yennanliu/agent_auto_system/pull/100)，說明裡就寫著：注意到一個既有的 bug，勾選框所在的格子有 `onclick="event.stopPropagation()"`，單筆勾選傳不到監聽器，這次刻意不修。
 
 「重構不混入行為修正」是正確的紀律。問題出在下一步：這段觀察只留在 PR 說明裡，沒有變成 issue，也沒有變成一個會失敗的測試。PR 合併之後，就沒有人會再讀到它。
 
@@ -60,7 +60,7 @@ series: ["pstack-deep-dive"]
 
 ## 二、專屬的測試為什麼通過
 
-**兩天後**，專案替每個 UI 模組補了測試，其中就有這一個：
+**同一天**，專案替每個 UI 模組補了測試，其中就有這一個：
 
 ```js
 test('row checkbox toggles selection and row highlight; ...', async () => {
@@ -187,7 +187,7 @@ def test_inline_handlers_do_not_stop_propagation():
 
 ## 重點整理
 
-- 勾選框從 2026-05-19 加入那天起就沒有作用。11 月有人在 PR 說明裡記下來，兩天後補的測試卻通過了。
+- 勾選框從 2026-05-19 加入那天起就沒有作用。11 月有人在 PR 說明裡記下來，同一天補的測試卻通過了。
 - 原因是 jsdom 預設忽略 `onclick` 屬性，而 bug 剛好就在那裡。
 - 兩邊根因相同、修法等效。pstack 因為有驗證 skill，快了一倍。
 - 沒有 pstack 的版本多寫了一個靜態檢查，在這一點上做得比較好。
