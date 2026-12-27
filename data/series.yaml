@@ -49,6 +49,8 @@ mrvl-stock-analysis:
   title: "Marvell 美股深度分析"
 openworker-intro:
   title: "OpenWorker 深度解析"
+pstack-deep-dive:
+  title: "pstack 深度解析"
 qm-deep-dive:
   title: "QM 深度解析"
 rag-series:
