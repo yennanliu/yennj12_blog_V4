@@ -211,10 +211,10 @@ pstack 選第三條。README 的說法是 "fearless parallelism"：當你能把�
 - [（二）Skill 的解剖學與 context 預算](/posts/pstack-deep-dive-part2-skill-anatomy-and-context-budget-zh/)
 - [（三）/poteto-mode 路由器與 22 份 playbook](/posts/pstack-deep-dive-part3-router-and-playbooks-zh/)
 - [（四）24 條原則：用一個名字指揮 Agent](/posts/pstack-deep-dive-part4-principles-as-vocabulary-zh/)
-- （五）Subagent 與模型路由
-- （六）architect、arena、swarm、interrogate
-- （七）Runtime 驗證與 feature map
-- （八）形式化驗證與 statechart
+- [（五）Subagent 與模型路由](/posts/pstack-deep-dive-part5-subagents-and-model-routing-zh/)
+- [（六）architect、arena、swarm、interrogate](/posts/pstack-deep-dive-part6-arena-swarm-interrogate-zh/)
+- [（七）Runtime 驗證與 feature map](/posts/pstack-deep-dive-part7-runtime-verification-zh/)
+- [（八）形式化驗證與 statechart](/posts/pstack-deep-dive-part8-formal-verification-statechart-zh/)
 - （九）從 PR 到 merge：watch-pr 與 Shipping
 - （十）讓 Agent 跑一整夜
 - （十一）回饋迴圈：把糾正變成 lint
