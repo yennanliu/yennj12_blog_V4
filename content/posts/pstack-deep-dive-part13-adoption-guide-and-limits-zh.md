@@ -3,7 +3,7 @@ title: "pstack 深度解析（十三）：該抄什麼、不該抄什麼 — 導
 date: 2026-12-27T08:13:00+08:00
 draft: false
 weight: 13
-description: "系列完結篇。把前十二篇收斂成五條工程原理、一條不能跳步的導入順序，以及一份誠實的限制清單：成本、證據強度、個人風格，和我不同意 pstack 的地方。"
+description: "理論篇的總結。把前十二篇收斂成五條工程原理、一條不能跳步的導入順序，以及一份誠實的限制清單：成本、證據強度、個人風格，和我不同意 pstack 的地方。"
 categories: ["all", "ai", "business"]
 tags: ["pstack", "AI Agents", "Engineering Practice", "Adoption", "Developer Productivity", "Software Factory", "繁體中文"]
 authors: ["yen"]
@@ -16,7 +16,7 @@ series: ["pstack-deep-dive"]
 > 工具可以一天裝完，信任不行。\
 > 值得抄的是順序，不是檔案。
 
-這是系列的最後一篇。前面拆解了 pstack 怎麼運作，這一篇回答：你該拿它怎麼辦？
+這是理論部分的最後一篇，從[第十四篇](/posts/pstack-deep-dive-part14-install-and-first-run-zh/)開始是實際執行的紀錄。前面拆解了 pstack 怎麼運作，這一篇回答：你該拿它怎麼辦？
 
 論點是：**pstack 最有價值的部分不需要安裝。** 它是一組關於「怎樣才敢信任 Agent」的判斷，而那些判斷可以用你現有的工具實現。
 
@@ -231,3 +231,6 @@ pstack 幾乎由一個人維護。優點是一致，缺點是改動快而且品�
 - [（十一）回饋迴圈：把糾正變成 lint](/posts/pstack-deep-dive-part11-feedback-loops-zh/)
 - [（十二）cursor/plugins 的其他部分](/posts/pstack-deep-dive-part12-the-rest-of-cursor-plugins-zh/)
 - **（十三）導入指南與限制（本篇）**
+- [（十四）真的裝起來：安裝與實驗設計](/posts/pstack-deep-dive-part14-install-and-first-run-zh/)
+- [（十五）從零開始：TripSplit](/posts/pstack-deep-dive-part15-from-scratch-tripsplit-zh/)
+- [（十六）既有專案的一張 issue：InvestSkill](/posts/pstack-deep-dive-part16-existing-repo-one-issue-zh/)
