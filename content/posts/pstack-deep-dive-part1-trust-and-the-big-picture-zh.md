@@ -18,7 +18,7 @@ series: ["pstack-deep-dive"]
 
 [`cursor/plugins`](https://github.com/cursor/plugins) 是 Cursor 官方的 plugin repo。裡面有 507 個 plugin，大多數是第三方服務的 MCP 連線設定。真正值得花時間讀的是其中一個目錄：[`pstack/`](https://github.com/cursor/plugins/tree/main/pstack)。
 
-pstack 的作者是 Lauren Tan（網路上叫 poteto）。README 的自我介紹寫著在 Meta、Netflix、Cursor 處理過數百萬行程式碼，也是 React core team 成員、React Compiler 的維護者之一。pstack 是她每天在用的一整套 Agent 工作方式：60 個 skill、22 份 playbook、24 條原則、2 個 subagent。
+pstack 的作者是 Lauren Tan（網路上叫 poteto；[作者說](https://www.youtube.com/watch?v=EWSUvEyFwjc&t=822s) pstack 的 p 就是 potato，名字是在跟 Garry Tan 的 GStack 開玩笑）。README 的自我介紹寫著在 Meta、Netflix、Cursor 處理過數百萬行程式碼，也是 React core team 成員、React Compiler 的維護者之一。pstack 是她每天在用的一整套 Agent 工作方式：60 個 skill、22 份 playbook、24 條原則、2 個 subagent。
 
 本系列的論點只有一句：**pstack 有用，不是因為它教模型寫程式，而是因為它把「怎樣才算做對」變成 Agent 自己能執行的檢查。** 這一篇先回答「為什麼需要這種東西」，後面十二篇逐一拆開。
 
@@ -67,6 +67,12 @@ Lauren 在 AI Engineer Code Summit 2026 的演講〈[All Code Is Slop (Except Mi
 pstack 選第三條。README 的說法是 "fearless parallelism"：當你能把一個 Agent 用到很深、信任它寫出可驗證的程式碼，平行化才有意義。
 
 換個角度想：平行化是一個乘法。內圈迴圈（寫、檢查、修）如果有 30% 的產出是壞的，開一百個 Agent 就是一百倍的壞產出，外加修它們的 token。演講的原話是，如果內圈產生 slop，把它自動化只會產生更多 slop。**所以順序不能反：先修內圈，再複製。**
+
+### 信任是一條曲線，不是開關
+
+在[另一場分享](https://www.youtube.com/watch?v=EWSUvEyFwjc&t=120s)裡，作者用管理來比喻：主管不信任團隊時，就只能微觀管理。對 Agent 也一樣，連一個 Agent 的產出都不信任，就不可能放心開一百個。當時的狀態是，某天早上醒來有大約 20 個 PR 已經自動合併，審查是[合併之後在 main 上做的](https://www.youtube.com/watch?v=EWSUvEyFwjc&t=230s)。
+
+同一段也說得很明白：從「盯著每個輸出」到「自動合併」沒有捷徑，直接跳到幾百個雲端 Agent 只會[浪費大量 token](https://www.youtube.com/watch?v=EWSUvEyFwjc&t=1590s)。
 
 ---
 
@@ -189,6 +195,20 @@ pstack 選第三條。README 的說法是 "fearless parallelism"：當你能把�
 - **想知道該不該導入：** 直接看第十三篇，有步驟和我不同意的地方。
 
 所有對 repo 的描述都以 commit `3f7f415`（2026-12-24，pstack 0.15.51）為準。這個專案改得很快，光 10 月就有 79 個 commit 動到 pstack，你讀到時細節可能已經不同，但背後的理由應該還在。
+
+---
+
+### 影片來源
+
+除了 repo，本系列還引用作者的三段影片。影片內容依自動字幕整理，引用處附時間點：
+
+| 影片 | 長度 | 主要用在 |
+|---|---|---|
+| [All Code Is Slop (Except Mine)](https://www.youtube.com/watch?v=O_zcc6Xl12g) | 17 分鐘 | 第一、七、十一篇 |
+| [信任、驗證與 pstack 的由來](https://www.youtube.com/watch?v=EWSUvEyFwjc&t=0s) | 55 分鐘 | 第二、七、十一、十三篇 |
+| [Software factories 對談（與 Matt Palmer）](https://www.youtube.com/watch?v=7_kbBlaCQ9k&t=0s) | 93 分鐘 | 第四、十、十一、十三篇 |
+
+第二段是由第三方頻道上傳的，標題與說明欄的宣傳文字不是影片裡的論點，本系列只引用影片中實際說的內容。
 
 ---
 

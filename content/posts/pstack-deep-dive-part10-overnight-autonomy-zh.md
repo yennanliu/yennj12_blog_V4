@@ -220,6 +220,24 @@ pstack 還附了一個完整的自動化範例 benny，用來處理 Slack 上的
 
 注意它和 worker.md 的規則（PR 直接開成 ready）相反。那條規則的前提是有人主動交辦；benny 處理的是陌生人的回報，所以更保守。**同樣的動作，信任來源不同，預設值就該不同。**
 
+### 所謂「軟體工廠」，就是觸發器加迴圈
+
+benny 這類系統常被叫做 software factory。作者在[對談中](https://www.youtube.com/watch?v=7_kbBlaCQ9k&t=1634s)刻意把這個詞拆掉：工廠就是一個自動化，一個觸發器啟動一個迴圈。收到一封信、程式當掉、每天早上九點，都可以是觸發器。
+
+```
+ 低信任迴圈                          高信任迴圈
+ Agent 寫 ──▶ 人驗證 ──▶ 人再下指令     Agent 寫 ──▶ Agent 驗證 ──▶ 自己修
+    ▲                     │            ▲                          │
+    └─────────────────────┘            └──────────────────────────┘
+ 加上觸發器 = 一千個 PR 等你審        加上觸發器 = 所謂的「工廠」
+```
+
+所以真正難的是迴圈，不是觸發器。觸發器現在用現成的 webhook 或排程就能設定；迴圈的品質要靠前面九篇的東西。作者用成衣廠比喻：如果做出來的 T 恤一穿就破，你該想的[不是產能](https://www.youtube.com/watch?v=7_kbBlaCQ9k&t=1800s)。
+
+判斷自己準備好了沒，有一個簡單的訊號：你是不是[經常一次就讓 Agent 做對](https://www.youtube.com/watch?v=7_kbBlaCQ9k&t=1756s)，下完指令就能走開。
+
+作者團隊的發版流程是一個具體例子：每次發版前，一個協調者會派 Agent 在虛擬機上打開**真正要發布的 build**，到處點、測新功能，[通過才推出](https://www.youtube.com/watch?v=7_kbBlaCQ9k&t=1980s)。至於窮舉邊界情況，則交給 property-based 的 UI 測試工具（Bombadil），它的操作由測試程式產生，不是 Agent，找邊界情況[比 Agent 亂點有效得多](https://www.youtube.com/watch?v=7_kbBlaCQ9k&t=2210s)。
+
 ---
 
 ## 八、建議的升級路線

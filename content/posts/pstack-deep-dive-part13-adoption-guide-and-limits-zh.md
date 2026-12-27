@@ -100,6 +100,12 @@ series: ["pstack-deep-dive"]
 
 作者自己花了六個月。她有全職投入、工具團隊的資源，以及很深的經驗。**預期你會更慢，是合理的。**
 
+### 還沒有使用者？先不要蓋工廠
+
+如果產品還在找方向，連這張順序表都可以先放著。作者的建議是[把「factory」這個詞設成靜音](https://www.youtube.com/watch?v=7_kbBlaCQ9k&t=4770s)：沒有使用者、沒有回報，自動化處理回報的系統就沒有東西可以處理。這時該縮短的是「發布 → 收到意見 → 修改」這個迴圈，手動做也沒關係。
+
+對談中有個很好的比喻：剛學網球就買最貴的球拍和全套裝備。沉迷於調整 Agent 工作流，[卻沒有交付任何東西](https://www.youtube.com/watch?v=7_kbBlaCQ9k&t=4000s)，是同一種陷阱。
+
 ### 第一週的具體清單
 
 - [ ] 選一個最常犯的錯誤，寫成 lint，錯誤訊息附上替代做法（一小時）
@@ -150,6 +156,10 @@ series: ["pstack-deep-dive"]
 
 一個粗略的判斷法：如果一個 bug 上線的代價是幾小時的工程時間，多花的驗證 token 很划算；如果是內部小工具，壞了重開就好，多半不值得。先用 `small` 預算開始，看結果再往上調。
 
+作者自己也被問過這個問題，[回答很坦白](https://www.youtube.com/watch?v=EWSUvEyFwjc&t=2869s)：在 AI 公司上班，token 沒有上限，所以不能說每個人都該用同樣的方式做。提出的辯護是投資報酬率：前期重構和加限制很花 token，但之後連較小的模型、設計師和 PM 都能安全地貢獻。那次把整個 App 搬到新架構，[用了超過 600 個 PR](https://www.youtube.com/watch?v=EWSUvEyFwjc&t=2040s)。
+
+另一個論點對預算有限的人更重要：金字塔愈下層愈貴。lint 和編譯器檢查[不花 token](https://www.youtube.com/watch?v=7_kbBlaCQ9k&t=2479s)，而 rules 與 skills 每次對話都要付費，還要定期重跑 eval。所以**預算愈緊，愈該從 lint 開始**，而不是從收集 skill 開始。
+
 ### 個人風格與公共產品
 
 pstack 幾乎由一個人維護。優點是一致，缺點是改動快而且品味強烈。10 月有 79 個 commit，11 月路由器一次砍半。跟著最新版走，你的工作流會在沒有預告的情況下改變。Claude Code 對第三方市集預設不自動更新，會停在你安裝的版本，這反而是好的預設值。**團隊使用請固定版本，升級當成相依套件升級來審。**
@@ -198,6 +208,8 @@ pstack 幾乎由一個人維護。優點是一致，缺點是改動快而且品�
 
 - [pstack 原始碼與指南](https://github.com/cursor/plugins/tree/main/pstack)
 - 演講：[All Code Is Slop (Except Mine)](https://www.youtube.com/watch?v=O_zcc6Xl12g)
+- 分享：[信任曲線、驗證 skill 與 pstack 的由來](https://www.youtube.com/watch?v=EWSUvEyFwjc&t=0s)（55 分鐘，第三方頻道上傳）
+- 對談：[Software factories 與 poteto pyramid v2](https://www.youtube.com/watch?v=7_kbBlaCQ9k&t=0s)（93 分鐘，與 Matt Palmer）
 - 本站：[Claude Code 最佳實踐](/posts/claude-code-best-practices-zh/)、[寫給 Agent 的規格](/posts/ai-coding-interview-prep-part5-specs-for-agents-zh/)、[Cloudflare 安全稽核 skill 解析](/posts/cloudflare-security-audit-skill-part1-pipeline-zh/)
 
 ---

@@ -53,6 +53,8 @@ separate before serializing shared state. give each attempt its own worktree, no
 
 這能運作，是因為名字背後有一份 Agent 已經讀過的完整規則。對一個沒讀過的 Agent 喊口號是沒有用的。
 
+作者在[對談中](https://www.youtube.com/watch?v=7_kbBlaCQ9k&t=847s)把這件事說得更廣：你能 prompt 出什麼，受限於你能想像什麼，也受限於你掌握的詞彙。說得出 idempotent 的人，一個詞就能要到別人描述三段也要不到的東西。原則庫因此有第二個用途：它也在教人這些詞。
+
 ---
 
 ## 二、全部 24 條，一張表
