@@ -3,7 +3,7 @@ title: "pstack 深度解析（十八）：測試全綠的 bug — 一個從第�
 date: 2026-12-27T17:41:00+08:00
 draft: false
 weight: 18
-description: "一個勾選框從加入的那個 commit 起就沒有作用，超過七個月沒有回報紀錄，專屬的測試卻一直通過。本篇比較有驗證 skill 的 pstack 和一般 Claude Code 怎麼修它：根因相同，pstack 快一倍，但對方多做了一件更好的事。"
+description: "一個勾選框從加入的那個 commit 起就沒有作用，有人在 PR 說明裡寫下它，兩天後補上的測試卻通過了。本篇比較有驗證 skill 的 pstack 和一般 Claude Code 怎麼修它：根因相同，pstack 快一倍，但對方多做了一件更好的事。"
 categories: ["all", "ai", "engineering"]
 tags: ["pstack", "Testing", "Debugging", "Claude Code", "AI Agents", "Verification", "繁體中文"]
 authors: ["yen"]
@@ -52,11 +52,15 @@ series: ["pstack-deep-dive"]
 
 翻 git 歷史，那段 `onclick` 和勾選框是在**同一個 commit** 加入的，日期是 2026-05-19。換句話說，單筆勾選從來沒有正常運作過。
 
+更可惜的是，**有人發現過。** 11 月 13 日把 `app.js` 拆成模組的 [PR #100](https://github.com/yennanliu/agent_auto_system/pull/100)，說明裡就寫著：注意到一個既有的 bug，勾選框所在的格子有 `onclick="event.stopPropagation()"`，單筆勾選傳不到監聽器，這次刻意不修。
+
+「重構不混入行為修正」是正確的紀律。問題出在下一步：這段觀察只留在 PR 說明裡，沒有變成 issue，也沒有變成一個會失敗的測試。PR 合併之後，就沒有人會再讀到它。
+
 ---
 
 ## 二、專屬的測試為什麼通過
 
-2026 年 11 月，專案替每個 UI 模組補了測試，其中就有這一個：
+**兩天後**，專案替每個 UI 模組補了測試，其中就有這一個：
 
 ```js
 test('row checkbox toggles selection and row highlight; ...', async () => {
@@ -74,7 +78,7 @@ test('row checkbox toggles selection and row highlight; ...', async () => {
 | `onclick="..."` 屬性 | 執行 | **忽略** |
 | 點勾選框的結果 | 沒反應 | 正常 |
 
-造成 bug 的那一行，剛好是測試環境唯一看不到的那一種。測試不但沒抓到問題，還提供了錯誤的信心：任何人懷疑這個功能時，看到有專屬的測試而且通過，就會去查別的地方。
+造成 bug 的那一行，剛好是測試環境唯一看不到的那一種。測試不但沒抓到問題，還提供了錯誤的信心：PR 說明說它壞了，測試說它是好的，而大家看的是測試。
 
 ---
 
@@ -119,7 +123,7 @@ const dom = new JSDOM(html, { url, pretendToBeVisual: true, runScripts: 'dangero
 
 **知道什麼時候不該照流程走。** playbook 要求把實作交給 subagent，它在報告裡說明只改 3 行所以自己動手。
 
-但最大的差別發生在這個任務**之前**：這個 bug 是驗證 skill 找到的。一般的 Claude Code 修得很好，前提是有人先告訴它哪裡壞了，而 repo 的 issue 和 PR 裡找不到任何相關紀錄。
+但最大的差別發生在這個任務**之前**：是驗證 skill 讓這個 bug 重新浮現，而且這次留在一個每次執行都會變紅的步驟裡，不是留在一段文字裡。一般的 Claude Code 修得很好，前提是有人先告訴它哪裡壞了。
 
 ---
 
@@ -159,6 +163,7 @@ def test_inline_handlers_do_not_stop_propagation():
 
 - [ ] 前端測試用 jsdom 的話，HTML 裡還有沒有 `on*="..."` 屬性？有的話，打開 `runScripts` 或改用 `addEventListener`。
 - [ ] 挑三個最重要的功能，在真的瀏覽器裡手動點一次。測試全綠也要點。
+- [ ] 在 PR 說明裡寫下「發現但不修」的問題時，同時開一張 issue，或留一個標記為 todo 的失敗測試。
 - [ ] 修 bug 的 PR 範本加一欄：「為什麼原本的測試沒抓到？」
 - [ ] 新的回歸測試要在修正**之前**的程式碼上跑一次，確認它是紅的。
 
@@ -167,7 +172,7 @@ def test_inline_handlers_do_not_stop_propagation():
 ```
   驗證 skill（一次投資）
         │
-        ├──▶ 照地圖走一遍 ──▶ 找到沒人回報的 bug
+        ├──▶ 照地圖走一遍 ──▶ 找回被遺忘的 bug
         │                          │
         │                          ▼
         └──▶ 現成的重現環境 ──▶ 修得更快
@@ -182,11 +187,11 @@ def test_inline_handlers_do_not_stop_propagation():
 
 ## 重點整理
 
-- 勾選框從 2026-05-19 加入那天起就沒有作用，專屬的測試卻一直通過。
+- 勾選框從 2026-05-19 加入那天起就沒有作用。11 月有人在 PR 說明裡記下來，兩天後補的測試卻通過了。
 - 原因是 jsdom 預設忽略 `onclick` 屬性，而 bug 剛好就在那裡。
 - 兩邊根因相同、修法等效。pstack 因為有驗證 skill，快了一倍。
 - 沒有 pstack 的版本多寫了一個靜態檢查，在這一點上做得比較好。
-- pstack 最大的貢獻在修正之前：是它的驗證流程發現了這個 bug。
+- pstack 最大的貢獻在修正之前：是它的驗證流程讓這個 bug 重新浮現。
 
 > 修正目前只在本機的實驗分支，還沒有送回 agent_auto_system。
 
