@@ -120,7 +120,7 @@ series: ["pstack-deep-dive"]
 
 理由可以從兩個方向理解（以下是我的解讀）。第一，舊 context 裡塞滿了上一輪的嘗試，包含已經被否定的方向，模型會受它影響。第二，如果一份任務沒辦法用文字交接，代表關鍵資訊只活在某個 agent 的 context 裡，那個 agent 一死，工作就沒了。
 
-**強迫交接，等於強迫把狀態寫下來。** 這在第十篇談整夜執行時會變成生死問題。
+**強迫交接，等於強迫把狀態寫下來。** 這在[第十篇](/posts/pstack-deep-dive-part10-overnight-autonomy-zh/)談整夜執行時會變成生死問題。
 
 ---
 
@@ -272,8 +272,8 @@ Report: root cause in one sentence, file:line, the output, and what you
 - [（六）architect、arena、swarm、interrogate](/posts/pstack-deep-dive-part6-arena-swarm-interrogate-zh/)
 - [（七）Runtime 驗證與 feature map](/posts/pstack-deep-dive-part7-runtime-verification-zh/)
 - [（八）形式化驗證與 statechart](/posts/pstack-deep-dive-part8-formal-verification-statechart-zh/)
-- （九）從 PR 到 merge：watch-pr 與 Shipping
-- （十）讓 Agent 跑一整夜
-- （十一）回饋迴圈：把糾正變成 lint
-- （十二）cursor/plugins 的其他部分
-- （十三）導入指南與限制
+- [（九）從 PR 到 merge：watch-pr 與 Shipping](/posts/pstack-deep-dive-part9-shipping-and-watch-pr-zh/)
+- [（十）讓 Agent 跑一整夜](/posts/pstack-deep-dive-part10-overnight-autonomy-zh/)
+- [（十一）回饋迴圈：把糾正變成 lint](/posts/pstack-deep-dive-part11-feedback-loops-zh/)
+- [（十二）cursor/plugins 的其他部分](/posts/pstack-deep-dive-part12-the-rest-of-cursor-plugins-zh/)
+- [（十三）導入指南與限制](/posts/pstack-deep-dive-part13-adoption-guide-and-limits-zh/)

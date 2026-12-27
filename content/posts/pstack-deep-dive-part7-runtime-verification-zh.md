@@ -273,8 +273,8 @@ App 一改，地圖就開始過期。`maintain-verification-skill` 是維護迴�
 - [（六）architect、arena、swarm、interrogate](/posts/pstack-deep-dive-part6-arena-swarm-interrogate-zh/)
 - **（七）Runtime 驗證與 feature map（本篇）**
 - [（八）形式化驗證與 statechart](/posts/pstack-deep-dive-part8-formal-verification-statechart-zh/)
-- （九）從 PR 到 merge：watch-pr 與 Shipping
-- （十）讓 Agent 跑一整夜
-- （十一）回饋迴圈：把糾正變成 lint
-- （十二）cursor/plugins 的其他部分
-- （十三）導入指南與限制
+- [（九）從 PR 到 merge：watch-pr 與 Shipping](/posts/pstack-deep-dive-part9-shipping-and-watch-pr-zh/)
+- [（十）讓 Agent 跑一整夜](/posts/pstack-deep-dive-part10-overnight-autonomy-zh/)
+- [（十一）回饋迴圈：把糾正變成 lint](/posts/pstack-deep-dive-part11-feedback-loops-zh/)
+- [（十二）cursor/plugins 的其他部分](/posts/pstack-deep-dive-part12-the-rest-of-cursor-plugins-zh/)
+- [（十三）導入指南與限制](/posts/pstack-deep-dive-part13-adoption-guide-and-limits-zh/)
