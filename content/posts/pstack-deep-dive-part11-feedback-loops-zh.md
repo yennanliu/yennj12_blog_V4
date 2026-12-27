@@ -66,10 +66,18 @@ series: ["pstack-deep-dive"]
 
 ```javascript
 // eslint.config.js
-"no-restricted-globals": ["error", {
-  name: "fetch",
-  message: "Use apiClient from '@/lib/api-client'. It adds auth and retries."
-}]
+export default [
+  {
+    files: ["src/**/*.js"],
+    ignores: ["src/lib/api-client.js"], // client 自己需要用 fetch
+    rules: {
+      "no-restricted-globals": ["error", {
+        name: "fetch",
+        message: "Use apiClient from '@/lib/api-client'. It adds auth and retries.",
+      }],
+    },
+  },
+];
 ```
 
 **錯誤訊息要寫出替代方案**，這點很關鍵。對 Agent 來說，lint 的錯誤訊息就是最有效的 prompt：時機完全正確、只在需要時出現、而且不處理就過不了。
@@ -89,7 +97,7 @@ series: ["pstack-deep-dive"]
 
 ### 三個讓它真的能落地的細節
 
-**舊的違規很多時，只擋新增的。** 現有 300 處違規，不可能一次修完。讓檢查只在數量增加時失敗，先止血，再慢慢清。演講給的順序也是一樣：先用 lint 擋新的，再清理舊的複製品。
+**舊的違規很多時，只擋新增的。** 現有 300 處違規，不可能一次修完。先記下現有的違規當作基準，只有新增的才失敗，先止血，再慢慢清。最簡單的做法是比總數，但它有漏洞：同一個 PR 修掉一處舊的、又新增一處，總數不變就會通過。要真的擋住每一個新違規，基準要記到檔案或位置，而不只是一個數字。演講給的順序也是一樣：先用 lint 擋新的，再清理舊的複製品。
 
 **證明檢查會失敗。** 每個新檢查都要拿一個**過去真實發生的錯誤**來試。這和[第八篇](/posts/pstack-deep-dive-part8-formal-verification-statechart-zh/)「沒看過它失敗，就什麼都沒證明」是同一件事。
 
@@ -176,10 +184,11 @@ eval 還有一個常被忽略的成本：[換模型就該重跑](https://www.you
 
 小團隊不需要全部做到。最小可行的版本是：
 
-1. 挑 3 個過去真實的任務，把 repo 回到當時的 commit。
+1. 挑 3 個過去真實、而且**會碰到這條規則**的任務，把 repo 回到當時的 commit。
 2. 有這條規則、沒有這條規則，各跑 3 次。
 3. 用一個寫好的腳本判斷違規與否。
-4. 沒有差別就刪掉那條規則。
+4. 沒有這條規則時明明有機會違規，卻也沒有違規，才考慮刪掉。
+5. 如果任務根本沒碰到這條規則，或差距小於雜訊，結果就是**沒有結論**。換任務或多跑幾次，不要當成「沒用」的證據。
 
 光是這樣，就比絕大多數「我覺得加了之後好像有比較好」可靠。
 

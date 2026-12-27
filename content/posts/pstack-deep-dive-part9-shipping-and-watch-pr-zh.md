@@ -90,7 +90,9 @@ export interface ReadyPr {
 }
 ```
 
-差別在於：`ready` 不再是一個布林值，而是**一份證明**。要建立 `ReadyPr`，就必須先拿到 `CiClean`，而 `CiClean` 的 `failed` 型別是空陣列。編譯器會逼你走過每一道檢查。
+差別在於：`ready` 不再是一個布林值，而是**一份證明**。要建立 `ReadyPr`，就必須先拿到 `CiClean`，而 `CiClean` 的 `failed` 型別是空陣列。少交一項，或交出不是空的失敗清單，都無法編譯。
+
+型別保證的是證據的**形狀**，不是來源。它沒辦法證明這些空陣列真的來自一次新的 CI 查詢；有人硬塞一個 `[]`，照樣能編譯。所以產生 `CiClean` 的地方要集中在少數函式，並且用測試守住。
 
 另外三個手法：
 
@@ -200,11 +202,17 @@ PR 5 雖然通過，但它的程式碼建立在 PR 4 之上，不可能單獨落
 
 ```bash
 # 比較驗證當時與現在的修改內容是否相同
-git diff main...<驗證時的 sha> | git patch-id --stable
-git diff main...<現在的 sha>   | git patch-id --stable
+# 兩邊都用「當時的 base」，所以驗證時要連 base 的 SHA 一起記下來
+git diff <驗證時的 base sha>..<驗證時的 sha> | git patch-id --verbatim
+git diff <現在的 base sha>..<現在的 sha>     | git patch-id --verbatim
 ```
 
 （指令是我寫的示意，playbook 只指定比較 patch-id。）
+
+兩個容易踩的坑，我都在測試用的 repo 重現過：
+
+- **舊的 diff 不能拿新的 main 來比。** PR 1 用 squash 合併後，它原本的 commit 不在 main 的歷史裡，`main...<舊 sha>` 會把 PR 1 的內容也算進去，沒改過的 PR 2 就得到不同的指紋。
+- **`--stable` 會忽略空白。** 把字串改成 `"a b"` 和改成 `"ab"`，得到的指紋一樣。`--verbatim` 才會區分。
 
 相同就沿用判決，但**新的 head 仍然要自己的綠色 CI**。不同就要看差異落在哪：如果只動到測試、文件、lint 設定，而且建置結果相同，那一條驗證仍然成立；其他情況重新驗證。
 
