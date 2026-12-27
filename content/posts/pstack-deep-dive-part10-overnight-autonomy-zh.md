@@ -108,13 +108,12 @@ playbook 用同一個方向的規則補強：停滯時要**換方法**，不是�
 
 `show-me-your-work` 是整套過夜機制的關鍵。它是一個 TSV 檔，一個決策一列：
 
-```text
-ts          phase    decision                       why                       evidence         result
-09:02       frame    先數工作量，約 100 個元件        想先知道規模              commit 3a9f1c2   開始前找到 5 件要釐清的事
-09:40       harness  改動前先替舊版截圖               才能比較新舊              baseline/        存了 120 張參考圖
-11:15       widget   搬移樣式，外觀不變               維持小改動                pixel-diff 0     看起來相同，測試通過
-12:30       widget   丟掉一個 helper 的成果，截圖空白  檢查了實際檔案，沒信摘要   worktree reset   已還原，收緊了指示
-```
+| ts | phase | decision | why | evidence | result |
+|---|---|---|---|---|---|
+| 09:02 | frame | 先數工作量，約 100 個元件 | 想先知道規模 | commit 3a9f1c2 | 開始前找到 5 件要釐清的事 |
+| 09:40 | harness | 改動前先替舊版截圖 | 才能比較新舊 | baseline/ | 存了 120 張參考圖 |
+| 11:15 | widget | 搬移樣式，外觀不變 | 維持小改動 | pixel-diff 0 | 看起來相同，測試通過 |
+| 12:30 | widget | 丟掉一個 helper 的成果，截圖空白 | 檢查了實際檔案，沒信摘要 | worktree reset | 已還原，收緊了指示 |
 
 （改寫自 skill 內附的範例，時間縮短以便閱讀。）
 

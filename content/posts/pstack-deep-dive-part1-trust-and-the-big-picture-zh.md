@@ -18,7 +18,7 @@ series: ["pstack-deep-dive"]
 
 [`cursor/plugins`](https://github.com/cursor/plugins) 是 Cursor 官方的 plugin repo。裡面有 507 個 plugin，大多數是第三方服務的 MCP 連線設定。真正值得花時間讀的是其中一個目錄：[`pstack/`](https://github.com/cursor/plugins/tree/main/pstack)。
 
-pstack 的作者是 Lauren Tan（網路上叫 poteto，所以是 potato stack）。README 的自我介紹寫著在 Meta、Netflix、Cursor 處理過數百萬行程式碼，也是 React core team 成員、React Compiler 的維護者之一。pstack 是她每天在用的一整套 Agent 工作方式：60 個 skill、22 份 playbook、24 條原則、2 個 subagent。
+pstack 的作者是 Lauren Tan（網路上叫 poteto）。README 的自我介紹寫著在 Meta、Netflix、Cursor 處理過數百萬行程式碼，也是 React core team 成員、React Compiler 的維護者之一。pstack 是她每天在用的一整套 Agent 工作方式：60 個 skill、22 份 playbook、24 條原則、2 個 subagent。
 
 本系列的論點只有一句：**pstack 有用，不是因為它教模型寫程式，而是因為它把「怎樣才算做對」變成 Agent 自己能執行的檢查。** 這一篇先回答「為什麼需要這種東西」，後面十二篇逐一拆開。
 
@@ -50,7 +50,7 @@ Lauren 在 AI Engineer Code Summit 2026 的演講〈[All Code Is Slop (Except Mi
 
 ## 二、瓶頸搬家了：從產出到信任
 
-以前一個工程師一天審兩三個 PR。演講裡的說法是，2024 年她進公司審的是同事寫的 3 個 PR，現在這個數字比較接近 300。寫的速度變成一百倍，讀的速度沒變。
+以前一個工程師一天審兩三個 PR。演講裡的說法是，2024 年她上班時要審的是同事寫的 3 個 PR，現在這個數字比較接近 300。寫的速度變成一百倍，讀的速度沒變。
 
 ```
   以前                               現在

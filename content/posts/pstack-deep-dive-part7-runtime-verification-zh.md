@@ -16,7 +16,7 @@ series: ["pstack-deep-dive"]
 > 它沒有說謊。測試真的通過了，只是沒有任何測試去按那個按鈕。\
 > 要 Agent 對結果負責，得先給它眼睛和手。
 
-[第一篇](/posts/pstack-deep-dive-part1-trust-and-the-big-picture-zh/)的信任金字塔裡，驗證在第三層。作者在演講中引用了同行的分配比例：每天的 token 有 70% 用在驗證，20～30% 用在產出程式碼。README 也直接說，導入時第一件該做的事是建立驗證 skill，再考慮自動化。
+[第一篇](/posts/pstack-deep-dive-part1-trust-and-the-big-picture-zh/)的信任金字塔裡，驗證在第三層。作者在演講中引用了同行的分配比例：每天的 token 有 70% 用在驗證，20～30% 用在產出程式碼。pstack 指南也把「還不信任迴圈就開始跑迴圈」列為常見的坑，建議先讓驗證 skill 能用。
 
 論點是：**Agent 能多自主，取決於它能多便宜地看到真實結果。** 其他所有技巧都建立在這之上。
 

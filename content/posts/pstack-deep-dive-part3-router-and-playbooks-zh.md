@@ -180,7 +180,7 @@ show me the row counts before and after.
 
 ## 六、為什麼沒有規劃 skill
 
-很多 Agent 工作流的第一步是「先寫一份詳細計畫」。pstack 刻意沒有規劃 skill。README 的說法是作者個人不相信規劃，最好的規格是程式碼。
+很多 Agent 工作流的第一步是「先寫一份詳細計畫」。pstack 刻意沒有規劃 skill。README 的說法是：Cursor 內建的 plan mode 可以搭配使用，但作者個人不相信規劃，最好的規格是程式碼。
 
 但它不是反對思考，而是換了順序：
 
