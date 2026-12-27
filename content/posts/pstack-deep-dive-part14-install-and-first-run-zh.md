@@ -190,3 +190,5 @@ pstack 大約是 1.7～3.1 倍的費用、3～5 倍的時間。所以真正的�
 - **（十四）真的裝起來：安裝與實驗設計（本篇）**
 - [（十五）從零開始：TripSplit](/posts/pstack-deep-dive-part15-from-scratch-tripsplit-zh/)
 - [（十六）既有專案的一張 issue：InvestSkill](/posts/pstack-deep-dive-part16-existing-repo-one-issue-zh/)
+- [（十七）給既有專案眼睛：agent_auto_system](/posts/pstack-deep-dive-part17-verification-skill-on-real-repo-zh/)
+- [（十八）測試全綠的 bug](/posts/pstack-deep-dive-part18-green-tests-broken-feature-zh/)
