@@ -5,10 +5,12 @@ draft: false
 weight: 7
 description: "測試全綠，按鈕按下去卻沒反應。本篇拆解 pstack 如何替每個專案生成驗證 skill：五個訪談問題、六個必要章節、從使用者視角寫的 feature map，以及判斷證據夠不夠的五級階梯。"
 categories: ["all", "ai", "engineering"]
-tags: ["pstack", "Verification", "Testing", "Feature Map", "Benchmark", "AI Agents", "繁體中文"]
+tags: ["pstack", "Verification", "Testing", "Feature Map", "Agent", "繁體中文"]
 authors: ["yen"]
 readTime: "14 min"
 series: ["pstack-deep-dive"]
+image: "images/posts/pstack/card-07.png"
+imageAlt: "pstack Deep Dive, Part 7: Runtime Verification"
 ---
 
 > Agent 說：「已完成，所有測試通過。」\
@@ -266,6 +268,8 @@ App 一改，地圖就開始過期。`maintain-verification-skill` 是維護迴�
 下一篇再往上一層：有些 bug 操作一萬次也碰不到，要用形式化驗證才找得出來。
 
 ---
+
+本站延伸閱讀：[Harness 引擎：多模型容錯、自我修正與 LLM 評審](/posts/auto-agent-system-part2-harness-engine-zh/)
 
 > 本文依據 [`cursor/plugins`](https://github.com/cursor/plugins) commit `3f7f415`（2026-12-24，pstack 0.15.51）整理。專案更新頻繁，細節請以 repo 現況為準。
 

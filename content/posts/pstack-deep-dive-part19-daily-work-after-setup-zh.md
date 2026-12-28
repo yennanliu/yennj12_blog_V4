@@ -5,10 +5,12 @@ draft: false
 weight: 19
 description: "TripSplit 裝好驗證 skill 之後，現場請 pstack 加新功能。第一次交出的版本會弄丟使用者的資料；修正時留下的防護，讓下一個功能自動避開同一個坑，連沒裝 pstack 的 Agent 也一樣。"
 categories: ["all", "ai", "engineering"]
-tags: ["pstack", "Claude Code", "AI Agents", "Verification", "Testing", "TypeScript", "繁體中文"]
+tags: ["pstack", "Claude Code", "Agent", "Verification", "Testing", "TypeScript", "繁體中文"]
 authors: ["yen"]
 readTime: "13 min"
 series: ["pstack-deep-dive"]
+image: "images/posts/pstack/card-19.png"
+imageAlt: "pstack Deep Dive, Part 19: Daily Work After Setup"
 ---
 
 > 設定都完成了，測試全過，瀏覽器也操作過。\

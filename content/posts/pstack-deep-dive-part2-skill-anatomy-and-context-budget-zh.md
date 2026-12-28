@@ -9,6 +9,8 @@ tags: ["pstack", "Agent Skills", "Context Engineering", "Prompt Engineering", "C
 authors: ["yen"]
 readTime: "12 min"
 series: ["pstack-deep-dive"]
+image: "images/posts/pstack/card-02.png"
+imageAlt: "pstack Deep Dive, Part 2: Skill Anatomy"
 ---
 
 > 多數人把所有規則塞進一個 `AGENTS.md`，然後納悶為什麼 Agent 開始忽略它。\
@@ -83,7 +85,14 @@ problem they're trying to solve.
  全部 60 個 SKILL.md             30,220（還不含 22 份 playbook 的 8,142）
 ```
 
-3,647 除以 30,220 大約是 12%。這是我依 playbook 內容推估的典型路徑，實際執行會因任務多讀或少讀，但量級不會差太多。
+3,647 除以 30,220 大約是 12%。這是我依 playbook 內容推估的典型路徑。後來實作篇跑了兩次 bug fix，我從執行紀錄核對主 Agent 真正打開的 pstack 檔案：
+
+| 執行 | 讀到的 pstack 指示 | 占全部 SKILL.md |
+|---|---|---|
+| [第十六篇](/posts/pstack-deep-dive-part16-existing-repo-one-issue-zh/)的 issue | 約 3,750 字 | 約 12% |
+| [第十八篇](/posts/pstack-deep-dive-part18-green-tests-broken-feature-zh/)的勾選框 | 約 2,700 字 | 約 9% |
+
+推估的量級是對的，但實際讀的檔案不同：兩次都多讀了幾條原則，也都沒有讀 `tdd` 和 `why` 的全文。在 Claude Code 上還要另外加約 970 字的工具對照表。
 
 這也說明了為什麼路由器的長度最重要。它是每次都要付的錢。pstack 在 2026 年 11 月的一次大改（[#1249](https://github.com/cursor/plugins/pull/1249)）把 `poteto-mode/SKILL.md` 從約 3,488 字砍到 1,717 字，正好砍在最值得砍的地方。
 
@@ -264,6 +273,8 @@ description: "Add or change an HTTP endpoint in services/api. Use when a task
 下一篇看路由器本身：你輸入一句話之後，`/poteto-mode` 怎麼決定要走哪一條路。
 
 ---
+
+本站延伸閱讀：[深入理解 Claude Code Context Window](/posts/claude-code-context-window-deep-dive-zh/)
 
 > 本文依據 [`cursor/plugins`](https://github.com/cursor/plugins) commit `3f7f415`（2026-12-24，pstack 0.15.51）整理。專案更新頻繁，細節請以 repo 現況為準。
 

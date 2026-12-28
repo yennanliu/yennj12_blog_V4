@@ -5,10 +5,12 @@ draft: false
 weight: 12
 description: "離開 pstack，看它所在的 cursor/plugins：plugin 的組成、為什麼有些第三方 PR 不需要人審就能合併、怎麼從一份原始碼產生 Claude Code 版本，以及幾個值得一讀的小 plugin。"
 categories: ["all", "tools", "infrastructure"]
-tags: ["Cursor", "Plugins", "GitHub Actions", "Supply Chain Security", "MCP", "Claude Code", "繁體中文"]
+tags: ["pstack", "Cursor", "GitHub Actions", "Security", "MCP", "Claude Code", "繁體中文"]
 authors: ["yen"]
 readTime: "11 min"
 series: ["pstack-deep-dive"]
+image: "images/posts/pstack/card-12.png"
+imageAlt: "pstack Deep Dive, Part 12: 507 Plugins, Safely"
 ---
 
 > 一個開放投稿的 plugin 市集，每天都有人送 PR。\
@@ -71,16 +73,17 @@ series: ["pstack-deep-dive"]
  ┌─ 閘門 2：既有的驗證 workflow 通過 ─────────────────────┐
  └───────────────────────┬──────────────────────────────┘
                          ▼
- ┌─ 閘門 3：審查機器人對這個 commit 給了綠燈，              │
- │          而且發布者在受信任名單裡                        │
- │          名單沒設定 → 誰都不信任                         │
+ ┌─ 閘門 3：審查機器人與信任名單 ─────────────────────────┐
+ │  審查機器人對這個 commit 給了綠燈                       │
+ │  而且發布者在受信任名單裡                               │
+ │  名單沒設定 → 誰都不信任                                │
  └───────────────────────┬──────────────────────────────┘
                          ▼
                  合併（指定 SHA）
         任何一項不符 → 不是拒絕，是留給人審
 ```
 
-閘門 1 是核心。它沒有試圖判斷「這份 skill 是不是惡意的」，因為那個問題很難有可靠的答案。它直接說：**只要包含 skills、rules、hooks、commands、agents 任何一種元件，一律由人看。** 這是依元件類型判斷，不是檢查內容，所以 README 裡寫了什麼，這道閘門並不會讀懂。 剩下的部分，結構簡單到可以用程式完整檢查。
+閘門 1 是核心。它沒有試圖判斷「這份 skill 是不是惡意的」，因為那個問題很難有可靠的答案。它直接說：**只要包含 skills、rules、hooks、commands、agents 任何一種元件，一律由人看。** 這是依元件類型判斷，不是檢查內容，所以 README 裡寫了什麼，這道閘門並不會讀懂。剩下的部分，結構簡單到可以用程式完整檢查。
 
 ### 值得抄進任何 workflow 的細節
 
@@ -196,6 +199,8 @@ pstack 用 Cursor 的詞彙寫成，但也要能在 Claude Code 上跑。工具�
 最後一篇：如果你想導入，從哪裡開始，哪些該抄，哪些不該。
 
 ---
+
+本站延伸閱讀：[QM 的 Sandbox、Skills 與 Cron](/posts/qm-multiplayer-agent-part5-sandbox-skills-cron-zh/)
 
 > 本文依據 [`cursor/plugins`](https://github.com/cursor/plugins) commit `3f7f415`（2026-12-24，pstack 0.15.51）整理。專案更新頻繁，細節請以 repo 現況為準。
 

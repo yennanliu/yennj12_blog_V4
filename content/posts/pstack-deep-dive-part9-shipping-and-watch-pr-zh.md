@@ -5,10 +5,12 @@ draft: false
 weight: 9
 description: "PR 開出去之後的工作最瑣碎，也最容易出事。本篇拆解 pstack 如何用型別讓「誤報可以合併」寫不出來、怎麼分類機器人審查意見、為什麼驗證者不能是作者，以及 rebase 之後判決還算不算數。"
 categories: ["all", "ai", "engineering"]
-tags: ["pstack", "CI/CD", "Pull Request", "TypeScript", "Type Safety", "Code Review", "繁體中文"]
+tags: ["pstack", "CI/CD", "TypeScript", "Code Review", "Automation", "繁體中文"]
 authors: ["yen"]
 readTime: "13 min"
 series: ["pstack-deep-dive"]
+image: "images/posts/pstack/card-09.png"
+imageAlt: "pstack Deep Dive, Part 9: Green Is Not Mergeable"
 ---
 
 > CI 全綠，機器人按了 approve，Agent 說可以 merge 了。\
@@ -276,6 +278,8 @@ git diff <現在的 base sha>..<現在的 sha>     | git patch-id --verbatim
 下一篇：當這一切都就位，怎麼讓它跑一整個晚上。
 
 ---
+
+本站延伸閱讀：[Cloudflare 安全稽核的 Agent 設計](/posts/cloudflare-security-audit-skill-part2-agent-design-zh/)
 
 > 本文依據 [`cursor/plugins`](https://github.com/cursor/plugins) commit `3f7f415`（2026-12-24，pstack 0.15.51）整理。專案更新頻繁，細節請以 repo 現況為準。
 

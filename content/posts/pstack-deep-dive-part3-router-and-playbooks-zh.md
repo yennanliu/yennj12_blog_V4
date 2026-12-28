@@ -5,10 +5,12 @@ draft: false
 weight: 3
 description: "一個入口、22 份 playbook。本篇跟著一句「重試後會收到兩次通知」走完整個流程：路由怎麼選、為什麼步驟要逐字抄進 todo、自主權的界線畫在哪，以及好 prompt 只需要的五個成分。"
 categories: ["all", "ai", "tools"]
-tags: ["pstack", "AI Agents", "Playbook", "Workflow", "Prompt Engineering", "Debugging", "繁體中文"]
+tags: ["pstack", "Agent", "Playbook", "Workflow", "Prompt Engineering", "Debugging", "繁體中文"]
 authors: ["yen"]
 readTime: "12 min"
 series: ["pstack-deep-dive"]
+image: "images/posts/pstack/card-03.png"
+imageAlt: "pstack Deep Dive, Part 3: Router & Playbooks"
 ---
 
 > 多數人想讓 Agent 更嚴謹，就把 prompt 愈寫愈長：先做這個，再做那個，記得檢查。\
@@ -116,7 +118,7 @@ Prototype 則明文宣告自己是例外：這是唯一一份把「最小改動�
 | 收到第一則訊息 | 覆述目標與最小改動，然後開始 | 誤解與範圍膨脹 |
 | 可以靠執行來回答的岔路 | 做原型，不要問人 | 把人變成瓶頸 |
 | 要寫程式碼 | 先說出資料的形狀 | 邏輯先行，結構事後補 |
-| commit 之前 | 跑 `/deslop` | 多餘的註解與防禦性程式碼 |
+| commit 之前 | 跑 `/deslop`（在另一個 plugin `cursor-team-kit`，要另外安裝） | 多餘的註解與防禦性程式碼 |
 | 量到一個數字 | 跑 benchmark-checklist | 假的加速 |
 | 機器人的審查意見 | 逐條判斷是非 | 照單全收 |
 
@@ -232,6 +234,8 @@ show me the row counts before and after.
 下一篇看 24 條原則，以及為什麼一個名字可以取代一整段指示。
 
 ---
+
+本站延伸閱讀：[Claude Code 開發工作流程完整指南](/posts/claude-code-development-workflow-zh/)
 
 > 本文依據 [`cursor/plugins`](https://github.com/cursor/plugins) commit `3f7f415`（2026-12-24，pstack 0.15.51）整理。專案更新頻繁，細節請以 repo 現況為準。
 

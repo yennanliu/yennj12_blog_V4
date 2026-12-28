@@ -5,10 +5,12 @@ draft: false
 weight: 1
 description: "Cursor 官方 plugin repo 裡的 pstack，把一位工程師的工作紀律寫成 60 個 skill。本篇從作者的演講出發，說明 Agent 時代的瓶頸為什麼是信任而不是產量，並畫出整個系列的地圖。"
 categories: ["all", "ai", "tools"]
-tags: ["pstack", "Cursor", "AI Agents", "Agent Skills", "Code Quality", "Software Factory", "繁體中文"]
+tags: ["pstack", "Cursor", "Agent", "Agent Skills", "Code Quality", "Software Factory", "繁體中文"]
 authors: ["yen"]
 readTime: "12 min"
 series: ["pstack-deep-dive"]
+image: "images/posts/pstack/card-01.png"
+imageAlt: "pstack Deep Dive, Part 1: Trust Before Scale"
 ---
 
 > 多數人用 Coding Agent 的方式：多開幾個，產量就上去了。\
@@ -20,7 +22,7 @@ series: ["pstack-deep-dive"]
 
 pstack 的作者是 Lauren Tan（網路上叫 poteto；[作者說](https://www.youtube.com/watch?v=EWSUvEyFwjc&t=822s) pstack 的 p 就是 potato，名字是在跟 Garry Tan 的 GStack 開玩笑）。README 的自我介紹寫著在 Meta、Netflix、Cursor 處理過數百萬行程式碼，也是 React core team 成員、React Compiler 的維護者之一。pstack 是她每天在用的一整套 Agent 工作方式：60 個 skill、22 份 playbook、24 條原則、2 個 subagent。
 
-本系列的論點只有一句：**pstack 有用，不是因為它教模型寫程式，而是因為它把「怎樣才算做對」變成 Agent 自己能執行的檢查。** 這一篇先回答「為什麼需要這種東西」，後面十二篇逐一拆開。
+本系列的論點只有一句：**pstack 有用，不是因為它教模型寫程式，而是因為它把「怎樣才算做對」變成 Agent 自己能執行的檢查。** 這一篇先回答「為什麼需要這種東西」，第二到十三篇逐一拆開設計，第十四篇之後實際安裝並和沒裝的版本比較。
 
 ---
 
@@ -189,10 +191,12 @@ pstack 選第三條。README 的說法是 "fearless parallelism"：當你能把�
 
 ## 六、這個系列怎麼讀
 
+- **只有十分鐘：** 看[第二十篇](/posts/pstack-deep-dive-part20-when-it-is-worth-it-zh/)的結算，有費用、勝負和不安裝也能用的規則。
 - **想直接帶走工程實踐：** 第四篇（原則）、第七篇（驗證）、第十一篇（回饋迴圈）。
 - **在做自己的 skill 或 plugin：** 第二、三、五篇，再加第十二篇。
 - **想讓 Agent 長時間自己跑：** 第七、九、十篇，順序不要跳。
-- **想知道該不該導入：** 直接看第十三篇，有步驟和我不同意的地方。
+- **想看實際跑起來的樣子：** 第十四篇安裝，第十五到十九篇是有對照組的案例，包括 pstack 輸掉和弄丟資料的那幾次。
+- **想知道該不該導入：** 先看第二十篇的實測結果，再看第十三篇的導入步驟。
 
 所有對 repo 的描述都以 commit `3f7f415`（2026-12-24，pstack 0.15.51）為準。這個專案改得很快，光 10 月就有 79 個 commit 動到 pstack，你讀到時細節可能已經不同，但背後的理由應該還在。
 
@@ -222,6 +226,8 @@ pstack 選第三條。README 的說法是 "fearless parallelism"：當你能把�
 下一篇從最底層開始：一個 skill 到底是什麼，以及 60 個 skill 怎麼做到幾乎不佔 context。
 
 ---
+
+本站延伸閱讀：[Claude Code 最佳實踐指南](/posts/claude-code-best-practices-zh/)
 
 > 本文依據 [`cursor/plugins`](https://github.com/cursor/plugins) commit `3f7f415`（2026-12-24，pstack 0.15.51）整理。專案更新頻繁，細節請以 repo 現況為準。
 

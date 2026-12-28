@@ -5,10 +5,12 @@ draft: false
 weight: 20
 description: "把七篇實作的所有執行放在一起：六組同題比較中，pstack 花了約 2.1 倍的時間和費用，只有一組的結果明顯較好。本篇說明那一組有什麼不同、錢真正該花在哪裡，以及一套不必安裝就能用的做法。"
 categories: ["all", "ai", "engineering"]
-tags: ["pstack", "Claude Code", "AI Agents", "Evaluation", "Verification", "Productivity", "繁體中文"]
+tags: ["pstack", "Claude Code", "Agent", "Evaluation", "Verification", "Productivity", "繁體中文"]
 authors: ["yen"]
-readTime: "9 min"
+readTime: "8 min"
 series: ["pstack-deep-dive"]
+image: "images/posts/pstack/card-20.png"
+imageAlt: "pstack Deep Dive, Part 20: When It Is Worth It"
 ---
 
 > 寫了十三篇介紹一套工作流，又花了七篇實際使用它。\
@@ -133,7 +135,7 @@ pstack 在這裡的角色，比較像**產生這些資產的工具**。驗證 sk
 ```text
 - 交付報告要分開列出：實際執行過的、從程式碼推論的。
 - 會弄丟資料、花錢或對外發送的推論，不能只寫進報告，要先實測。
-- 結果可能受時間影響時，重複執行至少 20 次並回報失敗次數。
+- 結果可能受時間影響時，要重複執行。次數用 3 ÷ 在意的失敗率估算（5% 就是 60 次），回報失敗次數。
 - 新的檢查，要先用修正前的版本證明它會失敗。
 - 修 bug 時，讓同樣的錯以後會自動失敗，錯誤訊息要寫出正確做法。
 - 改變資料格式時，也要測舊程式讀寫新資料。
@@ -177,6 +179,8 @@ pstack 在這裡的角色，比較像**產生這些資產的工具**。驗證 sk
 - 每個條件一次、小任務、medium 預算。請用你自己的專案重做一次，[第十四篇](/posts/pstack-deep-dive-part14-install-and-first-run-zh/)有做法。
 
 ---
+
+本站延伸閱讀：[多 Agent token 最佳化](/posts/multi-agent-token-optimization-claude-code-zh/)
 
 > 本文依據 [`cursor/plugins`](https://github.com/cursor/plugins) commit `3f7f415`（2026-12-24，pstack 0.15.51）整理。專案更新頻繁，細節請以 repo 現況為準。
 

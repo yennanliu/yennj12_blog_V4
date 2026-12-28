@@ -5,10 +5,12 @@ draft: false
 weight: 10
 description: "放著不管的 Agent 最怕兩件事：不知道何時該停，以及早上起來你不知道它做了什麼。本篇拆解 pstack 的過夜合約、append-only 決策紀錄、跨模型稽核，以及每個階段都能停線的 benny 自動化。"
 categories: ["all", "ai", "tools"]
-tags: ["pstack", "Autonomous Agents", "Long-Running Agents", "Observability", "Audit Trail", "Automation", "繁體中文"]
+tags: ["pstack", "Agent", "Observability", "Automation", "繁體中文"]
 authors: ["yen"]
 readTime: "12 min"
 series: ["pstack-deep-dive"]
+image: "images/posts/pstack/card-10.png"
+imageAlt: "pstack Deep Dive, Part 10: Overnight Autonomy"
 ---
 
 > 「幫我跑一整晚，把它做好。」\
@@ -270,6 +272,8 @@ benny 這類系統常被叫做 software factory。作者在[對談中](https://w
 下一篇談時間更長的迴圈：怎麼讓同一個錯誤不需要糾正第三次。
 
 ---
+
+本站延伸閱讀：[自動化任務實戰](/posts/auto-agent-system-part3-automations-zh/)
 
 > 本文依據 [`cursor/plugins`](https://github.com/cursor/plugins) commit `3f7f415`（2026-12-24，pstack 0.15.51）整理。專案更新頻繁，細節請以 repo 現況為準。
 

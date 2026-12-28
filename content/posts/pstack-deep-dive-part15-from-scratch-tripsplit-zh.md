@@ -5,10 +5,12 @@ draft: false
 weight: 15
 description: "用同一句 prompt 請 pstack 和一般 Claude Code 各寫一個旅行分帳 App。pstack 花了三倍的錢，設計和自我檢查更仔細，但十二項隱藏檢查結果完全相同。本篇說明過程，以及為什麼全新的小專案不是它的主場。"
 categories: ["all", "ai", "engineering"]
-tags: ["pstack", "Claude Code", "AI Agents", "TypeScript", "Testing", "Evaluation", "繁體中文"]
+tags: ["pstack", "Claude Code", "Agent", "TypeScript", "Testing", "Evaluation", "繁體中文"]
 authors: ["yen"]
-readTime: "11 min"
+readTime: "8 min"
 series: ["pstack-deep-dive"]
+image: "images/posts/pstack/card-15.png"
+imageAlt: "pstack Deep Dive, Part 15: From Scratch: TripSplit"
 ---
 
 > 你花三倍的錢，請了一位很嚴謹的工程師。\

@@ -5,10 +5,12 @@ draft: false
 weight: 4
 description: "pstack 把工程常識寫成 24 個有名字的規則，每條附觸發條件和可以自我檢查的測試。本篇挑出最值得帶走的十條，附程式碼範例，並說明原則互相衝突時該怎麼選。"
 categories: ["all", "ai", "engineering"]
-tags: ["pstack", "Software Design", "Engineering Principles", "Refactoring", "TypeScript", "AI Agents", "繁體中文"]
+tags: ["pstack", "Best Practices", "TypeScript", "Agent", "Code Quality", "繁體中文"]
 authors: ["yen"]
 readTime: "14 min"
 series: ["pstack-deep-dive"]
+image: "images/posts/pstack/card-04.png"
+imageAlt: "pstack Deep Dive, Part 4: 24 Named Principles"
 ---
 
 > 「不要直接加一個新的 adapter，先看看舊的三個能不能刪，然後再設計。」\
@@ -258,6 +260,8 @@ Foundational Thinking 和 Experience First 的關係，原文講得很漂亮：�
 下一篇談委派：為什麼 subagent 常常不照規矩做事，以及 pstack 怎麼替每個角色選模型。
 
 ---
+
+本站延伸閱讀：[為 Agent 撰寫規格](/posts/ai-coding-interview-prep-part5-specs-for-agents-zh/)
 
 > 本文依據 [`cursor/plugins`](https://github.com/cursor/plugins) commit `3f7f415`（2026-12-24，pstack 0.15.51）整理。專案更新頻繁，細節請以 repo 現況為準。
 
