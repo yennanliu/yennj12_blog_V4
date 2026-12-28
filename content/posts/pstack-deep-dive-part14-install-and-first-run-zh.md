@@ -148,10 +148,12 @@ project's .claude/rules/pstack-models.md instead of the home directory.
 
 ### 這個實驗不能告訴你什麼
 
-- **每個條件只跑一次。** Agent 每次的表現都不同，跑一次的勝負可能只是運氣。文中只有少數地方有重複測量，會特別標明。
+- **第十四到二十篇，每個條件只跑一次。** Agent 每次的表現都不同，跑一次的勝負可能只是運氣。文中只有少數地方有重複測量，會特別標明。
 - **預算是 medium。** 預設的 `large` 推理更深、也更貴，我沒有測。
 - **執行者有既定立場。** 我已經寫了十三篇介紹它，所以特別留意對它不利的證據。
 - **費用是 CLI 回報的 API 等值價格**，不是訂閱帳單。
+
+（issue #57 後來在[第二十一篇](/posts/pstack-deep-dive-part21-same-code-second-look-zh/)重做到每邊五次，差距變小了。）
 
 所以請把這七篇當成**有對照組的案例研究**，而不是 benchmark。
 
@@ -212,3 +214,6 @@ pstack 大約是 1.7～3.1 倍的費用、3～5 倍的時間。所以真正的�
 - [（十八）測試全綠的 bug](/posts/pstack-deep-dive-part18-green-tests-broken-feature-zh/)
 - [（十九）設定完成之後的日常](/posts/pstack-deep-dive-part19-daily-work-after-setup-zh/)
 - [（二十）結算：什麼時候值得](/posts/pstack-deep-dive-part20-when-it-is-worth-it-zh/)
+- [（二十一）重跑一次，兩個結論變了](/posts/pstack-deep-dive-part21-same-code-second-look-zh/)
+- [（二十二）試用 /correct 與 watch-pr](/posts/pstack-deep-dive-part22-correct-and-watch-pr-zh/)
+- [（速查表）一頁看完](/posts/pstack-deep-dive-cheatsheet-zh/)

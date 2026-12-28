@@ -18,6 +18,8 @@ series: ["pstack-deep-dive"]
 
 這是我認為整個 pstack 裡**最值得帶走**的一篇，而且不需要用 Cursor，也不需要裝任何 plugin。
 
+（這一篇是讀原始碼的整理，`/correct` 的實際執行在[第二十二篇](/posts/pstack-deep-dive-part22-correct-and-watch-pr-zh/)。）
+
 論點是：**糾正 Agent 的正確產出是一個會失敗的檢查，不是一段更長的 prompt。** 文字是最後手段，而且文字也該證明自己有用。
 
 ---
@@ -318,3 +320,6 @@ eval 還有一個常被忽略的成本：[換模型就該重跑](https://www.you
 - [（十八）測試全綠的 bug](/posts/pstack-deep-dive-part18-green-tests-broken-feature-zh/)
 - [（十九）設定完成之後的日常](/posts/pstack-deep-dive-part19-daily-work-after-setup-zh/)
 - [（二十）結算：什麼時候值得](/posts/pstack-deep-dive-part20-when-it-is-worth-it-zh/)
+- [（二十一）重跑一次，兩個結論變了](/posts/pstack-deep-dive-part21-same-code-second-look-zh/)
+- [（二十二）試用 /correct 與 watch-pr](/posts/pstack-deep-dive-part22-correct-and-watch-pr-zh/)
+- [（速查表）一頁看完](/posts/pstack-deep-dive-cheatsheet-zh/)

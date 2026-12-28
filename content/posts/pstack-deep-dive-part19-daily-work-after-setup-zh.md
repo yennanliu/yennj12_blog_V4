@@ -246,7 +246,7 @@ pstack 不會替你做這個判斷。它忠實地執行了我的要求，而要�
 - 有沒有裝 pstack，在這裡沒有影響結果。**知識要放在 repo 裡，不是放在工具裡。**
 - 每個組合只跑一次，而且我挑的功能剛好會踩到這個坑，請當成案例，不是統計。
 
-下一篇把所有實驗放在一張表上，回答最後一個問題：什麼時候值得。
+下一篇把所有實驗放在一張表上，回答一個問題：什麼時候值得。[第二十一篇](/posts/pstack-deep-dive-part21-same-code-second-look-zh/)則回頭測試：第三節這個弄丟資料的版本，如果交件前請另一個 session 審查，擋不擋得住。
 
 ---
 
@@ -274,3 +274,6 @@ pstack 不會替你做這個判斷。它忠實地執行了我的要求，而要�
 - [（十八）測試全綠的 bug](/posts/pstack-deep-dive-part18-green-tests-broken-feature-zh/)
 - **（十九）設定完成之後的日常（本篇）**
 - [（二十）結算：什麼時候值得](/posts/pstack-deep-dive-part20-when-it-is-worth-it-zh/)
+- [（二十一）重跑一次，兩個結論變了](/posts/pstack-deep-dive-part21-same-code-second-look-zh/)
+- [（二十二）試用 /correct 與 watch-pr](/posts/pstack-deep-dive-part22-correct-and-watch-pr-zh/)
+- [（速查表）一頁看完](/posts/pstack-deep-dive-cheatsheet-zh/)

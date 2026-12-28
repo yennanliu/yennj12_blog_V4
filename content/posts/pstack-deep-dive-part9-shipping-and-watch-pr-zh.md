@@ -18,6 +18,8 @@ series: ["pstack-deep-dive"]
 
 [前一篇](/posts/pstack-deep-dive-part8-formal-verification-statechart-zh/)為止談的是怎麼把一個改動做對。本篇談把它送進主線：等 CI、處理審查、合併。這段路很無聊，所以大家都想自動化；出錯時代價又最高，所以自動化要特別小心。
 
+（`watch-pr` 後來用真的 PR 測過，結果和三個陷阱在[第二十二篇](/posts/pstack-deep-dive-part22-correct-and-watch-pr-zh/)。）
+
 論點是：**交付的安全性來自把「誰能說可以」定義清楚。** pstack 把它拆成三個角色：watcher 只報告事實，babysit 清除障礙但不能合併，shipping 只合併獨立驗證過的那一段。
 
 ---
@@ -303,3 +305,6 @@ git diff <現在的 base sha>..<現在的 sha>     | git patch-id --verbatim
 - [（十八）測試全綠的 bug](/posts/pstack-deep-dive-part18-green-tests-broken-feature-zh/)
 - [（十九）設定完成之後的日常](/posts/pstack-deep-dive-part19-daily-work-after-setup-zh/)
 - [（二十）結算：什麼時候值得](/posts/pstack-deep-dive-part20-when-it-is-worth-it-zh/)
+- [（二十一）重跑一次，兩個結論變了](/posts/pstack-deep-dive-part21-same-code-second-look-zh/)
+- [（二十二）試用 /correct 與 watch-pr](/posts/pstack-deep-dive-part22-correct-and-watch-pr-zh/)
+- [（速查表）一頁看完](/posts/pstack-deep-dive-cheatsheet-zh/)

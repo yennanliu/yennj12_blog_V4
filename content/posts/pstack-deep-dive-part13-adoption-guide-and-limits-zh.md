@@ -16,7 +16,7 @@ series: ["pstack-deep-dive"]
 > 工具可以一天裝完，信任不行。\
 > 值得抄的是順序，不是檔案。
 
-這是理論部分的最後一篇，從[第十四篇](/posts/pstack-deep-dive-part14-install-and-first-run-zh/)開始是實際執行的紀錄。前面拆解了 pstack 怎麼運作，這一篇回答：你該拿它怎麼辦？
+這是理論部分的最後一篇，從[第十四篇](/posts/pstack-deep-dive-part14-install-and-first-run-zh/)開始是實際執行的紀錄，只想看結論可以直接跳到[一頁速查表](/posts/pstack-deep-dive-cheatsheet-zh/)。前面拆解了 pstack 怎麼運作，這一篇回答：你該拿它怎麼辦？
 
 論點是：**pstack 最有價值的部分不需要安裝。** 它是一組關於「怎樣才敢信任 Agent」的判斷，而那些判斷可以用你現有的工具實現。
 
@@ -130,17 +130,17 @@ series: ["pstack-deep-dive"]
 | 大型組織 | 借原理，用自己的 lint、CI、權限系統實現 |
 | Codebase 沒有測試、啟動很麻煩 | 先別裝。先修環境，任何 Agent 工作流都救不了這件事 |
 
-（前兩列在實測後改寫過。原本我建議直接裝；[第二十篇](/posts/pstack-deep-dive-part20-when-it-is-worth-it-zh/)的結果是六組比較只有一組明顯較好，所以改成有條件地用。）
+（前兩列在實測後改寫過。原本我建議直接裝；[第二十篇](/posts/pstack-deep-dive-part20-when-it-is-worth-it-zh/)的結果是六組比較只有一組較好，[重做後](/posts/pstack-deep-dive-part21-same-code-second-look-zh/)差距又變小，所以改成有條件地用。）
 
 如果要改寫，pstack 有 `/automate-me`，它會根據你過去的紀錄產生你自己的版本。README 也主動說你可能不會想要完全一樣的東西。
 
 值得單獨拿出來的 skill，依「投入產出比」排序是我的主觀意見：
 
-1. `correct`：與工具無關，馬上有用。
+1. `correct`：與工具無關，馬上有用（[實測](/posts/pstack-deep-dive-part22-correct-and-watch-pr-zh/)）。
 2. `create-verification-skill`：最費工，但其他一切都靠它。
 3. `blast-radius`：一個人就能用，審查品質立刻提升。
 4. `show-me-your-work`：只有一支 42 行的腳本和一個格式。
-5. `interrogate`：「跑給我看」的規則，貼到任何審查 prompt 都有效。
+5. `interrogate`：「跑給我看」的規則，貼到任何審查 prompt 都能用（[實測](/posts/pstack-deep-dive-part21-same-code-second-look-zh/)）。
 
 ---
 
@@ -242,3 +242,6 @@ pstack 幾乎由一個人維護。優點是一致，缺點是改動快而且品�
 - [（十八）測試全綠的 bug](/posts/pstack-deep-dive-part18-green-tests-broken-feature-zh/)
 - [（十九）設定完成之後的日常](/posts/pstack-deep-dive-part19-daily-work-after-setup-zh/)
 - [（二十）結算：什麼時候值得](/posts/pstack-deep-dive-part20-when-it-is-worth-it-zh/)
+- [（二十一）重跑一次，兩個結論變了](/posts/pstack-deep-dive-part21-same-code-second-look-zh/)
+- [（二十二）試用 /correct 與 watch-pr](/posts/pstack-deep-dive-part22-correct-and-watch-pr-zh/)
+- [（速查表）一頁看完](/posts/pstack-deep-dive-cheatsheet-zh/)
