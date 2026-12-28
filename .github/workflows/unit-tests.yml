@@ -1,0 +1,26 @@
+# Unit tests for the client-side search ranking. No npm install: the tests use
+# Node's built-in runner and load search.js directly.
+name: Unit tests
+
+on:
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run search tests
+        run: node --test tests/search.test.js
