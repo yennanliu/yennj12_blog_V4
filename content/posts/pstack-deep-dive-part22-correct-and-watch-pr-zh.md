@@ -223,7 +223,7 @@ gh pr checks <編號> --watch --fail-fast
 
 所有指令、費用和不必安裝的規則，整理在[一頁速查表](/posts/pstack-deep-dive-cheatsheet-zh/)。
 
-> `/correct` 的兩個 commit 目前只在本機的實驗分支，還沒有送回 agent_auto_system。
+> `/correct` 的兩個 commit 已經送回 agent_auto_system：[PR #230](https://github.com/yennanliu/agent_auto_system/pull/230)。
 
 ---
 
