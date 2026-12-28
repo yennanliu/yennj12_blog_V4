@@ -189,12 +189,13 @@ pstack 選第三條。README 的說法是 "fearless parallelism"：當你能把�
 
 ## 六、這個系列怎麼讀
 
+- **只有五分鐘：** 看[一頁速查表](/posts/pstack-deep-dive-cheatsheet-zh/)，有決策表、費用、可以貼的規則和陷阱。
 - **只有十分鐘：** 看[第二十篇](/posts/pstack-deep-dive-part20-when-it-is-worth-it-zh/)的結算，有費用、勝負和不安裝也能用的規則。
 - **想直接帶走工程實踐：** 第四篇（原則）、第七篇（驗證）、第十一篇（回饋迴圈）。
 - **在做自己的 skill 或 plugin：** 第二、三、五篇，再加第十二篇。
 - **想讓 Agent 長時間自己跑：** 第七、九、十篇，順序不要跳。
 - **想看實際跑起來的樣子：** 第十四篇安裝，第十五到十九篇是有對照組的案例，包括 pstack 輸掉和弄丟資料的那幾次。
-- **想知道該不該導入：** 先看第二十篇的實測結果，再看第十三篇的導入步驟。
+- **想知道該不該導入：** 先看第二十、二十一篇的實測結果，再看第十三篇的導入步驟。
 
 所有對 repo 的描述都以 commit `3f7f415`（2026-12-24，pstack 0.15.51）為準。這個專案改得很快，光 10 月就有 79 個 commit 動到 pstack，你讀到時細節可能已經不同，但背後的理由應該還在。
 
@@ -251,3 +252,6 @@ pstack 選第三條。README 的說法是 "fearless parallelism"：當你能把�
 - [（十八）測試全綠的 bug](/posts/pstack-deep-dive-part18-green-tests-broken-feature-zh/)
 - [（十九）設定完成之後的日常](/posts/pstack-deep-dive-part19-daily-work-after-setup-zh/)
 - [（二十）結算：什麼時候值得](/posts/pstack-deep-dive-part20-when-it-is-worth-it-zh/)
+- [（二十一）重跑一次，兩個結論變了](/posts/pstack-deep-dive-part21-same-code-second-look-zh/)
+- [（二十二）試用 /correct 與 watch-pr](/posts/pstack-deep-dive-part22-correct-and-watch-pr-zh/)
+- [（速查表）一頁看完](/posts/pstack-deep-dive-cheatsheet-zh/)

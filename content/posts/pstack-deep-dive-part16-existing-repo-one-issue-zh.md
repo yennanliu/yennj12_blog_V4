@@ -16,9 +16,11 @@ series: ["pstack-deep-dive"]
 > 兩個都沒有說謊。\
 > 但其中一個，只是剛好測到對的那一次。
 
-[上一篇](/posts/pstack-deep-dive-part15-from-scratch-tripsplit-zh/)的結論是平手。這一篇的任務更小，只要改幾行文件，差距卻是目前最大的。
+> **後續更新：** 這一題後來兩邊各再做了四次。選對根因的次數是 pstack 4/5、一般 Claude Code 2/5，差距比本文的單次比較小；本文這份修正在網路不通時還會印出白紙。詳見[第二十一篇](/posts/pstack-deep-dive-part21-same-code-second-look-zh/)。
 
-論點是：**pstack 在這裡贏的不是寫程式，而是「驗證」這個詞的定義。** 一次成功叫做觀察，重複成功才叫驗證。
+[上一篇](/posts/pstack-deep-dive-part15-from-scratch-tripsplit-zh/)的結論是平手。這一篇的任務更小，只要改幾行文件，單次執行的差距卻是目前最大的。
+
+論點是：**pstack 這一次贏的不是寫程式，而是「驗證」這個詞的定義。** 一次成功叫做觀察，重複成功才叫驗證。
 
 ---
 
@@ -133,7 +135,7 @@ curl -fsSL https://<回報者的網站>/install.sh | bash
 
 **它沒有提到版面重疊。** 列印時圖表會超出外框，年份和下方文字疊在一起。這是原本就有的問題。沒有 pstack 的那位注意到並回報了，pstack 沒有。
 
-**殘餘的失敗率約 6%。** 它的 79 次裡，有 5 次因為載入逾時而整張圖缺掉。它有寫進文件，請使用者遇到時重跑。我的 40 次沒有遇到，但這不能推翻它的數字：失敗率 6% 時，連續 40 次都沒事的機率還有大約 7%。缺一張圖看得出來，畫錯一張圖看不出來，所以我認為這個取捨是對的。
+**殘餘的失敗率約 6%。** 它的 79 次裡，有 5 次因為載入逾時而整張圖缺掉。它有寫進文件，請使用者遇到時重跑。我的 40 次沒有遇到，但這不能推翻它的數字：失敗率 6% 時，連續 40 次都沒事的機率還有大約 7%。缺一張圖看得出來，畫錯一張圖看不出來，所以我認為這個取捨是對的。（後來發現更糟的情況：Chart.js 完全連不上時，會印出整份空白，結束碼仍是 0。）
 
 **涵蓋範圍有缺口。** Linux 上的指令沒有實際跑過。預設紙張也從 A4 變成 Letter，文件裡寫了怎麼改回來，但照抄指令的人會先拿到不同的版面。
 
@@ -218,3 +220,6 @@ curl -fsSL https://<回報者的網站>/install.sh | bash
 - [（十八）測試全綠的 bug](/posts/pstack-deep-dive-part18-green-tests-broken-feature-zh/)
 - [（十九）設定完成之後的日常](/posts/pstack-deep-dive-part19-daily-work-after-setup-zh/)
 - [（二十）結算：什麼時候值得](/posts/pstack-deep-dive-part20-when-it-is-worth-it-zh/)
+- [（二十一）重跑一次，兩個結論變了](/posts/pstack-deep-dive-part21-same-code-second-look-zh/)
+- [（二十二）試用 /correct 與 watch-pr](/posts/pstack-deep-dive-part22-correct-and-watch-pr-zh/)
+- [（速查表）一頁看完](/posts/pstack-deep-dive-cheatsheet-zh/)
