@@ -9,8 +9,6 @@ tags: ["pstack", "Best Practices", "TypeScript", "Agent", "Code Quality", "繁�
 authors: ["yen"]
 readTime: "14 min"
 series: ["pstack-deep-dive"]
-image: "images/posts/pstack/card-04.png"
-imageAlt: "pstack Deep Dive, Part 4: 24 Named Principles"
 ---
 
 > 「不要直接加一個新的 adapter，先看看舊的三個能不能刪，然後再設計。」\

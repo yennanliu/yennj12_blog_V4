@@ -9,8 +9,6 @@ tags: ["pstack", "Formal Verification", "TLA+", "Distributed Systems", "Verifica
 authors: ["yen"]
 readTime: "13 min"
 series: ["pstack-deep-dive"]
-image: "images/posts/pstack/card-08.png"
-imageAlt: "pstack Deep Dive, Part 8: Formal Verification"
 ---
 
 > 「我跑了一千次都沒問題。」\

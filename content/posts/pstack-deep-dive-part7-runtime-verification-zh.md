@@ -9,8 +9,6 @@ tags: ["pstack", "Verification", "Testing", "Feature Map", "Agent", "繁體中�
 authors: ["yen"]
 readTime: "14 min"
 series: ["pstack-deep-dive"]
-image: "images/posts/pstack/card-07.png"
-imageAlt: "pstack Deep Dive, Part 7: Runtime Verification"
 ---
 
 > Agent 說：「已完成，所有測試通過。」\

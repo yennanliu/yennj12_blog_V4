@@ -9,8 +9,6 @@ tags: ["pstack", "Claude Code", "Agent", "TypeScript", "Testing", "Evaluation", 
 authors: ["yen"]
 readTime: "8 min"
 series: ["pstack-deep-dive"]
-image: "images/posts/pstack/card-15.png"
-imageAlt: "pstack Deep Dive, Part 15: From Scratch: TripSplit"
 ---
 
 > 你花三倍的錢，請了一位很嚴謹的工程師。\

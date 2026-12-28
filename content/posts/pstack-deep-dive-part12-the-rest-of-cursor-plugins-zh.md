@@ -9,8 +9,6 @@ tags: ["pstack", "Cursor", "GitHub Actions", "Security", "MCP", "Claude Code", "
 authors: ["yen"]
 readTime: "11 min"
 series: ["pstack-deep-dive"]
-image: "images/posts/pstack/card-12.png"
-imageAlt: "pstack Deep Dive, Part 12: 507 Plugins, Safely"
 ---
 
 > 一個開放投稿的 plugin 市集，每天都有人送 PR。\

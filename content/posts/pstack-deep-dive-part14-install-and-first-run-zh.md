@@ -9,8 +9,6 @@ tags: ["pstack", "Claude Code", "Agent", "Engineering Practice", "Evaluation", "
 authors: ["yen"]
 readTime: "8 min"
 series: ["pstack-deep-dive"]
-image: "images/posts/pstack/card-14.png"
-imageAlt: "pstack Deep Dive, Part 14: Install & First Run"
 ---
 
 > 讀完一套工作流，很容易寫出「它會讓品質變好」。\

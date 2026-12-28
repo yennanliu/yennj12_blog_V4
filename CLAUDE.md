@@ -168,8 +168,9 @@ Resolution order:
 - **Description** — `description` front matter → `summary` front matter → `params.description` in
   `hugo.toml`. Every post sets `description` (the mechanical reviewer requires it); the `summary`
   fallback only matters for non-post pages.
-- **Image** — `image` front matter → `params.images` in `hugo.toml`
-  (`static/images/og-default.png`). `og:image:width`/`height` are only emitted for the site
+- **Image** — `image` front matter → the series' shared `image` in `data/series.yaml` →
+  `params.images` in `hugo.toml` (`static/images/og-default.png`). Give a series one card, not one
+  per part: the preview already shows the post's title next to the image. `og:image:width`/`height` are only emitted for the site
   default, since a post's own card has unknown dimensions. `imageAlt` overrides the alt text.
 
 A post opts into its own preview card with front matter:

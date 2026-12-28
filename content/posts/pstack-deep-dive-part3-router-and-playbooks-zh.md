@@ -9,8 +9,6 @@ tags: ["pstack", "Agent", "Playbook", "Workflow", "Prompt Engineering", "Debuggi
 authors: ["yen"]
 readTime: "12 min"
 series: ["pstack-deep-dive"]
-image: "images/posts/pstack/card-03.png"
-imageAlt: "pstack Deep Dive, Part 3: Router & Playbooks"
 ---
 
 > 多數人想讓 Agent 更嚴謹，就把 prompt 愈寫愈長：先做這個，再做那個，記得檢查。\
