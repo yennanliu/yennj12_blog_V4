@@ -357,8 +357,8 @@ window.BlogSearch = (function () {
    * interleaves Part 40, Part 30, Part 1 … which reads as random.
    *
    * Scores are therefore bucketed before sorting: anything within TIE_BAND of
-   * the top hit counts as equally relevant, and those ties resolve to
-   * publication order (oldest first), which for a series is Part 1, 2, 3 …
+   * the top hit counts as equally relevant. Ties resolve to publication order
+   * (oldest first), with the parts of one series kept together as 1, 2, 3 …
    * Bucketing keeps the comparator transitive, unlike a tolerance test.
    *
    * Bands are measured *down from the top score*, not by rounding score/width.
@@ -388,47 +388,88 @@ window.BlogSearch = (function () {
     }
   }
 
-  /**
-   * Searching a series name ("AI 工程從零開始") matches all 44 parts about
-   * equally well; the small score drift between them is body-text noise, not
-   * relevance, and sorting on it interleaves Part 40, Part 30, Part 1 …
-   *
-   * When a series' matching parts are tightly clustered, give them all the
-   * best member's bucket so they sort together and resolve to reading order.
-   * A series that matched only because one part is a standout — "rag 評估"
-   * hitting RAG 完全指南（五）— has a wide internal spread and is left alone,
-   * so that part keeps its earned rank.
-   */
-  function cohereSeries(hits) {
-    var groups = Object.create(null);
-    for (var i = 0; i < hits.length; i++) {
-      var name = (hits[i].doc.series || [])[0];
-      if (!name) continue;
-      (groups[name] || (groups[name] = [])).push(hits[i]);
-    }
-
-    Object.keys(groups).forEach(function (name) {
-      var g = groups[name];
-      if (g.length < SERIES_MIN_PARTS) return;
-
-      var hi = -Infinity, lo = Infinity, bucket = -Infinity;
-      g.forEach(function (h) {
-        if (h.score > hi) hi = h.score;
-        if (h.score < lo) lo = h.score;
-        if (h.bucket > bucket) bucket = h.bucket;
-      });
-
-      if (hi - lo <= hi * SERIES_COHESION) {
-        g.forEach(function (h) { h.bucket = bucket; });
-      }
+  // Does the title or series slug alone satisfy every search term?
+  function isNamedBy(doc, q) {
+    var f = fields(doc);
+    return q.terms.every(function (term) {
+      var m = buildMatcher(term);
+      return m.test(f.title) || f.series.some(function (s) { return m.test(s); });
     });
   }
 
+  function shareBestBucket(group) {
+    var best = -Infinity;
+    group.forEach(function (h) { if (h.bucket > best) best = h.bucket; });
+    group.forEach(function (h) { h.bucket = best; });
+  }
+
+  /**
+   * Give the parts of a series that match equally well one shared bucket, so
+   * they sort together and resolve to part order. Parts are equal when:
+   *
+   *  1. The query is filter-only (`tag:rag`). A filter is yes/no, so every hit
+   *     satisfies it equally and the score differences mean nothing.
+   *  2. Their title or series slug already contains every term. "pstack" is in
+   *     all 20 pstack titles; how often the body or tags repeat it is noise,
+   *     yet it spread the scores from 91 to 69 and put Part 3 after Part 20.
+   *  3. The whole series scores within SERIES_COHESION of its best part.
+   *
+   * A series that matched because one part is a standout is left alone:
+   * "rag 評估" names only RAG 完全指南（五）, so that part keeps its rank.
+   */
+  function cohereSeries(hits, q) {
+    var groups = Object.create(null);
+    hits.forEach(function (h) {
+      var name = seriesOf(h.doc);
+      if (name) (groups[name] || (groups[name] = [])).push(h);
+    });
+
+    Object.keys(groups).forEach(function (name) {
+      var g = groups[name];
+      if (!q.terms.length) { shareBestBucket(g); return; }
+
+      shareBestBucket(g.filter(function (h) { return isNamedBy(h.doc, q); }));
+
+      if (g.length < SERIES_MIN_PARTS) return;
+      var scores = g.map(function (h) { return h.score; });
+      var hi = Math.max.apply(null, scores), lo = Math.min.apply(null, scores);
+      if (hi - lo <= hi * SERIES_COHESION) shareBestBucket(g);
+    });
+  }
+
+  /**
+   * Relevance order: bucket, then date, with each series' parts contiguous and
+   * in part order. A series is placed by its earliest date in the bucket, not
+   * each part's own date: comparing by part number inside a series but by date
+   * outside it would be intransitive when the two disagree.
+   */
+  function sortByRelevance(hits) {
+    var anchors = Object.create(null);
+    function key(h) { return h.bucket + '|' + seriesOf(h.doc); }
+    function anchor(h) {
+      return seriesOf(h.doc) ? anchors[key(h)] : String(h.doc.date || '');
+    }
+
+    hits.forEach(function (h) {
+      if (!seriesOf(h.doc)) return;
+      var k = key(h), date = String(h.doc.date || '');
+      if (anchors[k] === undefined || date < anchors[k]) anchors[k] = date;
+    });
+
+    return hits.sort(function (a, b) {
+      return b.bucket - a.bucket ||
+        anchor(a).localeCompare(anchor(b)) ||
+        seriesOf(a.doc).localeCompare(seriesOf(b.doc)) ||
+        (seriesOf(a.doc) ? (a.doc.w || 0) - (b.doc.w || 0) : 0) ||
+        byReadingOrder(a.doc, b.doc);
+    });
+  }
+
+  function seriesOf(doc) {
+    return (doc.series || [])[0] || '';
+  }
+
   var SORTERS = {
-    relevance: function (a, b) {
-      if (b.bucket !== a.bucket) return b.bucket - a.bucket;
-      return byReadingOrder(a.doc, b.doc);
-    },
     oldest: function (a, b) { return byReadingOrder(a.doc, b.doc); },
     newest: function (a, b) { return -byReadingOrder(a.doc, b.doc); },
     title: function (a, b) {
@@ -470,13 +511,13 @@ window.BlogSearch = (function () {
         relaxed = hits.length > 0;
       }
       bucketize(hits);
-      cohereSeries(hits);
+      cohereSeries(hits, q);
     }
 
     // An unranked listing has nothing to rank by, so it defaults to newest.
-    var sorter = SORTERS[opts.sort] ||
-      (isEmptyQuery(q) ? SORTERS.newest : SORTERS.relevance);
-    hits.sort(sorter);
+    var sorter = SORTERS[opts.sort] || (isEmptyQuery(q) ? SORTERS.newest : null);
+    if (sorter) hits.sort(sorter);
+    else sortByRelevance(hits);
 
     var total = hits.length;
     if (opts.limit) hits = hits.slice(0, opts.limit);

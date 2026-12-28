@@ -21,7 +21,12 @@ hugo --minify --baseURL https://yennanliu.github.io/yennj12_blog_V4/
 hugo new content/posts/your-post-title.md
 ```
 
-Requires Hugo Extended v0.118.0+. There is no Node/npm or test suite.
+Requires Hugo Extended v0.118.0+. There is no npm project; the only unit tests cover the search
+ranking (`themes/uber-style/assets/js/search.js`) and use Node's built-in runner (Node 20+, no install):
+
+```bash
+node --test tests/search.test.js
+```
 
 ## Architecture
 
@@ -40,7 +45,7 @@ This is a **Hugo static site** using a custom theme called `uber-style` (in `the
 - `themes/uber-style/assets/scss/_effects.scss` — Reusable visual effects (`fx-*` / `u-*`). See "Design system" below.
 - `static/` — Unprocessed assets (favicon, author avatars at `static/images/authors/`).
 - `scripts/generate_nvidia_blog.py` — Python script that fetches NVIDIA Developer Blog via RSS, translates to Traditional Chinese using GPT-4, and writes a new post. Requires `OPENAI_API_KEY` and `feedparser`/`requests` packages. Its daily workflow was removed because the output was fabricated rather than translated; any post it generates must be reviewed by hand before publishing.
-- `.github/workflows/` — Five workflows. `hugo-latest.yml` is the only one that deploys on push to `main`; `hugo.yml` and `deploy-alternative.yml` are manual (`workflow_dispatch`) fallbacks. `link-check.yml` and `post-review.yml` run on pull requests (see below).
+- `.github/workflows/` — Six workflows. `hugo-latest.yml` is the only one that deploys on push to `main`; `hugo.yml` and `deploy-alternative.yml` are manual (`workflow_dispatch`) fallbacks. `link-check.yml` and `post-review.yml` run on pull requests (see below), and `unit-tests.yml` runs the search tests on pull requests.
 - `.claude/skills/` — Project skills: `tech-blog-writer`, `finance-blog-writer`, `blog-reviewer`, plus the InvestSkill `10k-digest` and `industry-map`. See "Writing and reviewing posts" below.
 
 ### Post front matter
