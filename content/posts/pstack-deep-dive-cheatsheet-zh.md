@@ -13,7 +13,7 @@ series: ["pstack-deep-dive"]
 
 > 沒時間看 22 篇，看這一頁就好。\
 > 每一條後面都有連結，指向它的證據。\
-> 有些結論只來自一次執行，我會標出來。\
+> 有些數字只來自一次執行，表格裡會註明。\
 > 還沒測過的，也會直說。
 
 一句話的結論：**日常工作用一般的 Claude Code；把錢花在 repo 裡會失敗的檢查；重要的改動，另開一個 session 審查。**
@@ -24,12 +24,12 @@ series: ["pstack-deep-dive"]
 
 | 情況 | 做法 | 參考費用 | 依據 |
 |---|---|---|---|
-| 小功能、看得到的 bug、一次性工具 | 一般 Claude Code | $0.5～1.0 | [第二十篇](/posts/pstack-deep-dive-part20-when-it-is-worth-it-zh/) |
-| 改動碰到現有使用者的資料、錢、權限 | 做完後**另開 session**，貼第三節的審查 prompt | 每次約 $0.8 | [第二十一篇](/posts/pstack-deep-dive-part21-same-code-second-look-zh/) |
-| 同上，而且你自己不會仔細看 | `/pstack:interrogate` | 每次約 $2.8 | [第二十一篇](/posts/pstack-deep-dive-part21-same-code-second-look-zh/) |
-| 錯誤偶爾才出現，或看起來像對的 | `/pstack:poteto-mode`，再加重複執行 | 約為一般的 1.5～2 倍 | [第十六](/posts/pstack-deep-dive-part16-existing-repo-one-issue-zh/)、[二十一篇](/posts/pstack-deep-dive-part21-same-code-second-look-zh/) |
-| Agent 不會啟動或操作你的 App | `/pstack:create-verification-skill` | 一次 $1.8～3.5 | [第十七篇](/posts/pstack-deep-dive-part17-verification-skill-on-real-repo-zh/) |
-| 同一種錯修了第二次 | `/pstack:correct` | 一次 $3.5 | [第二十二篇](/posts/pstack-deep-dive-part22-correct-and-watch-pr-zh/) |
+| 小功能、看得到的 bug、一次性工具 | 一般 Claude Code | $0.5～1.0（每題一次） | [第二十篇](/posts/pstack-deep-dive-part20-when-it-is-worth-it-zh/) |
+| 改動碰到現有使用者的資料、錢、權限 | 做完後**另開 session**，貼第三節的審查 prompt | 每次約 $0.8（跑過四次） | [第二十一篇](/posts/pstack-deep-dive-part21-same-code-second-look-zh/) |
+| 同上，而且你自己不會仔細看 | `/pstack:interrogate` | 每次約 $2.8（跑過兩次） | [第二十一篇](/posts/pstack-deep-dive-part21-same-code-second-look-zh/) |
+| 錯誤偶爾才出現，或看起來像對的 | `/pstack:poteto-mode`，再加重複執行 | 約為一般的 1.5～2 倍（#57 每邊五次，其他各一次） | [第十六](/posts/pstack-deep-dive-part16-existing-repo-one-issue-zh/)、[二十一篇](/posts/pstack-deep-dive-part21-same-code-second-look-zh/) |
+| Agent 不會啟動或操作你的 App | `/pstack:create-verification-skill` | $1.8～3.5（兩個專案各一次） | [第十七篇](/posts/pstack-deep-dive-part17-verification-skill-on-real-repo-zh/) |
+| 同一種錯修了第二次 | `/pstack:correct` | $3.5（只跑過一次） | [第二十二篇](/posts/pstack-deep-dive-part22-correct-and-watch-pr-zh/) |
 | 等 CI、等審查 | `gh pr checks --watch`；需要看衝突和討論時用 `watch-pr` | 等待時不花 token | [第二十二篇](/posts/pstack-deep-dive-part22-correct-and-watch-pr-zh/) |
 | 放著跑一整夜 | **還沒測過**，先不建議 | 未知 | [第十篇](/posts/pstack-deep-dive-part10-overnight-autonomy-zh/)（只讀過原始碼） |
 
@@ -54,7 +54,7 @@ series: ["pstack-deep-dive"]
 
 ## 二、貼進 CLAUDE.md 的規則
 
-不用安裝任何東西。前五條來自實驗裡真的改變結果的地方；整組一起用的效果，我還沒有測過。
+不用安裝任何東西。每一條都對應實驗裡真的出過的問題；整組一起用的效果，我還沒有測過。
 
 ```text
 - 交付報告要分開列出：實際執行過的、從程式碼推論的。
