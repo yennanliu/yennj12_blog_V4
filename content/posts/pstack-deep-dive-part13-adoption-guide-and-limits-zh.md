@@ -5,10 +5,12 @@ draft: false
 weight: 13
 description: "理論篇的總結。把前十二篇收斂成五條工程原理、一條不能跳步的導入順序，以及一份誠實的限制清單：成本、證據強度、個人風格，和我不同意 pstack 的地方。"
 categories: ["all", "ai", "business"]
-tags: ["pstack", "AI Agents", "Engineering Practice", "Adoption", "Developer Productivity", "Software Factory", "繁體中文"]
+tags: ["pstack", "Agent", "Engineering Practice", "Productivity", "Software Factory", "繁體中文"]
 authors: ["yen"]
 readTime: "11 min"
 series: ["pstack-deep-dive"]
+image: "images/posts/pstack/card-13.png"
+imageAlt: "pstack Deep Dive, Part 13: What to Adopt"
 ---
 
 > 看完一套厲害的工作流，最常見的反應是：全部裝起來。\
@@ -124,11 +126,13 @@ series: ["pstack-deep-dive"]
 
 | 情況 | 建議 |
 |---|---|
-| 個人使用 Cursor，想體驗完整流程 | 直接裝，先用兩週 `/poteto-mode` |
-| 個人使用 Claude Code | 裝產生的版本，接受跨廠商評審會失效 |
+| 個人使用 Cursor，想體驗完整流程 | 裝在一個專案裡試兩週，只在錯誤不容易自己現形的工作用 `/poteto-mode` |
+| 個人使用 Claude Code | 同上，並接受跨廠商評審會失效。日常小任務不用裝 |
 | 小團隊，已經有自己的慣例 | 挑 3～5 個 skill 改寫，不要整包引入 |
 | 大型組織 | 借原理，用自己的 lint、CI、權限系統實現 |
 | Codebase 沒有測試、啟動很麻煩 | 先別裝。先修環境，任何 Agent 工作流都救不了這件事 |
+
+（前兩列在實測後改寫過。原本我建議直接裝；[第二十篇](/posts/pstack-deep-dive-part20-when-it-is-worth-it-zh/)的結果是六組比較只有一組明顯較好，所以改成有條件地用。）
 
 如果要改寫，pstack 有 `/automate-me`，它會根據你過去的紀錄產生你自己的版本。README 也主動說你可能不會想要完全一樣的東西。
 
@@ -153,6 +157,8 @@ series: ["pstack-deep-dive"]
 ### 成本
 
 預設組態很貴：xhigh 推理、三個模型的評審團、每個 PR 一個獨立驗證者。演講引用的「70% token 用於驗證」，代表成本結構和「請 Agent 寫一寫」完全不同。
+
+在我自己的實測裡（Claude Code、`medium` 預算、六組小任務，每組各一次），pstack 花的費用和時間都是一般 Claude Code 的約 2.1 倍。
 
 一個粗略的判斷法：如果一個 bug 上線的代價是幾小時的工程時間，多花的驗證 token 很划算；如果是內部小工具，壞了重開就好，多半不值得。先用 `small` 預算開始，看結果再往上調。
 

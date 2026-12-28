@@ -3,12 +3,14 @@ title: "pstack 深度解析（十八）：測試全綠的 bug — 一個從第�
 date: 2026-12-27T17:41:00+08:00
 draft: false
 weight: 18
-description: "一個勾選框從加入的那個 commit 起就沒有作用，有人在 PR 說明裡寫下它，同一天補上的測試卻通過了。本篇比較有驗證 skill 的 pstack 和一般 Claude Code 怎麼修它：根因相同，pstack 快一倍，但對方多做了一件更好的事。"
+description: "一個勾選框從加入的那個 commit 起就沒有作用，我在 PR 說明裡寫下它，同一天補上的測試卻通過了。本篇比較有驗證 skill 的 pstack 和一般 Claude Code 怎麼修它：根因相同，pstack 快一倍，但對方多做了一件更好的事。"
 categories: ["all", "ai", "engineering"]
-tags: ["pstack", "Testing", "Debugging", "Claude Code", "AI Agents", "Verification", "繁體中文"]
+tags: ["pstack", "Testing", "Debugging", "Claude Code", "Agent", "Verification", "繁體中文"]
 authors: ["yen"]
-readTime: "10 min"
+readTime: "8 min"
 series: ["pstack-deep-dive"]
+image: "images/posts/pstack/card-18.png"
+imageAlt: "pstack Deep Dive, Part 18: Green Tests, Broken UI"
 ---
 
 > 有一個測試叫「勾選單列會切換選取狀態」。\
@@ -52,7 +54,7 @@ series: ["pstack-deep-dive"]
 
 翻 git 歷史，那段 `onclick` 和勾選框是在**同一個 commit** 加入的，日期是 2026-05-19。換句話說，單筆勾選從來沒有正常運作過。
 
-更可惜的是，**有人發現過。** 11 月 15 日合併、把 `app.js` 拆成模組的 [PR #100](https://github.com/yennanliu/agent_auto_system/pull/100)，說明裡就寫著：注意到一個既有的 bug，勾選框所在的格子有 `onclick="event.stopPropagation()"`，單筆勾選傳不到監聽器，這次刻意不修。
+更可惜的是，**這個 bug 早就被發現過，而且是在我自己的 PR 裡。** 11 月 15 日合併、把 `app.js` 拆成模組的 [PR #100](https://github.com/yennanliu/agent_auto_system/pull/100)，說明裡就寫著：注意到一個既有的 bug，勾選框所在的格子有 `onclick="event.stopPropagation()"`，單筆勾選傳不到監聽器，這次刻意不修。
 
 「重構不混入行為修正」是正確的紀律。問題出在下一步：這段觀察只留在 PR 說明裡，沒有變成 issue，也沒有變成一個會失敗的測試。PR 合併之後，就沒有人會再讀到它。
 
@@ -95,7 +97,7 @@ test('row checkbox toggles selection and row highlight; ...', async () => {
 const dom = new JSDOM(html, { url, pretendToBeVisual: true, runScripts: 'dangerously' });
 ```
 
-打開之後，原本是綠燈的三個測試立刻變紅。**這一行比修正本身更有價值**，它讓整套 500 多個 UI 測試更接近真實的瀏覽器。
+打開之後，原本是綠燈的三個測試立刻變紅。**這一行比修正本身更有價值**，它讓整套 500 多個 UI 測試更接近真實的瀏覽器。（`dangerously` 的意思是頁面裡的 script 會在 Node 裡執行，所以只能用在自己的頁面。）
 
 ![修正前後在真實 UI 的畫面](/images/posts/pstack/aas-fix.png)
 
@@ -187,15 +189,17 @@ def test_inline_handlers_do_not_stop_propagation():
 
 ## 重點整理
 
-- 勾選框從 2026-05-19 加入那天起就沒有作用。11 月有人在 PR 說明裡記下來，同一天補的測試卻通過了。
+- 勾選框從 2026-05-19 加入那天起就沒有作用。11 月我在 PR 說明裡記了下來，同一天補的測試卻通過了。
 - 原因是 jsdom 預設忽略 `onclick` 屬性，而 bug 剛好就在那裡。
 - 兩邊根因相同、修法等效。pstack 因為有驗證 skill，快了一倍。
 - 沒有 pstack 的版本多寫了一個靜態檢查，在這一點上做得比較好。
 - pstack 最大的貢獻在修正之前：是它的驗證流程讓這個 bug 重新浮現。
 
-> 修正目前只在本機的實驗分支，還沒有送回 agent_auto_system。
+> 修正目前只在本機的實驗分支，還沒有送回 agent_auto_system。照這一篇自己的建議，上一篇找到的三個問題都開了 issue：[#227](https://github.com/yennanliu/agent_auto_system/issues/227)、[#228](https://github.com/yennanliu/agent_auto_system/issues/228)、[#229](https://github.com/yennanliu/agent_auto_system/issues/229)。
 
 ---
+
+本站延伸閱讀：[AI Agent 線上除錯與故障排除](/posts/fde-interview-guide-part11-agent-debugging-zh/)
 
 > 本文依據 [`cursor/plugins`](https://github.com/cursor/plugins) commit `3f7f415`（2026-12-24，pstack 0.15.51）整理。專案更新頻繁，細節請以 repo 現況為準。
 

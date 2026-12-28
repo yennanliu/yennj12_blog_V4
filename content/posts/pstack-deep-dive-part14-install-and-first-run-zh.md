@@ -5,10 +5,12 @@ draft: false
 weight: 14
 description: "前十三篇都在讀原始碼，從這篇開始動手。在 Claude Code 裡實際安裝 pstack、把影響限制在單一專案，並設計一個能比較「有」和「沒有」的實驗：同一句 prompt、同一個 commit、事後才跑的隱藏檢查。"
 categories: ["all", "ai", "tools"]
-tags: ["pstack", "Claude Code", "AI Agents", "Engineering Practice", "Evaluation", "繁體中文"]
+tags: ["pstack", "Claude Code", "Agent", "Engineering Practice", "Evaluation", "繁體中文"]
 authors: ["yen"]
-readTime: "11 min"
+readTime: "8 min"
 series: ["pstack-deep-dive"]
+image: "images/posts/pstack/card-14.png"
+imageAlt: "pstack Deep Dive, Part 14: Install & First Run"
 ---
 
 > 讀完一套工作流，很容易寫出「它會讓品質變好」。\
@@ -16,7 +18,7 @@ series: ["pstack-deep-dive"]
 > 要知道它有沒有用，得把它裝起來，叫它做事，\
 > 再叫一個沒有它的 Agent 做同一件事。
 
-[前十三篇](/posts/pstack-deep-dive-part1-trust-and-the-big-picture-zh/)拆的是設計。接下來七篇是實作：在三個真實的專案上跑 pstack，把過程、畫面、帳單和失敗都記下來。
+[前十三篇](/posts/pstack-deep-dive-part1-trust-and-the-big-picture-zh/)拆的是設計。接下來七篇是實作：在三個專案上跑 pstack，把過程、畫面、帳單和失敗都記下來。三個專案都是我自己的：TripSplit 是為了實驗新寫的，另外兩個是我平常就在開發的 repo。
 
 | 篇 | 情境 | 專案 |
 |---|---|---|
@@ -35,9 +37,15 @@ series: ["pstack-deep-dive"]
 
 我用的是 [自己的 fork](https://github.com/yennanliu/plugins/tree/main/pstack)，內容和上游的 commit `3f7f415`（pstack 0.15.51）完全相同。環境是 Claude Code 2.1.358，模型是 Opus 5.6。
 
+```bash
+claude plugin marketplace add cursor/plugins        # 上游；要用 fork 就換成 <帳號>/plugins
+cd <你的專案>
+claude plugin install pstack@cursor-plugins --scope project
+```
+
 ![安裝 pstack 的終端機畫面](/images/posts/pstack/install.png)
 
-要注意 `--scope project`。預設的 scope 是 `user`，會讓 pstack 出現在你**每一個**專案的 session 裡。它不是免費的，`claude plugin details` 會列出代價：
+要注意 `--scope project`。預設的 scope 是 `user`，會讓 pstack 出現在你**每一個**專案裡。固定的 context 成本倒不是問題，雖然 `claude plugin details` 會讓你以為是：
 
 ```
 Component inventory
@@ -47,7 +55,9 @@ Projected token cost
   Always-on:   ~4,863 tok   added to every session
 ```
 
-[第二篇](/posts/pstack-deep-dive-part2-skill-anatomy-and-context-budget-zh/)談過延遲載入。這裡看到的就是剩下的部分：60 個 skill 的名稱和描述，每個 session 固定約 4,900 token。只有在用得到它的專案裡付這筆錢比較合理。
+**這個數字高估了很多。** 它是預估值，看來把 60 個 skill 的描述全部算進去。但其中 59 個設了 `disable-model-invocation: true`，不會放進模型看得到的清單（[第二篇](/posts/pstack-deep-dive-part2-skill-anatomy-and-context-budget-zh/)）。我去翻實驗的 session 紀錄，每一次的 skill 清單裡，屬於 pstack 的都只有 `setup-pstack` 一行，298 個字元，大約幾十到一百個 token。工具的預估也是一種聲稱，要看實際送出去的內容才算數。
+
+那為什麼還要限制在專案裡？因為會跟著跑的不只是描述：每個專案的 `/` 選單多出 60 個指令，下一節的模型規則也會影響所有 session。只在用得到它的地方裝，比較好管理。
 
 `--scope project` 會寫一個 `.claude/settings.json`。我原本以為 commit 這個檔案，隊友 clone 下來就能用。**不是這樣。** 我把專案 clone 到另一個資料夾執行，Agent 做完事之後在報告最後補了一句：pstack 沒有安裝，它是直接完成的。
 
@@ -57,6 +67,14 @@ Projected token cost
 - 要確認真的載入，不要看清單，直接看 `/pstack:` 選單有沒有出現。
 
 另外，marketplace 的登記不在專案裡，它寫在使用者層級的設定。
+
+不想用了，要清三個地方：
+
+```bash
+claude plugin uninstall pstack@cursor-plugins --scope project   # 在專案資料夾裡執行
+rm .claude/rules/pstack-models.md                               # setup 產生的模型規則
+claude plugin marketplace remove cursor-plugins                 # 不再需要這個市集時
+```
 
 ---
 
@@ -106,7 +124,7 @@ project's .claude/rules/pstack-models.md instead of the home directory.
  └──────────────────────────────────────────────────────────────┘
 ```
 
-這四層裡，只有 prompt 裡的「不要推送」是文字，其餘都是結構。這正好是 pstack 自己的主張：[能用結構，就不用文字](/posts/pstack-deep-dive-part11-feedback-loops-zh/)。**第一次用任何自主性高的工作流，請先拔掉它不需要的線，而不是叮嚀它不要碰。**
+圖裡每一項都是結構，Agent 沒看到或沒照做也一樣有效。我在 prompt 裡也寫了「不要推送」，但那只是文字，不能當成防線。這正好是 pstack 自己的主張：[能用結構，就不用文字](/posts/pstack-deep-dive-part11-feedback-loops-zh/)。**第一次用任何自主性高的工作流，請先拔掉它不需要的線，而不是叮嚀它不要碰。**
 
 ---
 
@@ -163,12 +181,14 @@ pstack 大約是 1.7～3.1 倍的費用、3～5 倍的時間。所以真正的�
 
 - 用 `--scope project` 安裝，並請 `setup-pstack` 把規則寫進專案，否則每個 session 都會受影響。
 - 專案層級的安裝綁定資料夾路徑：每個 clone 都要重裝一次，commit 設定檔不夠。
-- 固定成本約 4,900 token／session。
+- 固定的 context 成本很小：59 個 skill 不進清單。`plugin details` 顯示的約 4,900 token 是高估的預估值。
 - Claude Code 上沒有跨廠商評審，這是和 Cursor 版本的實質差異。
 - 執行前先拔掉不需要的 remote、MCP 和憑證。靠結構，不靠叮嚀。
 - 要判斷一套工作流有沒有用，需要對照組，以及 Agent 事前不知道的檢查。
 
 ---
+
+本站延伸閱讀：[Everything Claude Code 外掛合集（英文）](/posts/everything-claude-code-setup-best-practices/)
 
 > 本文依據 [`cursor/plugins`](https://github.com/cursor/plugins) commit `3f7f415`（2026-12-24，pstack 0.15.51）整理。專案更新頻繁，細節請以 repo 現況為準。
 

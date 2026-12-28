@@ -5,10 +5,12 @@ draft: false
 weight: 17
 description: "agent_auto_system 會真的投遞履歷和寄信。本篇記錄 pstack 如何替它產生驗證 skill：四層隔離、可執行的功能地圖，以及一個用 Python audit hook 寫成的防護。第一次照地圖走，就找到三個三千多項測試都沒抓到的問題。"
 categories: ["all", "ai", "engineering"]
-tags: ["pstack", "Verification", "Feature Map", "Claude Code", "AI Agents", "Testing", "繁體中文"]
+tags: ["pstack", "Verification", "Feature Map", "Claude Code", "Agent", "Testing", "繁體中文"]
 authors: ["yen"]
-readTime: "11 min"
+readTime: "8 min"
 series: ["pstack-deep-dive"]
+image: "images/posts/pstack/card-17.png"
+imageAlt: "pstack Deep Dive, Part 17: Eyes for an Old Repo"
 ---
 
 > 「請在瀏覽器裡實際操作一次，確認能用。」\
@@ -18,13 +20,13 @@ series: ["pstack-deep-dive"]
 
 [第七篇](/posts/pstack-deep-dive-part7-runtime-verification-zh/)說明了驗證 skill 的理論：Agent 能多自主，取決於它能多便宜地看到真實結果。這一篇在一個真實而且有風險的專案上做一次。
 
-論點是：**驗證環境的價值，一半在「能看到」，一半在「不可能闖禍」。** 少了後者，你根本不敢讓它看。
+論點是：**驗證環境的價值，一半在「能看到」，一半在「很難闖禍」。** 少了後者，你根本不敢讓它看。
 
 ---
 
 ## 一、對象
 
-[agent_auto_system](https://github.com/yennanliu/agent_auto_system) 是一個自動化平台：FastAPI 後端、沒有 build step 的原生 ES modules 前端、CrewAI 執行任務。它不是實驗用的玩具：
+[agent_auto_system](https://github.com/yennanliu/agent_auto_system) 是我自己在用的自動化平台：FastAPI 後端、沒有 build step 的原生 ES modules 前端、CrewAI 執行任務。它不是實驗用的玩具：
 
 - 將近 700 個 commit，2,782 個單元測試、353 個整合測試、500 多個 UI 測試；
 - 有一份很完整的 `CLAUDE.md`；
@@ -112,7 +114,9 @@ elif event in ("socket.connect", "socket.sendto", "socket.sendmsg"):
         refuse("net", f"{event} {address[0]}:{address[1]}")
 ```
 
-Audit hook 裝上之後無法移除，所以 App 的程式碼繞不過去。三個細節顯示它想得很仔細：
+Audit hook 裝上之後無法移除，App 的 Python 程式碼不能把它關掉。但**它是防止意外的護欄，不是沙箱**：C 函式庫或原生擴充模組直接呼叫系統，就不會經過它，Python 官方文件也提醒不要拿 audit hook 來隔離不受信任的程式碼。這裡擋的是「正常的程式碼不小心連出去」，所以夠用。如果要防的是惡意程式碼，請用容器或作業系統層級的網路限制。
+
+三個細節顯示它想得很仔細：
 
 1. **裝好後先證明擋得住。** 它會試著連到一個保留給文件使用的位址（`192.0.2.1`），確認真的被拒絕，才宣布就緒。這又是「沒看過它失敗的檢查，什麼都沒證明」。
 2. **裝不起來就停止。** Python 預設會印出錯誤然後照常啟動，它改成直接結束程序。防護失效時，不該默默地繼續。
@@ -120,7 +124,7 @@ Audit hook 裝上之後無法移除，所以 App 的程式碼繞不過去。三�
 
 它很快就有了收穫：第一次啟動時擋到一個真的對外請求。CrewAI 會去 `pypi.org` 查自己有沒有新版。無害，但我事前並不知道它會這樣做。
 
-> 如果你的系統也有這種風險，可以直接參考這個做法。不需要 pstack，重點是**把防護放在 App 的程式碼碰不到的地方**。
+> 如果你的系統也有這種風險，可以直接參考這個做法。不需要 pstack，重點是**把防護放在 App 的程式碼之前就生效的地方**。
 
 ---
 
@@ -184,15 +188,17 @@ Audit hook 裝上之後無法移除，所以 App 的程式碼繞不過去。三�
 
 ## 重點整理
 
-- 有副作用的系統，先把「不可能闖禍」做好，才談得上讓 Agent 自主驗證。
+- 有副作用的系統，先把「很難闖禍」做好，才談得上讓 Agent 自主驗證。
 - 限制寫成文字之後，再用白名單、audit hook、瀏覽器設定、乾淨的環境各擋一次。
-- 防護要自我測試，裝不起來就停止，並寫明自己看不到什麼。
+- 防護要自我測試，裝不起來就停止，並寫明自己看不到什麼。Audit hook 防意外，不防惡意。
 - 功能地圖寫成可以執行的指令，才能驗證地圖本身。初稿有 6 步是錯的。
 - 第一次照地圖走，就找到三個所有測試都沒抓到的問題。
 
 下一篇修其中一個。它的程式碼只要改幾行，但背後的故事是：**有一個測試專門檢查這個功能，而且一直是綠燈。**
 
 ---
+
+本站延伸閱讀：[QM 的 Sandbox、Skills 與 Cron](/posts/qm-multiplayer-agent-part5-sandbox-skills-cron-zh/)
 
 > 本文依據 [`cursor/plugins`](https://github.com/cursor/plugins) commit `3f7f415`（2026-12-24，pstack 0.15.51）整理。專案更新頻繁，細節請以 repo 現況為準。
 

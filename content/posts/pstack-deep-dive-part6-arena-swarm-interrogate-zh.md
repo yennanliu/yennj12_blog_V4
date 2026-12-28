@@ -5,10 +5,12 @@ draft: false
 weight: 6
 description: "平行跑多個 Agent 很容易，把結果合成一個好答案很難。本篇比較 pstack 的三種平行模式：競爭設計的 arena、分工覆蓋的 swarm、專門破壞的 interrogate，以及各自的聚合規則。"
 categories: ["all", "ai", "architecture"]
-tags: ["pstack", "Multi-Agent", "Code Review", "System Design", "LLM Judge", "AI Agents", "繁體中文"]
+tags: ["pstack", "Multi-Agent", "Code Review", "System Design", "Evaluation", "Agent", "繁體中文"]
 authors: ["yen"]
 readTime: "12 min"
 series: ["pstack-deep-dive"]
+image: "images/posts/pstack/card-06.png"
+imageAlt: "pstack Deep Dive, Part 6: Arena, Swarm, Interrogate"
 ---
 
 > 開三個 Agent 做同一件事，然後挑一個看起來最好的。\
@@ -259,6 +261,8 @@ interrogate 用一條規則解決：**發現必須附上一次執行。** 給對
 下一篇進入 pstack 的核心：怎麼讓 Agent 像使用者一樣操作 App，並留下證據。
 
 ---
+
+本站延伸閱讀：[專責化 Agent 協作模式](/posts/specialized-agent-orchestration-patterns-zh/)
 
 > 本文依據 [`cursor/plugins`](https://github.com/cursor/plugins) commit `3f7f415`（2026-12-24，pstack 0.15.51）整理。專案更新頻繁，細節請以 repo 現況為準。
 

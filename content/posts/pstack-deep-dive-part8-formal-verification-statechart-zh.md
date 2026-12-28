@@ -5,10 +5,12 @@ draft: false
 weight: 8
 description: "測試檢查你想到的情況，模型檢查器檢查所有的情況。本篇用一個兩階段提交的 bug 說明 TLA+ 如何在 76 個狀態裡找到五步反例，以及 pstack 怎麼把結果翻譯成任何人都看得懂的狀態圖。"
 categories: ["all", "ai", "engineering"]
-tags: ["pstack", "Formal Verification", "TLA+", "Lean", "Distributed Systems", "State Machine", "繁體中文"]
+tags: ["pstack", "Formal Verification", "TLA+", "Distributed Systems", "Verification", "Testing", "繁體中文"]
 authors: ["yen"]
 readTime: "13 min"
 series: ["pstack-deep-dive"]
+image: "images/posts/pstack/card-08.png"
+imageAlt: "pstack Deep Dive, Part 8: Formal Verification"
 ---
 
 > 「我跑了一千次都沒問題。」\
@@ -258,7 +260,7 @@ stateDiagram-v2
 ## 重點整理
 
 - 順序類的 bug 靠重複執行很難碰到，模型檢查器會走遍小模型的所有順序。
-- `#{}` 和 `= RM` 的差別，在 76 個狀態中產生一條五步的壞路徑，結果是一邊提交、一邊放棄。
+- `# {}`（不是空的）和 `= RM`（全部到齊）的差別，在 76 個狀態中產生一條五步的壞路徑，結果是一邊提交、一邊放棄。
 - 沒看過它失敗的檢查，什麼都沒證明。用故意弄壞的版本驗證驗證器。
 - 允許簡化呈現，但由工具強制顯示壞消息。
 - 反例要在真實程式碼上重播，重播不了就先懷疑模型。
@@ -267,6 +269,8 @@ stateDiagram-v2
 下一篇回到交付：PR 開出去之後，從 CI、審查留言到 merge，怎麼不讓人一直盯著。
 
 ---
+
+本站延伸閱讀：[Multi-Agent 狀態管理與死鎖排除](/posts/fde-interview-guide-part16-multiagent-state-deadlock-zh/)
 
 > 本文依據 [`cursor/plugins`](https://github.com/cursor/plugins) commit `3f7f415`（2026-12-24，pstack 0.15.51）整理。專案更新頻繁，細節請以 repo 現況為準。
 

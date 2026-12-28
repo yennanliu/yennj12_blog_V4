@@ -5,10 +5,12 @@ draft: false
 weight: 11
 description: "在 AGENTS.md 加一條規則很容易，讓它有效很難。本篇拆解 pstack 的 /correct、/no-comments、/no-prose、/reflect 與盲測 eval，並用它自己七個月的 git 歷史，看一套 prompt 如何長胖又減重。"
 categories: ["all", "ai", "engineering"]
-tags: ["pstack", "Linting", "AGENTS.md", "Evals", "Code Quality", "Prompt Engineering", "繁體中文"]
+tags: ["pstack", "Evaluation", "Code Quality", "Prompt Engineering", "Agent", "繁體中文"]
 authors: ["yen"]
 readTime: "13 min"
 series: ["pstack-deep-dive"]
+image: "images/posts/pstack/card-11.png"
+imageAlt: "pstack Deep Dive, Part 11: From Prompt to Lint"
 ---
 
 > 第一次糾正 Agent，你改了程式碼。\
@@ -65,20 +67,28 @@ series: ["pstack-deep-dive"]
 | ① 架構 | 網路存取只能從一個套件匯出，其他地方沒有權限 | 不需要規則 |
 
 ```javascript
-// eslint.config.js
+// eslint.config.mjs
+import tseslint from "typescript-eslint";
+
+const message = "Use apiClient from '@/lib/api-client'. It adds auth and retries.";
+
 export default [
   {
-    files: ["src/**/*.js"],
-    ignores: ["src/lib/api-client.js"], // client 自己需要用 fetch
+    files: ["src/**/*.{js,jsx,ts,tsx}"],
+    ignores: ["src/lib/api-client.*"], // client 自己需要用 fetch
+    languageOptions: { parser: tseslint.parser },
     rules: {
-      "no-restricted-globals": ["error", {
-        name: "fetch",
-        message: "Use apiClient from '@/lib/api-client'. It adds auth and retries.",
-      }],
+      "no-restricted-globals": ["error", { name: "fetch", message }],
+      "no-restricted-properties": ["error",
+        { object: "window", property: "fetch", message },
+        { object: "globalThis", property: "fetch", message },
+      ],
     },
   },
 ];
 ```
+
+兩條規則缺一不可。只寫 `no-restricted-globals` 的話，`window.fetch()` 會直接通過，而「走最短路徑」的 Agent 看到 `fetch` 被擋，下一個嘗試往往就是它。`files` 也要包含 `.ts`，否則 TypeScript 檔案根本沒被檢查。我用 `fetch`、`window.fetch`、`globalThis.fetch` 和解構賦值四種寫法試過，都會被擋下。
 
 **錯誤訊息要寫出替代方案**，這點很關鍵。對 Agent 來說，lint 的錯誤訊息就是最有效的 prompt：時機完全正確、只在需要時出現、而且不處理就過不了。
 
@@ -107,7 +117,7 @@ export default [
 
 | 規則 | 由誰執行 |
 |---|---|
-| 不直接使用 `fetch` | ESLint `no-restricted-globals` |
+| 不直接使用 `fetch` | ESLint `no-restricted-globals`＋`no-restricted-properties` |
 | renderer 不可 import main | 相依圖檢查，CI |
 | 新的設定項要有使用者情境 | **（無，靠判斷）** |
 
@@ -283,6 +293,8 @@ eval 還有一個常被忽略的成本：[換模型就該重跑](https://www.you
 下一篇離開 pstack，看它所在的 repo 怎麼安全地管理 507 個 plugin。
 
 ---
+
+本站延伸閱讀：[如何衡量 AI 的準確度（一）](/posts/ai-accuracy-evaluation-part1-zh/)
 
 > 本文依據 [`cursor/plugins`](https://github.com/cursor/plugins) commit `3f7f415`（2026-12-24，pstack 0.15.51）整理。專案更新頻繁，細節請以 repo 現況為準。
 

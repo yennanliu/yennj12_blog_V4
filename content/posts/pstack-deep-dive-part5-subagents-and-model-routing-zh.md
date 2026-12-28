@@ -5,10 +5,12 @@ draft: false
 weight: 5
 description: "Subagent 是一個沒看過你對話的新人。本篇拆解 pstack 的派工合約 worker.md、為什麼 playbook 不能交給 nested agent 跑、何時該開新 agent 而不是續用舊的，以及怎麼依角色選模型與推理等級。"
 categories: ["all", "ai", "tools"]
-tags: ["pstack", "Subagents", "Multi-Agent", "Model Routing", "Context Engineering", "Cost Optimization", "繁體中文"]
+tags: ["pstack", "Multi-Agent", "Model Routing", "Context Engineering", "Cost Optimization", "繁體中文"]
 authors: ["yen"]
 readTime: "12 min"
 series: ["pstack-deep-dive"]
+image: "images/posts/pstack/card-05.png"
+imageAlt: "pstack Deep Dive, Part 5: Subagent Contracts"
 ---
 
 > 多數人派 subagent 的方式：一句「幫我查一下這個」，然後等結果。\
