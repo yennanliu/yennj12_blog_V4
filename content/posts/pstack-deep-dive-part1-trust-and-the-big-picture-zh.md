@@ -9,8 +9,6 @@ tags: ["pstack", "Cursor", "Agent", "Agent Skills", "Code Quality", "Software Fa
 authors: ["yen"]
 readTime: "12 min"
 series: ["pstack-deep-dive"]
-image: "images/posts/pstack/card-01.png"
-imageAlt: "pstack Deep Dive, Part 1: Trust Before Scale"
 ---
 
 > 多數人用 Coding Agent 的方式：多開幾個，產量就上去了。\

@@ -57,13 +57,17 @@
 
 {{/*
   Social preview image. A post opts into its own card with `image:` in front
-  matter (a path under static/, or a full URL); everything else falls back to
-  the site card rendered by scripts/generate_og_image.py. Width/height are only
-  claimed for that default, because we know its dimensions and not a post's.
+  matter (a path under static/, or a full URL). A post in a series otherwise
+  uses the series' shared card, `image:` in data/series.yaml; everything else
+  falls back to the site card rendered by scripts/generate_og_image.py.
+  Width/height are only claimed for that default, because we know its
+  dimensions and not another card's.
 */}}
 {{ $defaultImages := .Site.Params.images | default (slice "images/og-default.png") }}
 {{ $defaultImage := index $defaultImages 0 }}
-{{ $image := .Params.image | default $defaultImage }}
+{{ $seriesImage := "" }}
+{{ with .Params.series }}{{ with index site.Data.series (index . 0) }}{{ $seriesImage = .image }}{{ end }}{{ end }}
+{{ $image := .Params.image | default $seriesImage | default $defaultImage }}
 {{/* absURL ignores the baseURL sub-path on a leading slash, so trim it first. */}}
 {{ $imageURL := strings.TrimPrefix "/" $image | absURL }}
 {{ $isDefaultImage := eq $image $defaultImage }}

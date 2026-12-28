@@ -9,8 +9,6 @@ tags: ["pstack", "Agent Skills", "Context Engineering", "Prompt Engineering", "C
 authors: ["yen"]
 readTime: "12 min"
 series: ["pstack-deep-dive"]
-image: "images/posts/pstack/card-02.png"
-imageAlt: "pstack Deep Dive, Part 2: Skill Anatomy"
 ---
 
 > 多數人把所有規則塞進一個 `AGENTS.md`，然後納悶為什麼 Agent 開始忽略它。\

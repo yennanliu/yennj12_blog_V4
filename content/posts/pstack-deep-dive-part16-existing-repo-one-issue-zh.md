@@ -9,8 +9,6 @@ tags: ["pstack", "Claude Code", "Verification", "InvestSkill", "Agent", "Evaluat
 authors: ["yen"]
 readTime: "9 min"
 series: ["pstack-deep-dive"]
-image: "images/posts/pstack/card-16.png"
-imageAlt: "pstack Deep Dive, Part 16: One Real Issue"
 ---
 
 > 兩個 Agent 都修好了同一張 issue。\

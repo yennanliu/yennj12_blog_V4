@@ -9,8 +9,6 @@ tags: ["pstack", "Multi-Agent", "Model Routing", "Context Engineering", "Cost Op
 authors: ["yen"]
 readTime: "12 min"
 series: ["pstack-deep-dive"]
-image: "images/posts/pstack/card-05.png"
-imageAlt: "pstack Deep Dive, Part 5: Subagent Contracts"
 ---
 
 > 多數人派 subagent 的方式：一句「幫我查一下這個」，然後等結果。\

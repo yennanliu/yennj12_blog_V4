@@ -9,8 +9,6 @@ tags: ["pstack", "Agent", "Engineering Practice", "Productivity", "Software Fact
 authors: ["yen"]
 readTime: "11 min"
 series: ["pstack-deep-dive"]
-image: "images/posts/pstack/card-13.png"
-imageAlt: "pstack Deep Dive, Part 13: What to Adopt"
 ---
 
 > 看完一套厲害的工作流，最常見的反應是：全部裝起來。\

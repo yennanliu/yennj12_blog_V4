@@ -9,8 +9,6 @@ tags: ["pstack", "CI/CD", "TypeScript", "Code Review", "Automation", "繁體中�
 authors: ["yen"]
 readTime: "13 min"
 series: ["pstack-deep-dive"]
-image: "images/posts/pstack/card-09.png"
-imageAlt: "pstack Deep Dive, Part 9: Green Is Not Mergeable"
 ---
 
 > CI 全綠，機器人按了 approve，Agent 說可以 merge 了。\

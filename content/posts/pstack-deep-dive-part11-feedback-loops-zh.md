@@ -9,8 +9,6 @@ tags: ["pstack", "Evaluation", "Code Quality", "Prompt Engineering", "Agent", "�
 authors: ["yen"]
 readTime: "13 min"
 series: ["pstack-deep-dive"]
-image: "images/posts/pstack/card-11.png"
-imageAlt: "pstack Deep Dive, Part 11: From Prompt to Lint"
 ---
 
 > 第一次糾正 Agent，你改了程式碼。\

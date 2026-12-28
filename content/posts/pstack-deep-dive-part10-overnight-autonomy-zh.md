@@ -9,8 +9,6 @@ tags: ["pstack", "Agent", "Observability", "Automation", "繁體中文"]
 authors: ["yen"]
 readTime: "12 min"
 series: ["pstack-deep-dive"]
-image: "images/posts/pstack/card-10.png"
-imageAlt: "pstack Deep Dive, Part 10: Overnight Autonomy"
 ---
 
 > 「幫我跑一整晚，把它做好。」\

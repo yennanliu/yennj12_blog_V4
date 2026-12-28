@@ -5,6 +5,9 @@
 # from here for the "Series · Part N of M" banner, and scripts/review_posts.py
 # fails a post whose series slug is missing from this file.
 #
+# Optional `image:` is the link-preview card shared by every part (a path under
+# static/). The post's own title is shown next to it, so one card is enough.
+#
 # Keep keys sorted.
 
 ai-accuracy-evaluation:
@@ -51,6 +54,7 @@ openworker-intro:
   title: "OpenWorker 深度解析"
 pstack-deep-dive:
   title: "pstack 深度解析"
+  image: "images/posts/pstack/card.png"
 qm-deep-dive:
   title: "QM 深度解析"
 rag-series:

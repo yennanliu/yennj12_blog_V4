@@ -9,8 +9,6 @@ tags: ["pstack", "Verification", "Feature Map", "Claude Code", "Agent", "Testing
 authors: ["yen"]
 readTime: "8 min"
 series: ["pstack-deep-dive"]
-image: "images/posts/pstack/card-17.png"
-imageAlt: "pstack Deep Dive, Part 17: Eyes for an Old Repo"
 ---
 
 > 「請在瀏覽器裡實際操作一次，確認能用。」\

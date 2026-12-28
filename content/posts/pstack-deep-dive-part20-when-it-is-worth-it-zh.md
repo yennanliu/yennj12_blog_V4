@@ -9,8 +9,6 @@ tags: ["pstack", "Claude Code", "Agent", "Evaluation", "Verification", "Producti
 authors: ["yen"]
 readTime: "8 min"
 series: ["pstack-deep-dive"]
-image: "images/posts/pstack/card-20.png"
-imageAlt: "pstack Deep Dive, Part 20: When It Is Worth It"
 ---
 
 > 寫了十三篇介紹一套工作流，又花了七篇實際使用它。\

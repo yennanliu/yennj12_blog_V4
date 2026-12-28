@@ -9,8 +9,6 @@ tags: ["pstack", "Testing", "Debugging", "Claude Code", "Agent", "Verification",
 authors: ["yen"]
 readTime: "8 min"
 series: ["pstack-deep-dive"]
-image: "images/posts/pstack/card-18.png"
-imageAlt: "pstack Deep Dive, Part 18: Green Tests, Broken UI"
 ---
 
 > 有一個測試叫「勾選單列會切換選取狀態」。\

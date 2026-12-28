@@ -9,8 +9,6 @@ tags: ["pstack", "Multi-Agent", "Code Review", "System Design", "Evaluation", "A
 authors: ["yen"]
 readTime: "12 min"
 series: ["pstack-deep-dive"]
-image: "images/posts/pstack/card-06.png"
-imageAlt: "pstack Deep Dive, Part 6: Arena, Swarm, Interrogate"
 ---
 
 > 開三個 Agent 做同一件事，然後挑一個看起來最好的。\
